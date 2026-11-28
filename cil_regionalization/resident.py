@@ -30,6 +30,21 @@ def peak_resident_bytes() -> int | None:
     return None
 
 
+def readings() -> tuple[int | None, int | None]:
+    """This process's peak and resident memory in bytes, of one moment.
+    On Linux both come from one reading of ``/proc/self/status``, whose
+    resident memory is never above its peak. Read apart, a process at its
+    peak can show resident memory above the peak read just before. On
+    macOS the peak alone, and elsewhere neither."""
+    if sys.platform.startswith("linux"):
+        try:
+            status = _PROC_STATUS.read_text()
+        except OSError:
+            return None, None
+        return status_bytes(status, "VmHWM"), status_bytes(status, "VmRSS")
+    return peak_resident_bytes(), resident_bytes()
+
+
 def resident_bytes() -> int | None:
     """This process's resident memory at this moment in bytes, read as
     VmRSS of ``/proc/self/status`` on Linux, or None elsewhere."""

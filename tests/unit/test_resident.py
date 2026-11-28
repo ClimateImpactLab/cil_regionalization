@@ -65,6 +65,31 @@ class TestPlatforms:
         assert resident.reading() == "VmHWM of /proc/self/status"
         assert resident.resident_bytes() == 17200 * 1024
 
+    def test_the_peak_and_the_resident_memory_are_of_one_reading(self, monkeypatch):
+        """So the resident memory is never above the peak it is read with.
+        Read apart, a process at its peak could show its resident memory
+        above the peak read a moment before. It went red with two reads."""
+
+        class Changing:
+            texts = iter(
+                [
+                    "VmHWM:\t    1000 kB\nVmRSS:\t     900 kB\n",
+                    "VmHWM:\t    2000 kB\nVmRSS:\t    1100 kB\n",
+                ]
+            )
+
+            def read_text(self):
+                return next(self.texts)
+
+        _on(monkeypatch, "linux", status=Changing())
+        assert resident.readings() == (1000 * 1024, 900 * 1024)
+
+    def test_macos_has_the_peak_alone_and_elsewhere_neither(self, monkeypatch):
+        _on(monkeypatch, "darwin", ru_maxrss=1000)
+        assert resident.readings() == (1000, None)
+        _on(monkeypatch, "freebsd14")
+        assert resident.readings() == (None, None)
+
     def test_linux_without_the_file_gives_none_and_says_why(
         self, monkeypatch, tmp_path
     ):
