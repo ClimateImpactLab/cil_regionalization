@@ -11,9 +11,12 @@ The size of a block rests on an estimate of the bytes a kept row takes,
 calibrated on resident memory. The first block is built alone, in a
 worker of its own, and measured as the growth of that worker's peak
 resident memory, and the manifest records the estimate and the
-measurement side by side. A run sized by the estimate is refused when
-the measurement of a block large enough to judge is more than twice the
-estimate. In a single process that has already done other work the peak
+measurement side by side. On Linux a run sized by the estimate is
+refused when the measurement of a block large enough to judge is more
+than 1.25 times the estimate. On macOS the measurement is recorded and
+not judged, since the same block reads there from a fifth of the
+estimate to nine tenths of it from one fresh worker to the next. In a
+single process that has already done other work the peak
 cannot be put down to the block, so there is no measurement and no
 judgement.
 """
@@ -45,7 +48,7 @@ from cil_regionalization.reduce.base import (
     ReduceRequest,
 )
 from cil_regionalization.resident import peak_resident_bytes as _peak_resident_bytes
-from cil_regionalization.resident import resident_bytes as _resident_bytes
+from cil_regionalization.resident import readings as _readings
 from cil_regionalization.stats import (
     GroupError,
     UnweightedModelWeightsWarning,
@@ -56,15 +59,21 @@ from cil_regionalization.stats import (
 from cil_regionalization.workers import WorkerDied, shut_down_broken
 
 # What a block is planned to take for a row it keeps, and for each
-# dimension that row has of its own. They come from the resident memory
-# of a worker, which grew by at most 155 bytes a kept row on leaves
-# with no dimension, and by 168, 194 and 218 with one, two and three.
-# That is the largest over window means and pooled years, the four
-# method pairs, with and without model weights, blocks of 1,300 to
-# 41,000 kept rows a leaf, and pandas 2.3.3 and 3.1.1, on macOS. The
-# two figures cover each of those by half again or more. A worker
-# killed for memory costs the pass, and a block that is smaller than
-# it had to be costs opens.
+# dimension that row has of its own. They were set from the resident
+# memory of a worker on macOS, which grew by at most 155 bytes a kept
+# row on synthetic leaves with no dimension, and by 168, 194 and 218
+# with one, two and three. That is the largest over window means and
+# pooled years, the four method pairs, with and without model weights,
+# blocks of 1,300 to 41,000 kept rows a leaf, and pandas 2.3.3 and
+# 3.1.1, and the figures cover each by half again or more. Real data on
+# Linux comes much nearer. The stage check's reduce of labor ADM1 under
+# rcp45, labor_valued_rcp45.manifest.json, run on a Midway3 compute node
+# on the night of 2026-11-27 with memory_gb = 6 over 16 workers, has
+# leaves with no dimension. Its sixteen workers' first blocks read
+# 218.62 to 223.05 bytes a kept row, so 240 covers it by 1.076, not by
+# half again. Leaves with dimensions have no measurement on Linux. A
+# worker killed for memory costs the pass, and a block that is smaller
+# than it had to be costs opens.
 BYTES_PER_ROW = 240
 BYTES_PER_DIMENSION = 40
 # The kept rows a first block needs for its measurement to be judged.
@@ -72,15 +81,13 @@ BYTES_PER_DIMENSION = 40
 # take, and the measurement is recorded and not judged.
 JUDGED_ROWS = 100_000
 # A first block is refused when it takes more than this many times the
-# estimate a kept row. It is a tolerance on a measure with known noise,
-# not a correction of the estimate. One synthetic first block, measured
-# on macOS in one fresh worker after another, read from a fifth of the
-# estimate to nine tenths of it. Memory sampled through the block peaked
-# where the measure did, so the spread is in what the block holds
-# resident and not in the reading. Twice refuses a block far heavier
-# than the estimate and not that spread. The manifest records the
-# measure of every run, so runs on real data can tighten it.
-REFUSED_ABOVE = 2
+# estimate a kept row. It is a tolerance on the judged block standing for
+# the others, not a correction of the estimate. Every block is of one
+# size and does the same work, and in the run named above the first
+# blocks of sixteen workers read within 2% of one another, the heaviest
+# at 0.929 of the estimate. A first block is judged on Linux alone, as
+# `_not_judged_here` says.
+REFUSED_ABOVE = 1.25
 # Why a first block run in the process that planned the run has no
 # measurement.
 _SHARED_PEAK = (
@@ -96,6 +103,29 @@ _FLAT_PEAK = (
     "block fit in memory the worker already held and the peak says nothing "
     "of it"
 )
+
+
+# Why a worker's later block has no measurement of its own.
+_LATER_BLOCK = (
+    "a later block reuses memory its worker already holds, so its growth is "
+    "what it needed beyond an earlier block and not its own footprint"
+)
+
+
+def _not_judged_here() -> str | None:
+    """Why a first block is not judged where this runs, or None on
+    Linux, where it is. On macOS the same synthetic block, measured in
+    one fresh worker after another, read from 50 to 212 bytes a kept
+    row, for a cause not found, so a refusal there would be one against
+    noise."""
+    if sys.platform.startswith("linux"):
+        return None
+    return (
+        f"a first block is judged only on Linux, and this ran on "
+        f"{sys.platform}. On macOS the same synthetic block, measured in one "
+        f"fresh worker after another, read from 50 to 212 bytes a kept row, "
+        f"for a cause not found, so its measurement is recorded and not judged"
+    )
 
 
 def bytes_per_row(request: ReduceRequest) -> int:
@@ -281,8 +311,13 @@ class PandasBlocks(ReduceBackend):
                 f"The rows of a "
                 f"group are known summed over the leaves, so this takes "
                 f"every leaf to spread its rows over the groups alike. The "
-                f"first block is measured in a worker of its own, and the run "
-                f"is refused if it takes more than {REFUSED_ABOVE} times that."
+                f"first block is measured in a worker of its own, and "
+                + (
+                    f"the run is refused if it takes more than {REFUSED_ABOVE} "
+                    f"times that."
+                    if _not_judged_here() is None
+                    else f"on {sys.platform} it is recorded and not judged."
+                )
             )
         return {
             "kind": self.kind,
@@ -356,16 +391,18 @@ class PandasBlocks(ReduceBackend):
 def _block_size_record(request: ReduceRequest, plan: dict, first: dict) -> dict:
     """The manifest's account of how the blocks were sized, the estimate
     and the measurement of the first block side by side, and whether the
-    run is refused for it. Without a measurement the run is not
-    judged."""
+    run is refused for it. Without a measurement the run is not judged,
+    and off Linux the measurement is recorded and not judged."""
     rows, growth = first["rows"], first["resident_growth_bytes"]
     unavailable = first["measure_unavailable"]
     measured = growth / rows if rows and growth is not None else None
+    not_judged_here = _not_judged_here()
     judged = (
         plan["by"] == "estimate"
         and unavailable is None
         and measured is not None
         and rows >= JUDGED_ROWS
+        and not_judged_here is None
     )
     return {
         "by": plan["by"],
@@ -397,6 +434,7 @@ def _block_size_record(request: ReduceRequest, plan: dict, first: dict) -> dict:
         ),
         "unavailable": unavailable,
         "judged": judged,
+        "not_judged_here": not_judged_here,
         "judged_from_rows": JUDGED_ROWS,
         "refused_above": REFUSED_ABOVE,
         "refused": judged and measured > REFUSED_ABOVE * plan["row_bytes"],
@@ -523,8 +561,11 @@ def _measured_block(block: tuple[int, int]) -> dict:
 def _read_block(block: tuple[int, int]) -> dict:
     """`_reduce_block`, with the process's peak resident memory before and
     after the block and its resident memory before it under 'reading'."""
-    peak_before = _peak_resident_bytes()
-    resident_before = _resident_bytes()
+    # One reading, so the resident memory is of the moment of the peak and
+    # not above it. Read one after the other, the resident memory of a
+    # process at its peak came out above the peak read before it,
+    # and a block that added nothing was taken to have grown by zero.
+    peak_before, resident_before = _readings()
     result = _reduce_block(block)
     peak_after = _peak_resident_bytes()
     _STATE["blocks_read"] = _STATE.get("blocks_read", 0) + 1
@@ -540,11 +581,14 @@ def _read_block(block: tuple[int, int]) -> dict:
 
 def _block_reading(result: dict) -> dict:
     """A block's entry in the manifest, with what the block itself grew
-    the resident memory by, or None and why. The growth is read off the
-    peak after the block, so only a block that raised its process's peak
-    has one. It is taken from the resident memory before the block where
-    that is read. Elsewhere only a worker's first block has a growth,
-    from the peak once the worker had set itself up."""
+    the resident memory by, or None and why. Only a worker's first block
+    has a growth. A later one reuses what its worker freed and still
+    holds, and a block run in the process that planned the run reuses
+    what the planning freed. The growth is read off the peak after the
+    block, and only a block whose peak rose above both the peak and the
+    resident memory before it has one, so it is never zero. It is taken
+    from the resident memory before the block where that is read, and
+    elsewhere from the peak once the worker had set itself up."""
     reading, rows = result["reading"], result["rows"]
     before = reading["peak_before_bytes"]
     resident_before = reading["resident_before_bytes"]
@@ -554,18 +598,18 @@ def _block_reading(result: dict) -> dict:
         unavailable = "the block kept no rows"
     elif before is None or after is None:
         unavailable = resident.why_not_read()
-    elif after <= before:
+    elif not reading["own_process"]:
+        unavailable = _SHARED_PEAK
+    elif reading["nth_in_process"] > 1:
+        unavailable = _LATER_BLOCK
+    elif after <= before or (resident_before is not None and after <= resident_before):
+        # a growth is read only above both readings before the block, so
+        # it is never zero
         unavailable = _FLAT_PEAK
     elif resident_before is not None:
         growth, base = after - resident_before, "the resident memory before it"
-    elif reading["nth_in_process"] == 1 and reading["own_process"]:
-        growth, base = after - before, "the peak once the worker had set itself up"
     else:
-        unavailable = (
-            f"the resident memory before the block is not read on "
-            f"{sys.platform}, and the peak before it is that of what the "
-            f"process did earlier"
-        )
+        growth, base = after - before, "the peak once the worker had set itself up"
     return {
         "block": list(result["block"]),
         "rows": rows,
@@ -582,21 +626,30 @@ def _block_reading(result: dict) -> dict:
 
 
 def _over_every_block(entries: list[dict], estimate: float) -> dict:
-    """What the measured blocks of a run say beside the estimate, the
-    spread of their bytes a kept row and how far the first block sits
-    from the heaviest. None of it is judged."""
+    """What the measured blocks of a run say beside the estimate, which
+    are each worker's first block, so the spread is between workers. The
+    heaviest of all the blocks is not known, since it may be a block that
+    could not be measured, so ``first_over_heaviest_measured`` is the
+    run's first block over the heaviest measured one and not over the
+    heaviest of all. With no block measured the figures are None and
+    ``unavailable`` says so. None of it is judged."""
     measured = [e for e in entries if e["bytes_per_row"] is not None]
     summary = {
         "blocks": len(entries),
         "measured": len(measured),
+        "unavailable": None,
         "bytes_per_row_min": None,
         "bytes_per_row_median": None,
         "bytes_per_row_max": None,
-        "heaviest_block": None,
-        "heaviest_over_estimate": None,
-        "first_over_heaviest": None,
+        "heaviest_measured_block": None,
+        "heaviest_measured_over_estimate": None,
+        "first_over_heaviest_measured": None,
     }
     if not measured:
+        # nothing to divide by, so no figure is taken
+        summary["unavailable"] = (
+            "no block was measured, and each block's entry under every_block says why"
+        )
         return summary
     per_row = sorted(e["bytes_per_row"] for e in measured)
     heaviest = max(measured, key=lambda e: e["bytes_per_row"])
@@ -605,9 +658,11 @@ def _over_every_block(entries: list[dict], estimate: float) -> dict:
         bytes_per_row_min=per_row[0],
         bytes_per_row_median=statistics.median(per_row),
         bytes_per_row_max=per_row[-1],
-        heaviest_block=heaviest["block"],
-        heaviest_over_estimate=per_row[-1] / estimate if estimate else None,
-        first_over_heaviest=first / per_row[-1] if first is not None else None,
+        heaviest_measured_block=heaviest["block"],
+        heaviest_measured_over_estimate=per_row[-1] / estimate if estimate else None,
+        first_over_heaviest_measured=(
+            first / per_row[-1] if first is not None else None
+        ),
     )
     return summary
 

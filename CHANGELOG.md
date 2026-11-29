@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+**A block whose peak did not rise above the resident memory before it no
+longer counts as measured with a growth of zero.** The peak and the
+resident memory before a block were read from `/proc/self/status` one
+after the other. A process at its peak can show resident memory above
+the peak read a moment before, and a block that then added nothing ended
+with its peak equal to that resident memory, so it passed as having
+raised the peak and was recorded with 0 bytes a kept row. Over a run of
+such blocks the summary divided by that zero. The floors job met it in a
+test whose single block ran in the test process, which was at its peak.
+The two are now read at once, so the resident memory is never above the
+peak it is read with, and a block has a growth only when its peak after
+rose above both readings before it.
+
 **A leaf file keeps the target ids in the type the weights artifact
 gives them, where it took strings alone.** The aggregate stage refused
 every leaf of a product whose artifact has integer ids, with "id field
@@ -96,24 +109,29 @@ layers, which are not distributed and are rebuilt from the GADM sources
 with `examples/gadm20/prepare_gadm20_targets.py` and
 `examples/gadm41/prepare_gadm41_targets.py`.
 
-**Every block of a reduce is measured and recorded, and only the first
-is judged.** Nothing is refused that was not before. A run then shows
-how much blocks of one size vary from worker to worker and how far the
-first block sits from the heaviest, which is what the tolerance of twice
-the estimate is to be set from, where one measured first block could say
-neither. Each block's entry under `reduce.block_size.every_block` gives
-the readings around it and its own growth, and `over_every_block` the
-spread of the measured blocks' bytes a kept row, the heaviest over the
-estimate and the first over the heaviest. A block's growth is read off
-its process's peak after it, so only a block that took its process to a
-new peak has one. On Linux it is taken from the resident memory before
-the block, VmRSS of `/proc/self/status`, because the peak before a later
-block is that of an earlier one. On macOS, which does not read the
-resident memory of the moment, only a worker's first block has one. Each
-worker's first block and each block that took its worker higher than
-before are measured, and a block lighter than one its worker built
-earlier is recorded without a growth, saying why. The log line of each
-block gives its bytes a kept row.
+**Every block of a reduce is recorded, each worker's first block is
+measured, and only the run's first block is judged, on Linux alone.**
+Nothing is refused that was not before. A run then shows how much blocks
+of one size vary from worker to worker, where one measured first block
+could not. Each block's entry under `reduce.block_size.every_block`
+gives the readings around it and its own growth or why it has none, and
+`over_every_block` the spread of the measured blocks' bytes a kept row,
+the heaviest measured block over the estimate and
+`first_over_heaviest_measured`, the run's first block over the heaviest
+measured one. A first block's growth is taken on Linux from the resident
+memory before it, VmRSS of `/proc/self/status`, and on macOS from the
+peak once the worker had set itself up. A worker's later block is
+recorded without a growth, because a later block reuses memory its
+worker already holds, so its growth is what it needed beyond an earlier
+block and not its own footprint, and so is a block run in the process
+that planned the run. Measured as they first were, such blocks gave
+numbers that look like light blocks and are not, and a cluster run's
+lowest, 52.2 bytes a kept row against a median of 220.0, was of that
+kind. Whether the first block resembles the heaviest of all cannot be
+answered by this measure, since the heaviest may be a block it cannot
+measure. `first_over_heaviest_measured` says no more than the spread
+between workers. The log line of each block gives its bytes a kept row
+where it has them.
 
 **On Linux a worker's peak resident memory is read as VmHWM of
 `/proc/self/status`, where it was `ru_maxrss`.** On Linux `ru_maxrss`
@@ -170,27 +188,36 @@ frame. No number moves. Every call the test suite and the benchmarks
 make gives what the former code gave, to the bit, with the same row
 order and dtypes, and every refusal the same text.
 
-**The first block of a reduce is measured, and a run sized by the
-estimate is refused when the measurement is more than twice it.** The
-blocks are sized from an estimate of the bytes a kept row takes, 240 and
-40 for each dimension of a leaf, calibrated once on the resident memory
-of a worker on one machine. The first block is now built alone in a
-worker of its own and measured as the growth of the worker's peak
-resident memory over the block, from the peak once the worker has set
-itself up, so that what a worker holds for every block is left out. The
-manifest records the estimate, the measurement and the setup peak side
-by side under `reduce.block_size`. A first block that keeps 100,000 rows
-or more and takes more than twice the estimate stops the run before any
-other block, with nothing written, and one that keeps fewer is recorded
-and not judged. Twice is a tolerance on a measure with known noise, not
-a correction of the estimate. One synthetic first block, measured on
-macOS in one fresh worker after another, read from a fifth of the
-estimate to nine tenths of it, and memory sampled through the block
-peaked where the measure did, so the spread is in what the block holds
-resident and not in the reading. The manifest records the factor beside
-the measure. On one worker the block runs in the process that planned
-the run, whose peak cannot be put down to it, and a worker whose peak
-did not rise over the block says nothing of it either. Neither has a
+**The first block of a reduce is measured, and on Linux a run sized by
+the estimate is refused when the measurement is more than 1.25 times
+it.** The blocks are sized from an estimate of the bytes a kept row
+takes, 240 and 40 for each dimension of a leaf, calibrated once on the
+resident memory of a worker on macOS. On real data on Linux, in the
+stage check's reduce of labor ADM1 under rcp45, whose leaves have no
+dimension, the first blocks of sixteen workers read 218.62 to 223.05
+bytes a kept row, so 240 covers them by 1.076. The first block is now
+built alone in a worker of its own and measured as the growth of the
+worker's peak resident memory over the block, from the peak once the
+worker has set itself up, so that what a worker holds for every block is
+left out. The manifest records the estimate, the measurement and the
+setup peak side by side under `reduce.block_size`. On Linux a first
+block that keeps 100,000 rows or more and takes more than 1.25 times the
+estimate stops the run before any other block, with nothing written, and
+one that keeps fewer is recorded and not judged. It is a tolerance on
+the first block standing for the others, not a correction of the
+estimate. Every block is of one size and does the same work, and on real
+data, on Linux, the first blocks of sixteen workers read 218.6 to 223.1
+bytes a kept row, within 2% of one another. On macOS one synthetic first
+block, measured in one fresh worker after another, read from a fifth of
+the estimate to nine tenths of it, for a cause not found, and memory
+sampled through the block peaked where the measure did, so the spread is
+in what the block holds resident and not in the reading. So on macOS the
+measurement is recorded and not judged, and
+`reduce.block_size.not_judged_here` says why, since a refusal there
+would be one against noise. The manifest records the factor beside the
+measure. On one worker the block runs in the process that planned the
+run, whose peak cannot be put down to it, and a worker whose peak did
+not rise over the block says nothing of it either. Neither has a
 measurement or a judgement, and the manifest says why, and which start
 method the workers had. The peak a worker logs is read in bytes on macOS
 and kibibytes on Linux, where Linux's was taken as thousands of bytes.
@@ -703,9 +730,11 @@ its warming level in a calendar period.
   dimensions, so a reduce opens each leaf about twice as often. The
   resident memory of a worker grew by up to 155 bytes a kept row on
   leaves with no dimension and by 168, 194 and 218 with one, two and
-  three, on synthetic leaves on macOS, and 130 left nothing over
-  that. The new figures cover each by half again or more. The dry run
-  prints the figure it used, and the manifest has it as
+  three, on synthetic leaves on macOS, and 130 left nothing over that.
+  The new figures cover each by half again or more on macOS. On real
+  data on Linux a kept row of a leaf with no dimension later took up to
+  223.05 bytes, which 240 covers by 1.076, not by half again. The dry
+  run prints the figure it used, and the manifest has it as
   `reduce.bytes_per_row` next to `reduce.max_worker_peak_gb`.
 - New: `read_gmst`, `assign_warming_levels`, `GMSTTable`, `Period`,
   `WarmingLevels` and `LevelWindow`, in `cil_regionalization.warming_levels`

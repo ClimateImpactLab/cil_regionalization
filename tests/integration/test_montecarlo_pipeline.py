@@ -2806,7 +2806,8 @@ def spawned_workers():
 
 def _forked_workers(monkeypatch, peak):
     """Forked workers, which keep what a test puts in, reading their peak
-    resident memory from ``peak``."""
+    resident memory from ``peak``, with the first block judged as on
+    Linux, the one platform where it is judged."""
     import multiprocessing
 
     from cil_regionalization.reduce import pandas_blocks
@@ -2814,6 +2815,8 @@ def _forked_workers(monkeypatch, peak):
     if "fork" not in multiprocessing.get_all_start_methods():
         pytest.skip("needs forked workers")
     monkeypatch.setattr(pandas_blocks, "_peak_resident_bytes", peak)
+    monkeypatch.setattr(pandas_blocks, "_readings", lambda: (peak(), None))
+    monkeypatch.setattr(pandas_blocks, "_not_judged_here", lambda: None)
     before = multiprocessing.get_start_method(allow_none=True)
     multiprocessing.set_start_method("fork", force=True)
     yield
@@ -3266,7 +3269,7 @@ class TestReduce:
             "reduce: the first block, row groups 0 to 0, took "
         ), message
         assert (
-            "bytes a kept row over 24 rows, more than 2 times the 1 bytes a "
+            "bytes a kept row over 24 rows, more than 1.25 times the 1 bytes a "
             "row the blocks were sized at, so a block can take more than a "
             "worker's"
         ) in message
@@ -3277,6 +3280,29 @@ class TestReduce:
             in message
         )
         assert not (out / "again.parquet").exists()
+
+    @pytest.mark.usefixtures("forked_workers_with_a_rising_peak")
+    def test_off_linux_a_heavy_first_block_is_recorded_and_the_run_goes_on(
+        self, weights_dir, tmp_path, monkeypatch
+    ):
+        """The block the test above refuses, with the judgement as on
+        macOS. The measurement is recorded and the statistics are those
+        of the whole frame. It went red with the platform left out of the
+        judgement."""
+        from cil_regionalization.reduce import pandas_blocks
+
+        raw, whole, out = self._aggregated(weights_dir, tmp_path)
+        monkeypatch.setattr(pandas_blocks, "JUDGED_ROWS", 1)
+        monkeypatch.setattr(pandas_blocks, "BYTES_PER_ROW", 1)
+        monkeypatch.setattr(pandas_blocks, "BYTES_PER_DIMENSION", 0)
+        monkeypatch.setattr(pandas_blocks, "_not_judged_here", lambda: "on macOS")
+        got = self._reduce(raw, memory_gb=2 * 30e-9, n_workers=2)
+        _same_frames(got.stats, whole.stats)
+        sizing = json.loads((out / "again.manifest.json").read_text())["reduce"][
+            "block_size"
+        ]
+        assert sizing["judged"] is False and sizing["not_judged_here"] == "on macOS"
+        assert sizing["measured_bytes_per_row"] > 1
 
     @pytest.mark.usefixtures("forked_workers_with_a_rising_peak")
     def test_a_first_block_within_the_estimate_is_judged_and_runs(
@@ -3305,17 +3331,23 @@ class TestReduce:
     ):
         """The peak rises a byte with every reading, so the first block is
         judged well within an estimate of a byte a row where it has a
-        worker of its own. Each block's own growth, from a resident memory
-        put far below the peak, is far above the estimate, and it is
-        recorded and refuses nothing. It went red with the first block
-        alone recorded."""
+        worker of its own. Each worker's first block is measured from a
+        resident memory put far below the peak, far above the estimate,
+        and it is recorded and refuses nothing. A worker's later block and
+        a block run where the run was planned are recorded with the
+        reason. It went red with the first block alone recorded."""
         from cil_regionalization.reduce import pandas_blocks
+        from cil_regionalization.reduce.pandas_blocks import _LATER_BLOCK, _SHARED_PEAK
 
         raw, whole, out = self._aggregated(weights_dir, tmp_path)
         monkeypatch.setattr(pandas_blocks, "JUDGED_ROWS", 1)
         monkeypatch.setattr(pandas_blocks, "BYTES_PER_ROW", 1)
         monkeypatch.setattr(pandas_blocks, "BYTES_PER_DIMENSION", 0)
-        monkeypatch.setattr(pandas_blocks, "_resident_bytes", lambda: 10**6)
+        monkeypatch.setattr(
+            pandas_blocks,
+            "_readings",
+            lambda: (pandas_blocks._peak_resident_bytes(), 10**6),
+        )
         # a row group of 24 rows at a byte a row fits a worker of 30 bytes,
         # and two do not, so there are two blocks
         got = self._reduce(raw, memory_gb=n_workers * 30e-9, n_workers=n_workers)
@@ -3326,13 +3358,23 @@ class TestReduce:
         assert sizing["judged"] is judged
         every = sizing["every_block"]
         assert [e["block"] for e in every] == [[0, 1], [1, 2]]
-        assert [e["growth_from"] for e in every] == [
-            "the resident memory before it"
-        ] * 2
-        assert all(e["growth_bytes"] > 10**8 for e in every)
+        for entry in every:
+            if n_workers == 1:
+                assert entry["unavailable"] == _SHARED_PEAK
+            elif entry["nth_in_process"] == 1:
+                assert entry["growth_from"] == "the resident memory before it"
+                assert entry["growth_bytes"] > 10**8
+            else:
+                assert entry["unavailable"] == _LATER_BLOCK
         over = sizing["over_every_block"]
-        assert over["blocks"] == over["measured"] == 2
-        assert over["heaviest_over_estimate"] > 10**5
+        workers = 0 if n_workers == 1 else len({e["pid"] for e in every})
+        assert over["blocks"] == 2 and over["measured"] == workers
+        if workers:
+            assert over["unavailable"] is None
+            assert over["heaviest_measured_over_estimate"] > 10**5
+        else:
+            assert over["unavailable"].startswith("no block was measured")
+            assert over["heaviest_measured_over_estimate"] is None
 
     @pytest.mark.usefixtures("forked_workers_with_a_flat_peak")
     def test_a_forked_worker_whose_peak_did_not_rise_is_not_judged(
@@ -3738,8 +3780,12 @@ class TestReduce:
             self._reduce(raw, stats={"time_col": "decade"})
 
     def test_the_dry_run_says_what_it_would_do_and_touches_nothing(
-        self, weights_dir, tmp_path
+        self, weights_dir, tmp_path, monkeypatch
     ):
+        """With the first block judged as on Linux."""
+        from cil_regionalization.reduce import pandas_blocks
+
+        monkeypatch.setattr(pandas_blocks, "_not_judged_here", lambda: None)
         raw, _, out = self._aggregated(weights_dir, tmp_path)
         before = sorted(p.name for p in out.iterdir())
         plan = self._reduce(raw, memory_gb=_ONE_GROUP_GB, dry_run=True)
@@ -3756,7 +3802,7 @@ class TestReduce:
             "rows of a group are known summed over the leaves, so this takes "
             "every leaf to spread its rows over the groups alike. The first "
             "block is measured in a worker of its own, and the run is refused "
-            "if it takes more than 2 times that.",
+            "if it takes more than 1.25 times that.",
             f"  leaves: every file under {out / 'leaves'} is in a leaves manifest",
         ]
         assert plan.missing == []

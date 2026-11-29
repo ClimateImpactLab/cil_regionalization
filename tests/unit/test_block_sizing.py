@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -95,6 +96,7 @@ class TestGrowth:
 
         monkeypatch.setattr(pandas_blocks, "_STATE", {})
         monkeypatch.setattr(pandas_blocks, "_peak_resident_bytes", lambda: peak[0])
+        monkeypatch.setattr(pandas_blocks, "_readings", lambda: (peak[0], None))
         monkeypatch.setattr(pandas_blocks, "_reduce_block", block)
         monkeypatch.setattr(
             pandas_blocks.leaf_format.TargetTable, "read", staticmethod(read)
@@ -109,7 +111,7 @@ class TestGrowth:
         assert got["resident_growth_bytes"] == 10
 
 
-def _result(rows=100, before=1000, resident=None, after=1600, nth=2, own=True):
+def _result(rows=100, before=1000, resident=None, after=1600, nth=1, own=True):
     return {
         "block": (4, 5),
         "rows": rows,
@@ -128,8 +130,9 @@ class TestEveryBlock:
     """What `_block_reading` records of each block, none of it judged."""
 
     def test_a_block_that_raised_the_peak_grew_from_the_resident_memory(self):
-        """Not from the peak before it, which an earlier block set. It went
-        red with the growth taken from that peak, 600 here."""
+        """A worker's first block, from the resident memory before it and
+        not from the peak. It went red with the growth taken from that
+        peak, 600 here."""
         from cil_regionalization.reduce.pandas_blocks import _block_reading
 
         got = _block_reading(_result(resident=400))
@@ -137,27 +140,66 @@ class TestEveryBlock:
         assert got["growth_from"] == "the resident memory before it"
         assert got["unavailable"] is None and got["block"] == [4, 5]
 
+    def test_a_block_that_rose_above_the_peak_but_not_the_resident_has_none(self):
+        """The floors failure: the block ran in a process at its peak, its
+        resident memory read after the peak came out above it, and
+        the block added nothing, so the peak after equalled the resident
+        memory before. It went red with that counted as a growth of
+        zero."""
+        from cil_regionalization.reduce.pandas_blocks import _FLAT_PEAK, _block_reading
+
+        got = _block_reading(
+            _result(before=1000 * 1024, resident=1001 * 1024, after=1001 * 1024)
+        )
+        assert got["growth_bytes"] is None and got["bytes_per_row"] is None
+        assert got["unavailable"] == _FLAT_PEAK
+
     def test_a_block_that_did_not_raise_the_peak_has_no_growth(self):
         from cil_regionalization.reduce.pandas_blocks import _FLAT_PEAK, _block_reading
 
         got = _block_reading(_result(resident=400, after=1000))
         assert got["growth_bytes"] is None and got["unavailable"] == _FLAT_PEAK
 
-    def test_without_the_resident_memory_a_worker_s_first_block_alone(self):
-        """As on macOS. A later block there would have been read from the
-        peak an earlier one set."""
+    def test_without_the_resident_memory_from_the_setup_peak(self):
+        """As on macOS, a worker's first block from the peak once the
+        worker had set itself up."""
         from cil_regionalization.reduce.pandas_blocks import _block_reading
 
         first = _block_reading(_result(nth=1))
         assert first["growth_bytes"] == 600
         assert first["growth_from"] == "the peak once the worker had set itself up"
-        later = _block_reading(_result(nth=2))
-        assert later["growth_bytes"] is None
-        assert (
-            "the resident memory before the block is not read" in (later["unavailable"])
+
+    @pytest.mark.parametrize("resident", [None, 400])
+    def test_a_later_block_in_a_worker_is_recorded_with_the_reason(self, resident):
+        """Even when its peak rose. It reuses what its worker freed and
+        still holds, so its growth is not its footprint. It went red with
+        a later block that raised its worker's peak counted as measured."""
+        from cil_regionalization.reduce.pandas_blocks import (
+            _LATER_BLOCK,
+            _block_reading,
         )
-        planned_in = _block_reading(_result(nth=1, own=False))
-        assert planned_in["growth_bytes"] is None
+
+        later = _block_reading(_result(nth=2, resident=resident))
+        assert later["growth_bytes"] is None and later["bytes_per_row"] is None
+        assert (
+            later["unavailable"]
+            == _LATER_BLOCK
+            == (
+                "a later block reuses memory its worker already holds, so its growth "
+                "is what it needed beyond an earlier block and not its own footprint"
+            )
+        )
+
+    def test_a_block_run_where_the_run_was_planned_is_not_measured(self):
+        """It reuses what the planning freed. It went red with such a block
+        measured from the resident memory before it."""
+        from cil_regionalization.reduce.pandas_blocks import (
+            _SHARED_PEAK,
+            _block_reading,
+        )
+
+        got = _block_reading(_result(nth=1, own=False, resident=400))
+        assert got["growth_bytes"] is None and got["unavailable"] == _SHARED_PEAK
 
     def test_a_block_without_rows_or_without_a_reading_has_no_growth(self):
         from cil_regionalization.reduce.pandas_blocks import _block_reading
@@ -181,26 +223,44 @@ class TestEveryBlock:
         assert _over_every_block(entries, 250) == {
             "blocks": 4,
             "measured": 3,
+            "unavailable": None,
             "bytes_per_row_min": 100.0,
             "bytes_per_row_median": 200.0,
             "bytes_per_row_max": 400.0,
-            "heaviest_block": [2, 3],
-            "heaviest_over_estimate": 1.6,
-            "first_over_heaviest": 0.25,
+            "heaviest_measured_block": [2, 3],
+            "heaviest_measured_over_estimate": 1.6,
+            "first_over_heaviest_measured": 0.25,
         }
 
     def test_a_summary_with_nothing_measured_says_so(self):
+        """Every figure None and the reason given. It went red with the
+        summary returned without the reason."""
         from cil_regionalization.reduce.pandas_blocks import _over_every_block
 
         got = _over_every_block([{"block": [0, 1], "bytes_per_row": None}], 250)
         assert got["blocks"] == 1 and got["measured"] == 0
-        assert got["heaviest_over_estimate"] is None
+        assert got["unavailable"] == (
+            "no block was measured, and each block's entry under every_block says why"
+        )
+        figures = {
+            k: v
+            for k, v in got.items()
+            if k not in ("blocks", "measured", "unavailable")
+        }
+        assert figures and set(figures.values()) == {None}
 
 
 class TestJudged:
-    """What `_block_size_record` makes of a first block."""
+    """What `_block_size_record` makes of a first block, judged as on
+    Linux, the one platform where it is judged."""
 
     PLAN = {"by": "estimate", "row_bytes": 280, "groups_in_largest_block": 1}
+
+    @pytest.fixture(autouse=True)
+    def _as_on_linux(self, monkeypatch):
+        from cil_regionalization.reduce import pandas_blocks
+
+        monkeypatch.setattr(pandas_blocks, "_not_judged_here", lambda: None)
 
     @staticmethod
     def _first(rows, growth, unavailable=None):
@@ -219,15 +279,16 @@ class TestJudged:
 
         return _block_size_record(_request([10]), plan or self.PLAN, first)
 
-    def test_more_than_twice_the_estimate_is_refused(self):
-        got = self._record(self._first(200_000, 200_000 * 561))
-        assert got["judged"] and got["refused"] and got["refused_above"] == 2
-        assert got["measured_bytes_per_row"] == 561
+    def test_more_than_1_25_times_the_estimate_is_refused(self):
+        """It went red with the tolerance at 2."""
+        got = self._record(self._first(200_000, 200_000 * 351))
+        assert got["judged"] and got["refused"] and got["refused_above"] == 1.25
+        assert got["measured_bytes_per_row"] == 351
 
-    @pytest.mark.parametrize("per_row", [281, 560])
-    def test_up_to_twice_the_estimate_is_judged_and_passes(self, per_row):
-        """A tolerance on a noisy measure. It went red when once the
-        estimate was refused."""
+    @pytest.mark.parametrize("per_row", [281, 350])
+    def test_up_to_1_25_times_the_estimate_is_judged_and_passes(self, per_row):
+        """1.25 times the estimate of 280 is 350 exactly. It went red when
+        once the estimate was refused."""
         got = self._record(self._first(200_000, 200_000 * per_row))
         assert got["judged"] and not got["refused"]
 
@@ -258,11 +319,76 @@ class TestJudged:
         )
         assert message == (
             "reduce: the first block, row groups 0 to 3, took 600 bytes a kept "
-            "row over 200,000 rows, more than 2 times the 280 bytes a row the "
+            "row over 200,000 rows, more than 1.25 times the 280 bytes a row the "
             "blocks were sized at, so a block can take more than a worker's 1 "
             "GB. No statistics were written. The measure is the growth of the "
             "worker's peak resident memory over the block. Declare the size of "
             "a block in [reduce.pandas] targets_per_block, in place of "
             "memory_gb. At the measured size a block of 4224 targets fits a "
             "worker."
+        )
+
+
+class TestNotJudgedHere:
+    """A first block is judged on Linux alone. Off it the measurement is
+    recorded and the reason given."""
+
+    @pytest.mark.parametrize("platform", ["darwin", "win32"])
+    def test_off_linux_the_reason_names_the_platform(self, monkeypatch, platform):
+        from cil_regionalization.reduce.pandas_blocks import _not_judged_here
+
+        monkeypatch.setattr(sys, "platform", platform)
+        assert _not_judged_here() == (
+            f"a first block is judged only on Linux, and this ran on {platform}. "
+            "On macOS the same synthetic block, measured in one fresh worker "
+            "after another, read from 50 to 212 bytes a kept row, for a cause "
+            "not found, so its measurement is recorded and not judged"
+        )
+
+    def test_on_linux_there_is_no_reason(self, monkeypatch):
+        from cil_regionalization.reduce.pandas_blocks import _not_judged_here
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert _not_judged_here() is None
+
+    def test_on_macos_a_heavy_first_block_is_recorded_and_not_judged(self, monkeypatch):
+        """Large enough to judge and far above the estimate. It went red
+        with the platform left out of the judgement."""
+        from cil_regionalization.reduce.pandas_blocks import _block_size_record
+
+        monkeypatch.setattr(sys, "platform", "darwin")
+        first = TestJudged._first(200_000, 200_000 * 10_000)
+        got = _block_size_record(_request([10]), TestJudged.PLAN, first)
+        assert got["measured_bytes_per_row"] == 10_000
+        assert not got["judged"] and not got["refused"]
+        assert got["not_judged_here"].startswith(
+            "a first block is judged only on Linux, and this ran on darwin."
+        )
+
+    def test_on_linux_the_record_has_no_reason(self, monkeypatch):
+        from cil_regionalization.reduce.pandas_blocks import _block_size_record
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        first = TestJudged._first(200_000, 200_000 * 10_000)
+        got = _block_size_record(_request([10]), TestJudged.PLAN, first)
+        assert got["judged"] and got["refused"] and got["not_judged_here"] is None
+
+    @pytest.mark.parametrize(
+        "platform, ending",
+        [
+            ("linux", "the run is refused if it takes more than 1.25 times that."),
+            ("darwin", "on darwin it is recorded and not judged."),
+        ],
+    )
+    def test_the_dry_run_says_where_the_block_is_judged(
+        self, monkeypatch, platform, ending
+    ):
+        """It went red with the refusal promised on every platform."""
+        monkeypatch.setattr(sys, "platform", platform)
+        text = PandasBlocks(PandasReduceOptions(memory_gb=1, n_workers=1)).describe(
+            _request([10])
+        )["text"]
+        sized = [line for line in text if "is measured in a worker of its own" in line]
+        assert len(sized) == 1 and sized[0].endswith(
+            "The first block is measured in a worker of its own, and " + ending
         )
