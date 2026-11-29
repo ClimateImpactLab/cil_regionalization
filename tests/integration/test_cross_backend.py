@@ -324,8 +324,8 @@ class TestCrossBackendArea:
 
     - **Spheroid vs ellipsoid.** ``pyproj.Geod(ellps='WGS84')`` uses a
       true ellipsoid (Vincenty / Karney). BigQuery ``ST_AREA(GEOGRAPHY)``
-      uses a sphere of fixed radius. The local backend produces areas
-      that are 0.05-0.3% smaller than the BQ equivalent in mid-latitudes.
+      uses a sphere of fixed radius. The local backend produces areas a
+      little smaller than the BQ equivalent in mid-latitudes.
       *Normalized* weights cancel this out almost completely (both
       numerator and denominator move the same way), but the cancellation
       is not exact across non-uniform cells.

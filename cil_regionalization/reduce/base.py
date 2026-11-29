@@ -148,7 +148,7 @@ class ReduceRequest:
             + kept_dims
             + kept_levels
             + ([self.time_col] if self.time_reduction == "per_year" else ["window"])
-            + ["statistic", self.value_col]
+            + ["statistic", self.value_col, "plain_median"]
             + (["n_members"] if self.include_n_members else [])
             + (
                 ["n_sample"]

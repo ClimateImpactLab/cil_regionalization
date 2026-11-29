@@ -14,9 +14,9 @@ resident memory, and the manifest records the estimate and the
 measurement side by side. On Linux a run sized by the estimate is
 refused when the measurement of a block large enough to judge is more
 than 1.25 times the estimate. On macOS the measurement is recorded and
-not judged, since the same block reads there from a fifth of the
-estimate to nine tenths of it from one fresh worker to the next. In a
-single process that has already done other work the peak
+not judged, since the same block has read there several times more
+from one fresh worker to the next, for a cause not found. In a single
+process that has already done other work the peak
 cannot be put down to the block, so there is no measurement and no
 judgement.
 """
@@ -59,21 +59,10 @@ from cil_regionalization.stats import (
 from cil_regionalization.workers import WorkerDied, shut_down_broken
 
 # What a block is planned to take for a row it keeps, and for each
-# dimension that row has of its own. They were set from the resident
-# memory of a worker on macOS, which grew by at most 155 bytes a kept
-# row on synthetic leaves with no dimension, and by 168, 194 and 218
-# with one, two and three. That is the largest over window means and
-# pooled years, the four method pairs, with and without model weights,
-# blocks of 1,300 to 41,000 kept rows a leaf, and pandas 2.3.3 and
-# 3.1.1, and the figures cover each by half again or more. Real data on
-# Linux comes much nearer. The stage check's reduce of labor ADM1 under
-# rcp45, labor_valued_rcp45.manifest.json, run on a Midway3 compute node
-# on the night of 2026-11-27 with memory_gb = 6 over 16 workers, has
-# leaves with no dimension. Its sixteen workers' first blocks read
-# 218.62 to 223.05 bytes a kept row, so 240 covers it by 1.076, not by
-# half again. Leaves with dimensions have no measurement on Linux. A
-# worker killed for memory costs the pass, and a block that is smaller
-# than it had to be costs opens.
+# dimension that row has of its own, set from a calibration on macOS.
+# Every run records what its blocks took in its manifest under
+# reduce.block_size. A worker killed for memory costs the pass, and a
+# block that is smaller than it had to be costs opens.
 BYTES_PER_ROW = 240
 BYTES_PER_DIMENSION = 40
 # The kept rows a first block needs for its measurement to be judged.
@@ -82,10 +71,12 @@ BYTES_PER_DIMENSION = 40
 JUDGED_ROWS = 100_000
 # A first block is refused when it takes more than this many times the
 # estimate a kept row. It is a tolerance on the judged block standing for
-# the others, not a correction of the estimate. Every block is of one
-# size and does the same work, and in the run named above the first
-# blocks of sixteen workers read within 2% of one another, the heaviest
-# at 0.929 of the estimate. A first block is judged on Linux alone, as
+# the others, not a correction of the estimate. Every block of a run is
+# sized to the same budget and does the same work, so a first block well
+# above the estimate says the estimate is wrong for that data, not that
+# one block was unusual. That is why the tolerance can be tight, with
+# room for the spread between workers' first blocks and not for an
+# estimate that is wrong. A first block is judged on Linux alone, as
 # `_not_judged_here` says.
 REFUSED_ABOVE = 1.25
 # Why a first block run in the process that planned the run has no
@@ -114,17 +105,16 @@ _LATER_BLOCK = (
 
 def _not_judged_here() -> str | None:
     """Why a first block is not judged where this runs, or None on
-    Linux, where it is. On macOS the same synthetic block, measured in
-    one fresh worker after another, read from 50 to 212 bytes a kept
-    row, for a cause not found, so a refusal there would be one against
-    noise."""
+    Linux, where it is. On macOS the same block has read several times
+    more from one fresh worker to the next, for a cause not found, so a
+    refusal there would be one against noise."""
     if sys.platform.startswith("linux"):
         return None
     return (
         f"a first block is judged only on Linux, and this ran on "
-        f"{sys.platform}. On macOS the same synthetic block, measured in one "
-        f"fresh worker after another, read from 50 to 212 bytes a kept row, "
-        f"for a cause not found, so its measurement is recorded and not judged"
+        f"{sys.platform}. On macOS the same block has read several times more "
+        f"from one fresh worker to the next, for a cause not found, so its "
+        f"measurement is recorded and not judged"
     )
 
 
@@ -827,7 +817,14 @@ def _with_counts(
         c
         for c in stats.columns
         if c
-        not in ("statistic", request.value_col, "n_members", "n_sample", "n_models")
+        not in (
+            "statistic",
+            request.value_col,
+            "plain_median",
+            "n_members",
+            "n_sample",
+            "n_models",
+        )
     ]
     grouped = _plain_labels(pd.concat(members, ignore_index=True)).groupby(
         identity, sort=False, observed=True

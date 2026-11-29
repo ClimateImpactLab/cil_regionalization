@@ -237,12 +237,10 @@ class TestValidConfigs:
         assert cfg.output.confirm_cost is False
 
     def test_dry_run_byte_ceiling_default_is_10gb(self):
-        # Default must protect: the s51 case's worst-case GPW scan is ~6 GB,
-        # so 10 GB is the smallest ceiling that lets the s51 workload through
-        # without an override. Anything larger (the previous 500 GB) is a
-        # defense-in-depth regression. The measurement justifying the number
-        # is recorded in examples/configs/s51.toml: 5,257,870,075 bytes
-        # dry-run estimate for the full 24,361-valid-region GPW scan.
+        # Default must protect: it is the smallest round ceiling that lets
+        # the s51 workload's full GPW scan through without an override.
+        # Anything larger (the previous 500 GB) is a defense-in-depth
+        # regression.
         cfg = Config.model_validate(_bq_cfg())
         assert cfg.backend.bigquery.dry_run_byte_ceiling == 10_000_000_000
 

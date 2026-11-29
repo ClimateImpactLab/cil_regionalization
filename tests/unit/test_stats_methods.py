@@ -1061,6 +1061,265 @@ class TestInfiniteStatistics:
         assert "summation" not in message
 
 
+def _swapped(monkeypatch, lower="q05", higher="q95", row=1, missing=None):
+    """`_statistic_pieces` with two quantiles of one group swapped, as a
+    broken quantile would give them, and ``missing`` made NaN there."""
+    real = stats._statistic_pieces
+
+    def pieces(*args, **kwargs):
+        out = real(*args, **kwargs)
+        by = {piece["statistic"].iloc[0]: piece for piece in out}
+        i = by[lower].index[row]
+        a, b = by[lower].at[i, "value"], by[higher].at[i, "value"]
+        by[lower].at[i, "value"], by[higher].at[i, "value"] = b, a
+        if missing is not None:
+            by[missing].at[i, "value"] = np.nan
+        return out
+
+    monkeypatch.setattr(stats, "_statistic_pieces", pieces)
+
+
+def _two_targets(weighted: bool, years: bool = False) -> pd.DataFrame:
+    """Targets a and b of five members each, every value distinct."""
+    frame = pd.concat(
+        [
+            _members([3.0, 1.0, 4.0, 1.5, 9.0], target="a"),
+            _members([2.0, 7.0, 1.8, 8.0, 2.8], target="b"),
+        ],
+        ignore_index=True,
+    )
+    if weighted:
+        frame["w"] = [0.1, 0.3, 0.2, 0.25, 0.15] * 2
+    if years:
+        frame = pd.concat(
+            [frame.assign(year=2040), frame.assign(year=2041)], ignore_index=True
+        )
+    return frame
+
+
+def _stats_of(function, frame, quantiles, options):
+    weight_col = "w" if "w" in frame.columns else None
+    if function == "summarize_samples":
+        out = summarize_samples(
+            frame,
+            sample_dims=["draw"],
+            time_col="year",
+            window=(2040, 2041),
+            quantiles=quantiles,
+            weight_col=weight_col,
+            **options,
+        )
+    else:
+        out = pooled_statistics(
+            frame,
+            sample_dims=["draw"],
+            quantiles=quantiles,
+            weight_col=weight_col,
+            **options,
+        )
+    return out
+
+
+class TestQuantileOrder:
+    """A group whose quantile is below one at a lower level is refused,
+    naming the group and the pair, under every method and sum and in
+    both functions that finish the statistics. What a crossing check
+    could take for a crossing and is not passes."""
+
+    SETTINGS = TestInfiniteStatistics.SETTINGS
+
+    @pytest.mark.parametrize("function", ["pooled_statistics", "summarize_samples"])
+    @pytest.mark.parametrize("options", SETTINGS)
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_a_quantile_below_a_lower_level_is_refused(
+        self, monkeypatch, function, options, weighted
+    ):
+        """The message names the group and both quantiles with their
+        values. It went red with the check not called."""
+        if weighted and options["quantile_method"] == "linear":
+            pytest.skip("linear quantiles are refused with weights")
+        frame = _two_targets(weighted, years=function == "summarize_samples")
+        good = _stats_of(function, frame, [0.05, 0.95], options)
+        b = good[good["target"] == "b"].set_index("statistic")["value"]
+        _swapped(monkeypatch)
+        with pytest.raises(stats.GroupError) as error:
+            _stats_of(function, frame, [0.05, 0.95], options)
+        assert str(error.value) == (
+            f"1 groups have quantiles out of order (first: {{'target': 'b'}}, "
+            f"where q95 = {float(b['q05'])!r} is below q05 = {float(b['q95'])!r})."
+            f" A quantile never falls as its level rises, so these statistics "
+            f"are wrong."
+        )
+        assert error.value.group == {"target": "b"}
+
+    def test_a_crossing_past_a_missing_quantile_is_found(self, monkeypatch):
+        """q05 above q95 with q50 NaN between them. It went red with the
+        running highest quantile taken with NaN, which hid the pair."""
+        frame = _two_targets(False)
+        _swapped(monkeypatch, missing="q50")
+        with pytest.raises(stats.GroupError, match=r"where q95 = .* is below q05 = "):
+            _pooled(frame, [0.05, 0.5, 0.95])
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    @pytest.mark.parametrize("weights", [None, [1.0, 1.0, 1.0, 1.0]])
+    def test_the_step_median_above_the_step_just_over_it_passes(
+        self, summation, weights
+    ):
+        """One of the two cases. Under "lower_step" the 0.5 quantile of
+        members that count equally is their plain median, and the step
+        at 0.6 is the member one below, so q50 sits above q60. It went
+        red with the 0.5 quantile of the step checked."""
+        got = _pooled(
+            _members([1.0, 2.0, 3.0, 4.0], weights),
+            [0.5, 0.6],
+            quantile_method="lower_step",
+            summation=summation,
+        )
+        assert got["q50"] == 2.5 and got["q60"] == 2.0
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    @pytest.mark.parametrize("weights", [None, [1.0]])
+    def test_the_step_median_of_one_member_passes(self, summation, weights):
+        """The other case. One member is the whole first step, so every
+        quantile of the step is -inf, and the plain median at 0.5 is the
+        member. It went red with the 0.5 quantile of the step checked."""
+        got = _pooled(
+            _members([7.0], weights),
+            [0.05, 0.5, 0.95],
+            quantile_method="lower_step",
+            summation=summation,
+        )
+        assert got["q05"] == got["q95"] == -np.inf and got["q50"] == 7.0
+
+    @pytest.mark.parametrize("options", SETTINGS)
+    def test_equal_quantiles_pass(self, options):
+        """Members of one value give one quantile at every level. It went
+        red with equal quantiles taken for a crossing."""
+        got = _pooled(_members([2.0, 2.0, 2.0, 2.0]), [0.25, 0.5, 0.75], **options)
+        assert got["q75"] == 2.0
+
+    @pytest.mark.parametrize("options", SETTINGS)
+    def test_a_group_with_no_value_passes(self, options):
+        """Its quantiles are NaN, as is its mean. It went red with a NaN
+        quantile taken for a crossing."""
+        frame = pd.concat(
+            [
+                _members([1.0, 2.0, 3.0], target="a"),
+                _members([np.nan, np.nan, np.nan], target="b"),
+            ],
+            ignore_index=True,
+        )
+        out = pooled_statistics(
+            frame, sample_dims=["draw"], quantiles=[0.25, 0.75], **options
+        )
+        assert out.loc[out["target"] == "b", "value"].isna().all()
+
+    def test_the_levels_go_in_their_order_and_the_mean_is_not_one(self):
+        """Quantiles asked for highest first, and a mean far above q95.
+        It went red with the levels taken in the order asked for."""
+        got = _pooled(_members(list(range(20)) + [1e6]), [0.95, 0.05])
+        assert got["q05"] == 1.0 and got["q95"] == 19.0 and got["mean"] > 19.0
+
+
+class TestPlainMedian:
+    """Every output has a 'plain_median' column, True on the 0.5
+    quantile of "lower_step" where its members count equally, which is
+    then their plain median, and False on every other row."""
+
+    SETTINGS = TestInfiniteStatistics.SETTINGS
+
+    @staticmethod
+    def _marked(out: pd.DataFrame) -> set[tuple[str, str]]:
+        rows = out.loc[out["plain_median"], ["target", "statistic"]]
+        return set(rows.itertuples(index=False, name=None))
+
+    @pytest.mark.parametrize("function", ["pooled_statistics", "summarize_samples"])
+    @pytest.mark.parametrize("options", SETTINGS)
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_only_the_step_median_of_members_counting_equally_is_marked(
+        self, function, options, weighted
+    ):
+        """Without weights every member counts the same, so under
+        "lower_step" both targets' q50 is the plain median. Their weights
+        here are not equal, so with them nothing is. It went red with
+        nothing marked, and with every method's q50 marked."""
+        if weighted and options["quantile_method"] == "linear":
+            pytest.skip("linear quantiles are refused with weights")
+        frame = _two_targets(weighted, years=function == "summarize_samples")
+        out = _stats_of(function, frame, [0.05, 0.5, 0.95], options)
+        assert out["plain_median"].dtype == bool
+        step = options["quantile_method"] == "lower_step" and not weighted
+        assert self._marked(out) == ({("a", "q50"), ("b", "q50")} if step else set())
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    @pytest.mark.parametrize("method", ["lower_step", "inverted_cdf"])
+    def test_equal_weights_mark_it_and_unequal_ones_do_not(self, summation, method):
+        """Target t's kept weights are equal once its member of weight
+        zero is left out, and b's are not. Under "inverted_cdf" equal
+        weights give no median, so nothing is marked. It went red with
+        every q50 of the step marked, and with "inverted_cdf"'s q50 of
+        equal weights marked."""
+        frame = pd.concat(
+            [
+                _members([1.0, 2.0, 3.0, 4.0, 9.0], [2.0, 2.0, 2.0, 2.0, 0.0]),
+                _members([1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 1.0, 1.0], target="b"),
+            ],
+            ignore_index=True,
+        )
+        out = pooled_statistics(
+            frame,
+            sample_dims=["draw"],
+            quantiles=[0.5, 0.75],
+            weight_col="w",
+            quantile_method=method,
+            summation=summation,
+        )
+        if method == "lower_step":
+            assert self._marked(out) == {("t", "q50")}
+            assert out.loc[out["plain_median"], "value"].tolist() == [2.5]
+        else:
+            assert self._marked(out) == set()
+
+    def test_a_group_with_no_value_is_not_marked(self):
+        """Its q50 is NaN and no median of anything. It went red with such
+        a group marked."""
+        frame = pd.concat(
+            [
+                _members([1.0, 2.0, 3.0], target="a"),
+                _members([np.nan, np.nan, np.nan], target="b"),
+            ],
+            ignore_index=True,
+        )
+        out = pooled_statistics(
+            frame,
+            sample_dims=["draw"],
+            quantiles=[0.5],
+            quantile_method="lower_step",
+            summation="fast",
+        )
+        assert self._marked(out) == {("a", "q50")}
+
+    @pytest.mark.parametrize("function", ["pooled_statistics", "window_means"])
+    def test_data_with_the_column_is_refused(self, function):
+        """It is a column of statistics, so the data is already
+        summarized. It went red with the column taken as an identity
+        column."""
+        frame = _timed().assign(plain_median=False)
+        with pytest.raises(ValueError, match=r"a 'plain_median' column"):
+            if function == "window_means":
+                window_means(
+                    frame, time_col="year", windows=[(2040, 2049)], summation="fast"
+                )
+            else:
+                pooled_statistics(
+                    frame.drop(columns="year"),
+                    sample_dims=["draw", "year"],
+                    quantiles=[0.5],
+                    quantile_method="linear",
+                    summation="fast",
+                )
+
+
 class TestBothHalves:
     @pytest.mark.parametrize("weighted", [False, True])
     def test_summarize_samples_is_the_two_steps(self, weighted):

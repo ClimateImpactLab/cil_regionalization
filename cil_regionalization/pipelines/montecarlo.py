@@ -80,12 +80,11 @@ The entry point, which a scheduler template under ``examples/`` calls::
 # same, which a test pins, and the pooled frame shrinks by the ratio of
 # years to windows.
 #
-# Memory at scale, measured: a full mortality ADM2 run (about 4,000
-# leaves by 42,726 targets, roughly 500 million member rows) peaked at
-# 188.3 GB resident in the parent process at the pooled-statistics
-# stage, and requests of 128 GB died three times at that scale. Size
-# ADM2-scale requests at 224 GB or more, and read the memory[...] lines
-# the run prints before trusting any smaller figure.
+# Memory at scale is far above what a small run suggests. The pooled
+# statistics stage holds the most, in the parent process, and a full
+# ADM2 run needs a much larger request than an ADM1 one. Read the
+# memory[...] lines the run prints, its own measure, before trusting
+# any figure.
 
 from __future__ import annotations
 
@@ -890,6 +889,17 @@ def _leaves_stem(cfg: MonteCarloPipelineConfig) -> str:
     return cfg.output.leaves_stem or cfg.output.stem
 
 
+# What the plain_median column of the statistics says, recorded in every
+# manifest beside the method.
+_PLAIN_MEDIAN_MEANING = (
+    'true on a q50 row that "lower_step" gives as the plain median of '
+    "members that count equally, as WeightedECDF.inverse of the historical "
+    "extraction tool gives it, and not a point of the step, so it can sit "
+    "above the quantile at the next level and is left out of the check of "
+    "the quantiles' order. False on every other row."
+)
+
+
 def run_pipeline(
     cfg: MonteCarloPipelineConfig,
     *,
@@ -1194,6 +1204,7 @@ def run_pipeline(
         "windows": [_window_label(lo, hi) for lo, hi in cfg.stats.windows],
         "quantiles": cfg.stats.quantiles,
         "quantile_method": cfg.stats.quantile_method,
+        "plain_median": _PLAIN_MEDIAN_MEANING,
         "summation": cfg.stats.summation,
         "time_reduction": cfg.stats.time_reduction,
         "years": None,
@@ -2168,6 +2179,7 @@ def _run_reduce(
         ),
         "quantiles": cfg.stats.quantiles,
         "quantile_method": cfg.stats.quantile_method,
+        "plain_median": _PLAIN_MEDIAN_MEANING,
         "summation": cfg.stats.summation,
         "time_reduction": cfg.stats.time_reduction,
         "years": list(cfg.stats.years) if cfg.stats.years else None,
@@ -2240,6 +2252,7 @@ def _check_level_names(levels: list[str], id_fields: list[str]) -> None:
         **{name: "an id field of the weights artifact" for name in id_fields},
         "window": "the column of window labels",
         "statistic": "the column of statistic labels",
+        "plain_median": "the column that marks a plain median",
         "n_members": "the column stats.include_n_members writes",
         "n_models": "the column of the climate models behind a statistic",
         "n_sample": "the column of pooled rows stats.time_reduction writes",
@@ -2316,6 +2329,7 @@ def _ordered(frame: pd.DataFrame, cfg: MonteCarloPipelineConfig) -> pd.DataFrame
     for column in frame.columns:
         if column in declared or column in (
             cfg.data.value_col,
+            "plain_median",
             "n_members",
             "n_sample",
             "n_models",

@@ -1432,7 +1432,8 @@ class TestRealBackend:
         return Config.model_validate(d)
 
     def test_dry_run_under_ceiling(self, bq_client, tmp_path):
-        """The combined query scans GPW (~6 GB); 10 GB ceiling admits it."""
+        """The combined query scans the whole GPW table, which the default
+        ceiling admits."""
         from cil_regionalization.backends.bigquery import BigQueryBackend
 
         backend = BigQueryBackend()
@@ -1540,7 +1541,7 @@ class TestRealBackend:
         from cil_regionalization.regions import RegionSet
         from cil_regionalization.weights import from_config_list
 
-        # CAN.5 is one of the 17 NULL hierids the user measured. Include
+        # CAN.5 is one of the NULL hierids of the s51 table. Include
         # ABW (valid) so the failure must be NULL-driven, not "no hierids".
         d = _bq_cfg().model_dump()
         d["regions"]["keep"] = {"hierid": ["ABW", "CAN.5"]}

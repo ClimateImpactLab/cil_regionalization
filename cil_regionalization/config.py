@@ -90,8 +90,8 @@ class RegionsConfig(_Strict):
     on_invalid_geometry: InvalidGeomPolicy
     # NULL geometries in BQ regions tables: error (default, abort and list
     # the offending hierids) or skip (exclude them, record in the manifest
-    # under null_geometry_regions). Measured 17 NULL hierids in the s51 IR
-    # table inherited from the legacy pipeline's SAFE.ST_GEOGFROMTEXT.
+    # under null_geometry_regions). The s51 IR table has such NULLs,
+    # inherited from the legacy pipeline's SAFE.ST_GEOGFROMTEXT.
     on_null_geometry: Literal["error", "skip"] = "error"
     # Requested ids in `regions.keep` that do not exist in the regions
     # table: error (default, abort and list them) or skip (exclude,
@@ -193,10 +193,10 @@ class SourceConfig(_Strict):
     # manifest under partial_coverage and the application layer refuses
     # the artifact unless the caller explicitly allows it. The default
     # tolerates boundary digitization noise between geometry products
-    # (well under 0.1 percent for interior units) while catching subset
-    # border slivers, which sit near zero coverage. Coastline mismatch
-    # between products may legitimately exceed the default for coastal
-    # units; the recording exists to measure that, not hide it.
+    # while catching subset border slivers, which sit near zero coverage.
+    # Coastline mismatch between products may legitimately exceed the
+    # default for coastal units; the recording exists to measure that,
+    # not hide it.
     coverage_threshold: float = Field(default=0.999, gt=0, le=1)
 
 
@@ -229,19 +229,16 @@ class LocalBackendOptions(_Strict):
     slurm_memory: Optional[str] = Field(default=None, min_length=1)
     slurm_walltime: Optional[str] = Field(default=None, min_length=1)
     # Segments below this geodesic area are dropped as boundary residue.
-    # The default is justified by the measured global IR-to-ADM1
-    # distribution: 3,410 of 28,646 segments fall below 1 m2 (floating
-    # point slivers where source boundaries run along target boundaries),
-    # then a natural gap with almost nothing between 1 m2 and a hectare,
-    # with real segments starting around the hectare scale. The largest
-    # share of any source unit's area carried by a sub-1 m2 segment is
-    # 8e-9, nine orders of magnitude below the sum tolerance, so the
-    # exact number is not delicate. Degenerate slivers are also what
-    # crashes exactextract's traversal. Set 0 to restore the exact
-    # positive-area filter. Every run records what the threshold dropped
-    # in the manifest under min_segment_area, so the "nothing real is
-    # being eaten" claim stays inspectable per run rather than trusted
-    # from the one measurement above.
+    # On the global IR-to-ADM1 intersection the segments below 1 m2 are
+    # floating point slivers where source boundaries run along target
+    # boundaries, with a gap above them before real segments start around
+    # the hectare scale, and none carries a share of its source unit's
+    # area anywhere near the sum tolerance, so the exact number is not
+    # delicate. Degenerate slivers are also what crashes exactextract's
+    # traversal. Set 0 to restore the exact positive-area filter. Every
+    # run records what the threshold dropped in the manifest under
+    # min_segment_area, so the "nothing real is being eaten" claim stays
+    # inspectable per run rather than trusted.
     min_segment_area_m2: float = Field(default=1.0, ge=0)
 
     @model_validator(mode="after")
@@ -281,12 +278,13 @@ class BigQueryBackendOptions(_Strict):
     # needs both. No dataset is ever created.
     project: Optional[str] = Field(default=None, min_length=1)
     temp_dataset: Optional[str] = Field(default=None, min_length=1)
-    # 10 GB matches the confirmed worst-case s51 full-table scan of the GPW
-    # population table (~6 GB) with headroom. The ST_CONTAINS join scans
-    # the full GPW table regardless of how few regions are requested, so
-    # ~6 GB is the real cost of any run, not an estimate artifact of big
-    # ones. Larger runs must override explicitly in config; a
-    # defense-in-depth default ships before the code that needs it.
+    # The default sits above the worst full-table scan of the GPW
+    # population table measured for s51, with headroom. The ST_CONTAINS
+    # join scans the full GPW table regardless of how few regions are
+    # requested, so that scan is the real cost of any run, not an
+    # estimate artifact of big ones. Larger runs must override explicitly
+    # in config; a defense-in-depth default ships before the code that
+    # needs it.
     dry_run_byte_ceiling: int = Field(default=10_000_000_000, ge=0)
     # GCS staging URI for the geometry load job. The IR geometries table is
     # in us-west1 and GPW is in US; we fetch geometries client-side and
