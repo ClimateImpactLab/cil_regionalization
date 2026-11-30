@@ -45,6 +45,7 @@ from cil_regionalization.schema import (
     require_normalization,
     weight_column,
 )
+from cil_regionalization.statistics_input import refuse_statistics
 from cil_regionalization.validate import (
     MassBalanceReport,
     SourceCoverageReport,
@@ -554,8 +555,11 @@ def apply_weights(
     target with no basis at all, fed by the area fallback alone, is
     measured by its weights. ``AppliedResult.targets`` lists the targets
     the weights have that are not in the output, with the reason, and
-    the partial ones. A sum over no value is NaN, not zero.
+    the partial ones. A sum over no value is NaN, not zero. Data that
+    holds statistics is refused, since only draws can be aggregated.
     """
+    # statistics cannot be aggregated, only the draws they come from
+    refuse_statistics(data)
     if kind not in _KIND_TO_DIRECTION:
         raise ValueError(
             f"unknown variable kind {kind!r}; expected one of "

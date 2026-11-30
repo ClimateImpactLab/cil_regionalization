@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Statistics are refused as a leaf, as a histclim file and as the input of `apply_weights` or `regroup`.
+  A `quantile` column or a column named for a quantile or a mean, such as `q05` or `tas_mean`, counts as statistics and has to be renamed first.
 - Every statistics file has a `plain_median` column, true where `lower_step` took an ordinary median at the 50th percentile because every member counts the same.
   A reader that takes the columns by position has to take them by name.
 - Statistics whose quantiles are out of order are refused and never written.

@@ -111,6 +111,24 @@ def _mc_data() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+class TestStatisticsRefused:
+    def test_statistics_are_not_aggregated(self):
+        """Per-unit quantiles summed across units give a number that is
+        no quantile. It went red with the check not called."""
+        data = _mc_data().assign(statistic="q50")
+        with pytest.raises(
+            ValueError,
+            match=r"^The data holds statistics\. It has a 'statistic' column",
+        ):
+            apply_weights(
+                _level1_artifact(),
+                data,
+                kind="extensive",
+                weight="pop",
+                data_version=SOURCE_VERSION,
+            )
+
+
 class TestExtensiveNestedLevels:
     def test_mass_balance_global_and_per_group_both_levels(self):
         data = _mc_data()

@@ -117,7 +117,7 @@ class TestPresummarizedInputRejected:
         df = _frame(
             [{"statistic": "q50", "zeppelin": "d1", "epoch": 2050, "value": 1.0}]
         )
-        with pytest.raises(ValueError, match="comonotone"):
+        with pytest.raises(ValueError, match="The data holds statistics"):
             summarize_samples(
                 df,
                 sample_dims=["zeppelin"],
@@ -129,7 +129,7 @@ class TestPresummarizedInputRejected:
 
     def test_quantile_named_value_column_raises(self):
         df = _frame([{"zeppelin": "d1", "epoch": 2050, "damages_q50": 1.0}])
-        with pytest.raises(ValueError, match="quantile-named"):
+        with pytest.raises(ValueError, match="columns named like quantiles or means"):
             summarize_samples(
                 df,
                 sample_dims=["zeppelin"],
@@ -151,7 +151,7 @@ class TestPresummarizedInputRejected:
                 }
             ]
         )
-        with pytest.raises(ValueError, match="statistic dimension"):
+        with pytest.raises(ValueError, match="The data holds statistics"):
             summarize_samples(
                 df,
                 sample_dims=["zeppelin"],
@@ -483,7 +483,7 @@ class TestWindowMeansGuards:
         from cil_regionalization.stats import window_means
 
         df = self._tiny().assign(statistic="q50")
-        with pytest.raises(ValueError, match="comonotone"):
+        with pytest.raises(ValueError, match="The data holds statistics"):
             window_means(df, time_col="epoch", windows=[(2050, 2051)], summation="fast")
 
     def test_duplicate_window_labels_refused(self):
@@ -625,7 +625,7 @@ class TestPooledStatisticsGuards:
         from cil_regionalization.stats import pooled_statistics
 
         df = _frame([{"zeppelin": "d1", "statistic": "q50", "value": 1.0}])
-        with pytest.raises(ValueError, match="comonotone"):
+        with pytest.raises(ValueError, match="The data holds statistics"):
             pooled_statistics(
                 df,
                 sample_dims=["zeppelin"],

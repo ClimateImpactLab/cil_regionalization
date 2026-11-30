@@ -16,6 +16,7 @@ import pandas as pd
 
 from cil_regionalization.apply import WeightsArtifact
 from cil_regionalization.schema import raw_column
+from cil_regionalization.statistics_input import refuse_statistics
 
 BASIS_COLUMN = "basis"
 
@@ -61,12 +62,14 @@ def regroup(
     value is NaN, and so is an intensive group whose targets with a
     value have a basis of zero. ``summation`` is "fast" or "exact", as
     for the statistics. Raises if ``by`` is not among ``id_fields``, if
-    ``basis`` is given for "extensive" or left out for "intensive", or
-    if a row's target has no basis."""
+    ``basis`` is given for "extensive" or left out for "intensive", if
+    a row's target has no basis, or if ``reduced`` holds statistics."""
     from cil_regionalization.stats import check_summation
 
     check_summation(summation)
     id_fields, by = list(id_fields), list(by)
+    # a reduced frame holds draws, and statistics cannot be grouped
+    refuse_statistics(reduced)
     stray = [f for f in by + id_fields if f not in reduced.columns]
     if stray:
         raise ValueError(f"reduced has no column {stray}")

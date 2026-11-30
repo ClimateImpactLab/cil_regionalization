@@ -1373,6 +1373,94 @@ def _build_subtract_tree(root: Path, levels: dict[str, list[str]]) -> None:
         df.to_parquet(leaf_dir / "histclim.parquet", index=False)
 
 
+class TestStatisticsAsInput:
+    """A leaf, or the file a leaf's difference is taken against, that
+    holds statistics is refused by name before anything is computed of
+    it, and nothing is written."""
+
+    def _refused(self, weights_dir, tmp_path, name) -> str:
+        tree = tmp_path / "tree"
+        _build_subtract_tree(tree, _LEVELS)
+        path = tree / "k0" / "z1" / name
+        pd.read_parquet(path).assign(statistic="q50").to_parquet(path, index=False)
+        raw = _pipeline_cfg(
+            weights_dir, tree, tmp_path / "out", levels=_LEVELS
+        ).model_dump()
+        raw["tree"]["subtract_filename"] = "histclim.parquet"
+        with pytest.raises(ValueError) as error:
+            run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+        assert not (tmp_path / "out" / "statistics.parquet").exists()
+        message = str(error.value)
+        assert f"{path} holds statistics. It has a 'statistic' column." in message
+        assert (
+            "Read the draws the statistics were taken from in place of this file"
+            in message
+        )
+        return message
+
+    def test_a_leaf_of_statistics_is_refused_by_name(self, weights_dir, tmp_path):
+        """It went red with the leaf reader not checking, when
+        apply_weights refused the rows without naming the file."""
+        self._refused(weights_dir, tmp_path, "damages.parquet")
+
+    @staticmethod
+    def _netcdf_refused(weights_dir, tmp_path, edit, column) -> None:
+        xr = pytest.importorskip("xarray")
+        tree = tmp_path / "tree"
+        _build_netcdf_tree(tree, _LEVELS)
+        path = tree / "k0" / "z1" / "damages.nc4"
+        with xr.open_dataset(path) as ds:
+            leaf = ds.load()
+        edit(xr, leaf).to_netcdf(path)
+        raw = _pipeline_cfg(
+            weights_dir, tree, tmp_path / "out", levels=_LEVELS
+        ).model_dump()
+        raw["tree"]["filename"] = "damages.nc4"
+        raw["data"].update(format="netcdf", region_dim="spatial_thing")
+        with pytest.raises(ValueError) as error:
+            run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+        assert not (tmp_path / "out" / "statistics.parquet").exists()
+        assert f"{path} holds statistics. It has a {column!r} column." in str(
+            error.value
+        )
+
+    def test_a_netcdf_leaf_with_a_statistic_dimension_is_refused_by_name(
+        self, weights_dir, tmp_path
+    ):
+        """The dimension comes out of the file as a column. It went red
+        with the leaf reader not checking."""
+        self._netcdf_refused(
+            weights_dir,
+            tmp_path,
+            lambda xr, leaf: leaf.expand_dims(statistic=["q50"]),
+            "statistic",
+        )
+
+    @pytest.mark.parametrize("q", [[0.05, 0.5, 0.95], 0.5])
+    def test_a_netcdf_leaf_of_xarray_quantiles_is_refused_by_name(
+        self, weights_dir, tmp_path, q
+    ):
+        """A file of xarray quantiles over draws, several levels on the
+        quantile dimension or one level as its coordinate. It went red
+        with the quantile column not looked for, when the run aggregated
+        the quantiles and took statistics of them."""
+        self._netcdf_refused(
+            weights_dir,
+            tmp_path,
+            lambda xr, leaf: xr.concat(
+                [leaf, leaf + 1.0, leaf + 2.0], dim="draw"
+            ).quantile(q, dim="draw"),
+            "quantile",
+        )
+
+    def test_a_difference_against_statistics_is_refused_by_name(
+        self, weights_dir, tmp_path
+    ):
+        """The histclim side of the difference holds the statistics. It
+        went red with the leaf reader not checking."""
+        self._refused(weights_dir, tmp_path, "histclim.parquet")
+
+
 class TestSubtract:
     def test_difference_flows_through_to_statistics(self, weights_dir, tmp_path):
         tree = tmp_path / "tree"

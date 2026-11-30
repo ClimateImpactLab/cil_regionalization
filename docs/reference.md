@@ -211,7 +211,8 @@ a unit with no crop area takes nothing from a target's share, and a
 target with no basis at all, fed by the area fallback alone, is
 measured by its weights. ``AppliedResult.targets`` lists the targets
 the weights have that are not in the output, with the reason, and
-the partial ones. A sum over no value is NaN, not zero.
+the partial ones. A sum over no value is NaN, not zero. Data that
+holds statistics is refused, since only draws can be aggregated.
 
 ### `SourceUnitPolicies`
 
@@ -669,8 +670,8 @@ takes the mean weighted by each target's basis, the frame
 value is NaN, and so is an intensive group whose targets with a
 value have a basis of zero. ``summation`` is "fast" or "exact", as
 for the statistics. Raises if ``by`` is not among ``id_fields``, if
-``basis`` is given for "extensive" or left out for "intensive", or
-if a row's target has no basis.
+``basis`` is given for "extensive" or left out for "intensive", if
+a row's target has no basis, or if ``reduced`` holds statistics.
 
 ### `target_basis`
 
