@@ -11,8 +11,10 @@
 #SBATCH --output=cilreg_mortality_adm1_rcp85_%j.out
 
 # The pinned cluster environment (envs/README.md; built by
-# envs/setup_cluster_env.sh).
-module load python/miniforge-25.3.0
+# envs/setup_cluster_env.sh). sbatch carries the submitting shell's
+# modules in, so the job starts from none and loads only its own.
+module purge
+module load python/miniforge-25.3.0 || exit 1
 source /project/cil/home_dirs/rcc/envs/cil_regionalization_py311/bin/activate
 
 set -euo pipefail

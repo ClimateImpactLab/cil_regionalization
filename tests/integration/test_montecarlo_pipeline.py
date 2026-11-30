@@ -18,6 +18,7 @@ import itertools
 import json
 import math
 import re
+import sys
 from pathlib import Path
 
 import geopandas as gpd
@@ -29,6 +30,7 @@ from shapely.geometry import box
 from cil_regionalization.backends.local import LocalBackend
 from cil_regionalization.config import Config
 from cil_regionalization.io import write_result
+from cil_regionalization.pipelines import montecarlo
 from cil_regionalization.pipelines.montecarlo import (
     MonteCarloPipelineConfig,
     PipelinePlan,
@@ -1237,6 +1239,84 @@ def _build_netcdf_tree(
             coords={region_dim: ["u1", "u2"], "year": years},
         )
         ds.to_netcdf(leaf_dir / filename)
+
+
+class TestExtrasBeforeTheRun:
+    """A config that needs an extra the environment does not have is
+    refused before the tree is walked, by the dry run as well."""
+
+    @staticmethod
+    def _netcdf_raw(weights_dir, tmp_path) -> dict:
+        tree = tmp_path / "tree"
+        _build_netcdf_tree(tree, _LEVELS)
+        raw = _leaves_cfg(weights_dir, tree, tmp_path / "out").model_dump()
+        raw["tree"]["filename"] = "damages.nc4"
+        raw["data"].update(format="netcdf", region_dim="spatial_thing")
+        return raw
+
+    @staticmethod
+    def _no_walk(monkeypatch) -> None:
+        def walked(*args, **kwargs):
+            raise AssertionError("the tree was walked")
+
+        monkeypatch.setattr(montecarlo, "resolve_plan", walked)
+
+    @pytest.mark.parametrize("stage", ["all", "aggregate"])
+    def test_netcdf_leaves_without_xarray_are_refused_by_the_dry_run(
+        self, weights_dir, tmp_path, monkeypatch, stage
+    ):
+        """It went red with the check left to the leaf reads, when the
+        dry run passed and the run failed every leaf."""
+        pytest.importorskip("xarray")
+        raw = self._netcdf_raw(weights_dir, tmp_path)
+        monkeypatch.setitem(sys.modules, "xarray", None)
+        self._no_walk(monkeypatch)
+        with pytest.raises(
+            ImportError,
+            match=r"^data.format = 'netcdf' needs xarray, which the \[netcdf\] "
+            r"extra installs and this environment does not have\. Install "
+            r"cil_regionalization\[netcdf\] before the run\.$",
+        ):
+            run_pipeline(
+                MonteCarloPipelineConfig.model_validate(raw), dry_run=True, stage=stage
+            )
+
+    def test_the_reduce_of_netcdf_leaves_needs_no_xarray(
+        self, weights_dir, tmp_path, monkeypatch
+    ):
+        """The reduce reads the leaf files and never the tree. It went red
+        with the check made in every stage."""
+        pytest.importorskip("xarray")
+        raw = self._netcdf_raw(weights_dir, tmp_path)
+        run_pipeline(MonteCarloPipelineConfig.model_validate(raw), stage="aggregate")
+        monkeypatch.setitem(sys.modules, "xarray", None)
+        raw["output"].update(stem="again", leaves_stem="statistics")
+        raw["reduce"] = {"pandas": {"memory_gb": 1.0, "n_workers": None}}
+        result = run_pipeline(
+            MonteCarloPipelineConfig.model_validate(raw), stage="reduce"
+        )
+        assert len(result.stats) > 0
+
+    @pytest.mark.parametrize("stage", ["all", "aggregate", "reduce"])
+    def test_weights_at_a_gs_prefix_without_gcsfs_are_refused_by_the_dry_run(
+        self, weights_dir, tmp_path, monkeypatch, stage
+    ):
+        """It went red with the check not made, when the dry run of
+        stage "all" passed."""
+        tree = tmp_path / "tree"
+        _build_tree(tree, _LEVELS)
+        raw = _leaves_cfg(weights_dir, tree, tmp_path / "out").model_dump()
+        raw["weights"]["dir"] = "gs://a-bucket/weights"
+        monkeypatch.setitem(sys.modules, "gcsfs", None)
+        self._no_walk(monkeypatch)
+        with pytest.raises(
+            ImportError,
+            match=r"^weights\.dir gs://a-bucket/weights is read with gcsfs, which "
+            r"the \[bigquery\] extra installs",
+        ):
+            run_pipeline(
+                MonteCarloPipelineConfig.model_validate(raw), dry_run=True, stage=stage
+            )
 
 
 class TestNetcdfVariant:
@@ -3114,6 +3194,85 @@ class TestTargetCoverage:
         assert _leaves_manifest(out)["target_coverage"]["left_out"]["no data"] == [
             ["T2"]
         ]
+
+    @staticmethod
+    def _said(caplog, needle: str) -> list[str]:
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if needle in record.getMessage()
+        ]
+
+    @pytest.mark.parametrize("n_workers", [1, 2])
+    def test_what_the_leaves_skip_and_leave_out_is_said_once_for_the_run(
+        self, weights_dir, tmp_path, caplog, capfd, n_workers
+    ):
+        """Every leaf lacks u2, so every leaf gives the same two lines. It
+        went red with each leaf logging them, in the workers as well."""
+        raw, _ = self._raw(weights_dir, tmp_path)
+        raw["run"]["n_workers"] = n_workers
+        for path in Path(raw["tree"]["root"]).rglob("damages.parquet"):
+            leaf = pd.read_parquet(path)
+            leaf[leaf["unit_id"] != "u2"].to_parquet(path, index=False)
+        with caplog.at_level("WARNING"):
+            result = run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+        share = self._t1_share(weights_dir)
+        assert self._said(caplog, "source units") == [
+            "6 of 6 leaves: source coverage: 1 absent_from_data source units "
+            "(first 1: [['u2']]), skipped; see coverage in the manifest"
+        ]
+        assert self._said(caplog, "targets are left out") == [
+            f"6 of 6 leaves: 1 of 2 targets are left out (no data: 1) and 1 "
+            f"rest on part of their area_raw (smallest share {share:.3g}, in "
+            f"column 'weight_share'); see target_coverage in the manifest"
+        ]
+        err = capfd.readouterr().err
+        assert "AppliedResult.targets" not in err
+        assert "listed in the coverage of the result" not in err
+        assert all("said" not in report for report in result.leaf_reports)
+
+    def test_a_leaf_that_differs_is_said_with_how_many_give_it(
+        self, weights_dir, tmp_path, caplog
+    ):
+        raw, _ = self._raw(weights_dir, tmp_path)
+        with caplog.at_level("WARNING"):
+            run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+        sources = self._said(caplog, "source units")
+        targets = self._said(caplog, "targets are left out")
+        assert len(sources) == 1 and sources[0].startswith("1 of 6 leaves: source")
+        assert len(targets) == 1 and targets[0].startswith("1 of 6 leaves: 1 of 2")
+
+    def test_the_lines_beyond_the_most_common_are_counted(self, caplog):
+        """Each kind is said in its own order and counted on its own. It
+        went red with every line said."""
+
+        def leaves(n, *said):
+            return [{"said": list(said)} for _ in range(n)]
+
+        outcomes = (
+            leaves(4, ("targets", "a"), ("sources", "s1"))
+            + leaves(3, ("targets", "b"), ("sources", "s2"))
+            + leaves(2, ("targets", "c"), ("sources", "s3"))
+            + leaves(1, ("targets", "d"), ("sources", "s4"), ("sources", "s5"))
+            + leaves(1, ("targets", "e"))
+            + leaves(2)
+        )
+        with caplog.at_level("WARNING"):
+            montecarlo._say_once(outcomes)
+        sources = "; see coverage in the manifest"
+        targets = "; see target_coverage in the manifest"
+        assert [record.getMessage() for record in caplog.records] == [
+            "4 of 13 leaves: s1" + sources,
+            "3 of 13 leaves: s2" + sources,
+            "2 of 13 leaves: s3" + sources,
+            "1 of 13 leaves: skip source units in 2 other ways" + sources,
+            "4 of 13 leaves: a" + targets,
+            "3 of 13 leaves: b" + targets,
+            "2 of 13 leaves: c" + targets,
+            "2 of 13 leaves: leave out targets or rest on part of them in 2 "
+            "other ways" + targets,
+        ]
+        assert outcomes == [{} for _ in range(13)]
 
     def test_integer_ids_carry_their_shares_in_both_routes(
         self, integer_weights_dir, tmp_path

@@ -12,6 +12,8 @@ functions return their failures in a report rather than raising them.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 from dataclasses import dataclass
 from typing import Iterable
@@ -25,6 +27,36 @@ from cil_regionalization.schema import OutputSchema, weight_column
 
 
 logger = logging.getLogger(__name__)
+
+# The pipeline applies the weights once a leaf and logs what they skip
+# and leave out once a run, so inside its block each line is kept with
+# its kind and not logged.
+_HELD_LINES: contextvars.ContextVar[list[tuple[str, str]] | None] = (
+    contextvars.ContextVar("_HELD_LINES", default=None)
+)
+
+
+@contextlib.contextmanager
+def _holding_lines():
+    """The list of the lines `apply_weights` gives inside the block, of
+    the source units it skips and of the targets it leaves out or rests
+    on part of, each after its kind. They are kept there and not
+    logged."""
+    held: list[tuple[str, str]] = []
+    token = _HELD_LINES.set(held)
+    try:
+        yield held
+    finally:
+        _HELD_LINES.reset(token)
+
+
+def _held(kind: str, line: str) -> bool:
+    """Whether ``line`` was kept, which it is inside `_holding_lines`."""
+    held = _HELD_LINES.get()
+    if held is None:
+        return False
+    held.append((kind, line))
+    return True
 
 
 @dataclass(frozen=True)
@@ -567,7 +599,7 @@ def enforce_source_policies(
             errors.append(message + "; " + hints[case])
         elif manifest is not None:
             logger.warning("%s; recorded in the manifest and skipped", message)
-        else:
+        elif not _held("sources", message + ", skipped"):
             logger.warning(
                 "%s; skipped, and listed in the coverage of the result", message
             )
