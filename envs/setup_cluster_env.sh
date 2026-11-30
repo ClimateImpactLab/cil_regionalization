@@ -22,6 +22,8 @@ ENV="${CIL_REGIONALIZATION_ENV:-/project/cil/home_dirs/rcc/envs/cil_regionalizat
 # The repository root, resolved from this script's own location.
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# from no module, whatever the shell had loaded
+module purge
 module load python/miniforge-25.3.0
 module load uv
 

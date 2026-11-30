@@ -49,6 +49,7 @@ from cil_regionalization.statistics_input import refuse_statistics
 from cil_regionalization.validate import (
     MassBalanceReport,
     SourceCoverageReport,
+    _held,
     check_mass_balance,
     check_source_coverage,
     check_sum_to_one,
@@ -782,7 +783,9 @@ def _say_targets(targets: TargetReport, n_requested: int) -> None:
             f"{len(targets.partial)} rest on part of their {targets.basis} "
             f"(smallest share {smallest:.3g}, in column {SHARE_COLUMN!r})"
         )
-    logger.warning("%s; AppliedResult.targets lists them", " and ".join(parts))
+    line = " and ".join(parts)
+    if not _held("targets", line):
+        logger.warning("%s; AppliedResult.targets lists them", line)
 
 
 def _check_coverage_marking(

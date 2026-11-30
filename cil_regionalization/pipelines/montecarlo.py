@@ -92,9 +92,11 @@ import argparse
 import hashlib
 import itertools
 import json
+import logging
 import os
 import sys
 import warnings
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -132,6 +134,7 @@ from cil_regionalization.stats import (
     pooled_statistics,
     window_means,
 )
+from cil_regionalization.validate import _holding_lines
 from cil_regionalization.warming_levels import (
     GMSTTable,
     Period,
@@ -142,6 +145,8 @@ from cil_regionalization.warming_levels import (
     read_gmst,
 )
 from cil_regionalization.workers import WorkerDied, run_in_waves
+
+logger = logging.getLogger(__name__)
 
 
 VariableKind = Literal["extensive", "intensive", "ratio"]
@@ -917,6 +922,7 @@ def run_pipeline(
     and hashes every leaf file first, which reads all of them. Outside
     a dry run, raises if a declared leaf is missing or any leaf fails."""
     _check_stage(cfg, stage)
+    _check_extras(cfg, stage)
     if verify_leaves and stage != "reduce":
         raise ValueError(
             "verify_leaves checks the leaf files the reduce stage reads, so "
@@ -1093,6 +1099,7 @@ def run_pipeline(
             f"{len(by_error)} distinct errors ({detail}). No statistics "
             f"were written."
         )
+    _say_once(outcomes)
 
     files = {tuple(o["leaf"]): o.pop("leaf_file") for o in outcomes}
     common = _split_targets(outcomes)
@@ -1251,6 +1258,48 @@ def _leaf_targets(report) -> dict:
         },
         "partial": [[list(key), share] for key, share in report.partial],
     }
+
+
+# The kinds of line the leaves keep, each with the manifest field that
+# holds them all and what the lines beyond the most common are said to
+# do, in the order an application gives them.
+_KINDS_SAID = {
+    "sources": ("coverage", "skip source units"),
+    "targets": ("target_coverage", "leave out targets or rest on part of them"),
+}
+# The ways the leaves differ, in one kind, that are said one by one.
+_LINES_SAID = 3
+
+
+def _say_once(outcomes: list[dict]) -> None:
+    """Log once each line the leaves kept about the source units they
+    skip and their targets, the most common of a kind first, with how
+    many leaves give it, and take the lines off the outcomes."""
+    per_leaf = [set(o.pop("said", None) or ()) for o in outcomes]
+    counts = Counter(said for lines in per_leaf for said in lines)
+    for kind, (listed_in, other) in _KINDS_SAID.items():
+        ranked = sorted(
+            ((line, n) for (k, line), n in counts.items() if k == kind),
+            key=lambda item: (-item[1], item[0]),
+        )
+        for line, n in ranked[:_LINES_SAID]:
+            logger.warning(
+                "%d of %d leaves: %s; see %s in the manifest",
+                n,
+                len(outcomes),
+                line,
+                listed_in,
+            )
+        rest = {(kind, line) for line, _ in ranked[_LINES_SAID:]}
+        if rest:
+            logger.warning(
+                "%d of %d leaves: %s in %d other ways; see %s in the manifest",
+                sum(1 for lines in per_leaf if lines & rest),
+                len(outcomes),
+                other,
+                len(rest),
+                listed_in,
+            )
 
 
 def _split_targets(outcomes: list[dict]) -> Optional[dict]:
@@ -1455,6 +1504,33 @@ def _check_stage(cfg: MonteCarloPipelineConfig, stage: str) -> None:
                 "stage 'aggregate' writes the leaf files and nothing else, "
                 "so it needs output.write_leaves = true"
             )
+
+
+def _check_extras(cfg: MonteCarloPipelineConfig, stage: str) -> None:
+    """Raise if the run needs a package of an extra that the environment
+    does not have, before the tree is walked. NetCDF leaves need xarray
+    in the stages that read them, which "reduce" does not, and weights
+    at a gs:// prefix need gcsfs in every stage."""
+    if cfg.data.format == "netcdf" and stage != "reduce":
+        from cil_regionalization.netcdf_io import _import_xarray
+
+        try:
+            _import_xarray()
+        except ImportError as error:
+            raise ImportError(
+                "data.format = 'netcdf' needs xarray, which the [netcdf] extra "
+                "installs and this environment does not have. Install "
+                "cil_regionalization[netcdf] before the run."
+            ) from error
+    if cfg.weights is not None and cfg.weights.dir.startswith("gs://"):
+        try:
+            import gcsfs  # noqa: F401
+        except ImportError as error:
+            raise ImportError(
+                f"weights.dir {cfg.weights.dir} is read with gcsfs, which the "
+                f"[bigquery] extra installs and this environment does not "
+                f"have. Install cil_regionalization[bigquery] before the run."
+            ) from error
 
 
 def _read_bytes(location: str) -> bytes:
@@ -2558,19 +2634,24 @@ def _process_leaf(task: tuple) -> dict:
             out_frame = frame
             coverage = None
             targets = None
+            said = []
             rel_error = None
         else:
-            applied = apply_weights(
-                artifact,
-                frame,
-                kind=data_cfg.kind,
-                weight=weight,
-                data_version=data_cfg.version,
-                value_col=data_cfg.value_col,
-                denominator_col=data_cfg.denominator_col,
-                policies=policies,
-                group_col=data_cfg.group_col,
-            )
+            # the parent says what the weights skip and leave out once
+            # for the run
+            with _holding_lines() as held:
+                applied = apply_weights(
+                    artifact,
+                    frame,
+                    kind=data_cfg.kind,
+                    weight=weight,
+                    data_version=data_cfg.version,
+                    value_col=data_cfg.value_col,
+                    denominator_col=data_cfg.denominator_col,
+                    policies=policies,
+                    group_col=data_cfg.group_col,
+                )
+            said = list(held)
             # The shares go on the statistics rows, by target, from what
             # each leaf reports here. On the leaf they would be one more
             # column to group by.
@@ -2611,6 +2692,7 @@ def _process_leaf(task: tuple) -> dict:
                 "rows_reduced": None,
                 "coverage": coverage,
                 "target_coverage": targets,
+                "said": said,
                 "mass_balance_rel_error": rel_error,
                 "output": str(leaf.output_path),
                 "worker_peak_gb": round(_peak_rss_gb(), 2),
@@ -2664,6 +2746,7 @@ def _process_leaf(task: tuple) -> dict:
             "rows_reduced": int(len(reduced)),
             "coverage": coverage,
             "target_coverage": targets,
+            "said": said,
             "mass_balance_rel_error": rel_error,
             "output": str(leaf.output_path) if leaf.output_path else None,
             "worker_peak_gb": round(_peak_rss_gb(), 2),

@@ -60,7 +60,9 @@ shapely, rasterio, exactextract) installs with it and ships wheels on
 Linux and macOS. `[netcdf]` reads the NetCDF Monte Carlo trees,
 `[examples]` adds what the example notebooks need (the NetCDF readers,
 jupyter and matplotlib), `[bigquery]` adds the BigQuery generation
-backend, `[dev]` adds pytest. Python 3.10 or newer.
+backend, `[dev]` adds pytest. Python 3.10 or newer. A pipeline config
+that needs an extra the environment does not have is refused before the
+tree is walked, by the dry run as well.
 
 To run the examples from a clone at the versions in `uv.lock` (on
 Python 3.11 and newer, the versions in
