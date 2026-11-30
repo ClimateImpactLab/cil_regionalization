@@ -49,7 +49,6 @@ from __future__ import annotations
 import functools
 import itertools
 import math
-import re
 import warnings
 from typing import NamedTuple, Optional, Sequence
 
@@ -58,6 +57,11 @@ import pandas as pd
 from scipy.special import ndtr, ndtri
 
 from cil_regionalization.apply import _dense_ok, _distinct_count
+from cil_regionalization.statistics_input import (
+    PLAIN_MEDIAN_COLUMN,
+    STATISTIC_COLUMN,
+    refuse_statistics,
+)
 
 
 class UnweightedModelWeightsWarning(UserWarning):
@@ -86,16 +90,15 @@ def _warn_if_unweighted_models(
         )
 
 
-# Column names that mark data as already summarized: a literal statistic
-# dimension, or per-unit quantile columns in either the short (q05) or
-# the legacy long (monetized_deaths_vsl_epa_scaled_q05) spelling.
-_STATISTIC_COLUMN = "statistic"
+# The columns statistics carry, which `statistics_input` reads to refuse
+# them as input.
+_STATISTIC_COLUMN = STATISTIC_COLUMN
 _N_MEMBERS_COLUMN = "n_members"
 _N_MODELS_COLUMN = "n_models"
 # True on the 0.5 quantile of "lower_step" where it is the plain median
 # of members that count equally, as the historical extraction tool's
 # WeightedECDF.inverse gives it, and False on every other row.
-_PLAIN_MEDIAN_COLUMN = "plain_median"
+_PLAIN_MEDIAN_COLUMN = PLAIN_MEDIAN_COLUMN
 
 # The computations of a quantile and of a sum, each under the name of
 # what it does. Neither option has a default.
@@ -142,9 +145,6 @@ def check_summation(summation: str) -> None:
         raise ValueError(
             f"summation must be one of {list(SUMMATIONS)}; got {summation!r}"
         )
-
-
-_QUANTILE_NAME_RE = re.compile(r"(^|_)(q\d{1,3}|mean)$")
 
 
 class GroupError(ValueError):
@@ -249,7 +249,7 @@ def summarize_samples(
     """
     check_quantile_method(quantile_method, weighted=weight_col is not None)
     check_summation(summation)
-    _reject_presummarized(data, value_col)
+    refuse_statistics(data)
     model_dims = _check_counts(data, include_n_members, model_dims, sample_dims)
 
     sample_dims = list(sample_dims)
@@ -1122,29 +1122,6 @@ def _with_model_counts(
     )
 
 
-def _reject_presummarized(data: pd.DataFrame, value_col: str) -> None:
-    problems: list[str] = []
-    for column in (_STATISTIC_COLUMN, _PLAIN_MEDIAN_COLUMN):
-        if column in data.columns:
-            problems.append(f"a {column!r} column")
-    quantile_like = [c for c in data.columns if _QUANTILE_NAME_RE.search(str(c))]
-    if quantile_like:
-        problems.append(f"quantile-named columns {quantile_like}")
-    if not problems:
-        return
-    raise ValueError(
-        "data already carries a statistic dimension ("
-        + " and ".join(problems)
-        + "). Statistics must be computed from raw draws after spatial "
-        "aggregation. Aggregating precomputed per-unit quantiles is the "
-        "historical error this module refuses: quantiles are not additive, "
-        "and summing them across units equals the quantile of the sum only "
-        "under perfect comonotone dependence, so summed upper-tail "
-        "quantiles overstate the aggregate tail. Recompute from the "
-        "underlying draws instead."
-    )
-
-
 def window_means(
     data: pd.DataFrame,
     *,
@@ -1176,7 +1153,7 @@ def window_means(
     # a float32 mean stored as float64 still holds seven digits.
     check_summation(summation)
     windows = [tuple(w) for w in windows]
-    _reject_presummarized(data, value_col)
+    refuse_statistics(data)
     if window_col in data.columns:
         raise ValueError(
             f"data already carries a {window_col!r} column: it has been "
@@ -1315,7 +1292,7 @@ def pooled_statistics(
     """
     check_quantile_method(quantile_method, weighted=weight_col is not None)
     check_summation(summation)
-    _reject_presummarized(data, value_col)
+    refuse_statistics(data)
     model_dims = _check_counts(data, include_n_members, model_dims, sample_dims)
 
     sample_dims = list(sample_dims)

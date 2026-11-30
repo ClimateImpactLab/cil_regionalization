@@ -382,6 +382,18 @@ comparing a q50 with a number the tool published meets it there. The
 library drops such a member on purpose, since a member that does not
 count must not decide anything else either.
 
+Statistics are not taken in again. A leaf or a histclim file that holds
+statistics is refused by its name. A frame of them is refused by
+`apply_weights`, `regroup` and the statistics. Rows hold statistics when
+they have a `statistic`, `plain_median` or `quantile` column, or a
+column named for a quantile or a mean such as `q05` or `tas_mean`. A
+NetCDF file's dimensions and coordinates count as columns, so a file of
+xarray quantiles is refused by its `quantile` coordinate. A difference,
+an aggregation or a window mean has to be formed from the draws before
+the statistics are taken. Taken of statistics it gives something like a
+ratio of quantiles or a mean of medians, which is not a statistic of
+anything. The refusal has no setting.
+
 ## Country values from state values
 
 A country value is not a statistic of its states' statistics, since a

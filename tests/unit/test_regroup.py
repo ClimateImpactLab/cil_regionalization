@@ -120,6 +120,19 @@ class TestRegroup:
                 basis=BASIS.iloc[:2],
             )
 
+    def test_statistics_are_not_regrouped(self):
+        """A reduced frame holds draws and passes, as every other test of
+        this class shows. It went red with the check not called."""
+        with pytest.raises(ValueError, match=r"^The data holds statistics"):
+            regroup(
+                _reduced().assign(statistic="q50"),
+                id_fields=ID,
+                by=["ISO"],
+                kind="extensive",
+                value_col="value",
+                summation="fast",
+            )
+
     def test_what_does_not_fit_is_refused(self):
         options = dict(id_fields=ID, value_col="value", summation="fast")
         with pytest.raises(ValueError, match="has to name some of the id fields"):

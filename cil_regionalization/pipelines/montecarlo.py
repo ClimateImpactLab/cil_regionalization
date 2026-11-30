@@ -122,6 +122,7 @@ from cil_regionalization.reduce import (
     get_backend,
 )
 from cil_regionalization.resident import peak_resident_bytes
+from cil_regionalization.statistics_input import refuse_statistics
 from cil_regionalization.stats import (
     _quantile_label,
     _warn_if_unweighted_models,
@@ -2420,7 +2421,19 @@ def _read_leaf(
 ) -> pd.DataFrame:
     """One leaf, read in the declared format whatever its extension.
     Raises for a NetCDF leaf if the artifact keys its sources by more
-    than one column."""
+    than one column, and for a file that holds statistics, since a
+    difference, an aggregation or a window mean has to be taken of
+    draws."""
+    frame = _read_leaf_file(path, data_cfg, artifact)
+    refuse_statistics(frame, source=str(path))
+    return frame
+
+
+def _read_leaf_file(
+    path: Path, data_cfg: DataConfig, artifact: Optional["WeightsArtifact"]
+) -> pd.DataFrame:
+    """The rows of the file at ``path``, as `_read_leaf` gives them
+    before it looks for statistics."""
     if data_cfg.format == "parquet":
         return pd.read_parquet(path)
     if data_cfg.format == "csv":
