@@ -32,7 +32,9 @@ on it.
 
 Neither has a default. An infinite member value is refused under every
 method and summation. The one infinity a statistic can have is the
-``-inf`` of "lower_step" at or below its first step.
+``-inf`` of "lower_step" at or below its first step. A group whose
+quantile is below one at a lower level is refused too, other than the
+plain median "lower_step" gives at 0.5 to members that count equally.
 """
 
 # Each draw is aggregated across space first, then averaged over the
@@ -90,6 +92,10 @@ def _warn_if_unweighted_models(
 _STATISTIC_COLUMN = "statistic"
 _N_MEMBERS_COLUMN = "n_members"
 _N_MODELS_COLUMN = "n_models"
+# True on the 0.5 quantile of "lower_step" where it is the plain median
+# of members that count equally, as the historical extraction tool's
+# WeightedECDF.inverse gives it, and False on every other row.
+_PLAIN_MEDIAN_COLUMN = "plain_median"
 
 # The computations of a quantile and of a sum, each under the name of
 # what it does. Neither option has a default.
@@ -191,11 +197,15 @@ def summarize_samples(
     how often it appears. Leaving ``weight_col`` unset with
     ``model_dims`` given warns with `UnweightedModelWeightsWarning`.
 
-    Returns a long frame with the identity columns, 'statistic' and
-    ``value_col``. Labels are 'mean' and 'qNN' in percent ('q05', 'q95',
-    'q2.5').
+    Returns a long frame with the identity columns, 'statistic',
+    ``value_col`` and 'plain_median'. Labels are 'mean' and 'qNN' in
+    percent ('q05', 'q95', 'q2.5'). 'plain_median' is True on the q50 of
+    "lower_step" where the members count equally, which is then their
+    plain median, as the historical extraction tool gives it, and not a
+    point of the step, so it can sit above the next quantile. It is
+    False on every other row, under every method.
 
-    ``include_n_members`` adds two integer columns after ``value_col``.
+    ``include_n_members`` adds two integer columns after 'plain_median'.
     'n_members' is the samples behind a statistic, the members with a
     window mean that is not NaN and, when weighted, a weight above zero,
     so each batch of a model counts once. 'n_models' is the climate
@@ -214,13 +224,21 @@ def summarize_samples(
     returns, so it is biased low at every quantile, except at 0.5 with
     members that count equally, where it is the plain median. A
     quantile at or below the first member's share is ``-inf``, and with
-    ``weight_col`` unset every member counts the same.
+    ``weight_col`` unset every member counts the same. It reproduces the
+    tool except where a member is left out for a weight of zero, a
+    missing weight or a missing value. The tool asks whether the weights
+    are equal with such a member among them at weight zero, and this
+    function asks it of the members kept, so there q50 can be the plain
+    median where the tool gives the step value. Only q50 differs, and
+    only that way.
 
     ``summation`` is "fast" or "exact", and has no default. "fast" is
     the vectorised sum, whose last bits depend on the order of the
     rows. "exact" takes the means from exactly rounded sums, whatever
     the order. An infinite member value raises, and so does a statistic
-    that comes out infinite other than the step's ``-inf``.
+    that comes out infinite other than the step's ``-inf``. So does a
+    group whose quantile is below one at a lower level, other than the
+    step's plain median at 0.5, naming the group and the pair.
 
     The statistics are float64 whatever the dtype of ``value_col``. A
     column of another dtype is widened before the window mean, and a
@@ -346,6 +364,14 @@ def summarize_samples(
     if identity == ["_all"]:
         out = out.drop(columns=["_all"])
     _refuse_infinite_statistics(out, value_col, quantile_method)
+    _refuse_crossing_quantiles(
+        out,
+        value_col,
+        quantiles,
+        include_mean,
+        [] if identity == ["_all"] else identity,
+        quantile_method,
+    )
     return out.reset_index(drop=True)
 
 
@@ -557,6 +583,7 @@ def _statistic_pieces(
             # .array, not .to_numpy(): a nullable value dtype stays nullable
             piece[value_col] = compute().reindex(range(n_groups)).array
             piece[_STATISTIC_COLUMN] = label
+            piece[_PLAIN_MEDIAN_COLUMN] = False
             if count_members:
                 piece[_N_MEMBERS_COLUMN] = counts
             pieces.append(piece)
@@ -567,6 +594,8 @@ def _statistic_pieces(
     ]
     rows: dict[str, list[tuple]] = {label: [] for label in labels}
     member_counts: list[int] = []
+    # whether each group's 0.5 quantile is the plain median
+    plain_medians: list[bool] = []
     order, starts, ends = _group_order(gid, n_groups)
     if weight_col is None:
         # the step with no weights given: every member counts the same
@@ -591,6 +620,7 @@ def _statistic_pieces(
                 rows[label].append((*key_tuple, float("nan")))
             if count_members:
                 member_counts.append(0)
+            plain_medians.append(False)
             continue
         if len(values) == 0 or weights.sum() == 0:
             raise GroupError(
@@ -615,12 +645,19 @@ def _statistic_pieces(
             picked = _inverted_cdf_quantiles(values, weights, quantiles, exact=exact)
         else:
             picked = _step_quantiles(values, weights, quantiles, exact=exact)
+        plain_medians.append(
+            quantile_method == "lower_step" and _counts_equally(weights)
+        )
         for q, value in zip(quantiles, picked):
             rows[_quantile_label(q)].append((*key_tuple, value))
     pieces = []
     for label in labels:
         piece = pd.DataFrame(rows[label], columns=identity + [value_col])
         piece[_STATISTIC_COLUMN] = label
+        if label == _quantile_label(0.5) and 0.5 in quantiles:
+            piece[_PLAIN_MEDIAN_COLUMN] = np.asarray(plain_medians, dtype=bool)
+        else:
+            piece[_PLAIN_MEDIAN_COLUMN] = False
         if count_members:
             piece[_N_MEMBERS_COLUMN] = np.asarray(member_counts, dtype=np.int64)
         pieces.append(piece)
@@ -630,7 +667,7 @@ def _statistic_pieces(
 def _output_columns(
     identity: list[str], value_col: str, include_n_members: bool
 ) -> list[str]:
-    columns = identity + [_STATISTIC_COLUMN, value_col]
+    columns = identity + [_STATISTIC_COLUMN, value_col, _PLAIN_MEDIAN_COLUMN]
     if include_n_members:
         columns.append(_N_MEMBERS_COLUMN)
     return columns
@@ -661,7 +698,7 @@ def _step_quantiles(
     # which member comes first.
     if not len(quantiles):
         return []
-    equal = bool((weights == weights[0]).all())
+    equal = _counts_equally(weights)
     order = (
         np.lexsort((weights, values)) if exact else np.argsort(values, kind="stable")
     )
@@ -679,6 +716,16 @@ def _step_quantiles(
         index = int(np.searchsorted(share, q)) - 1
         out.append(float("-inf") if index < 0 else float(ordered[index]))
     return out
+
+
+def _counts_equally(weights: np.ndarray) -> bool:
+    """Whether every member of a group carries the same weight, which is
+    when "lower_step" gives the plain median at 0.5. The weights are
+    those of the members kept, with a value and a weight above zero,
+    where the historical tool counts a member left out at weight zero,
+    so a group with such a member can get the median here and the step
+    value there."""
+    return bool((weights == weights[0]).all())
 
 
 def _exact_shares(weights: np.ndarray) -> np.ndarray:
@@ -840,6 +887,71 @@ def _refuse_infinite_statistics(
         f"first: ",
         first,
         "). Every member is finite, so the arithmetic passed the largest float.",
+    )
+
+
+def _refuse_crossing_quantiles(
+    out: pd.DataFrame,
+    value_col: str,
+    quantiles: Sequence[float],
+    include_mean: bool,
+    identity: list[str],
+    quantile_method: str,
+) -> None:
+    """Raise if a group's quantile is below one at a lower level, naming
+    the group and the pair that cross. Equal quantiles are in order, and
+    so is a group with no value, whose quantiles are NaN. The levels are
+    taken in their order and not in the order asked for, and the mean is
+    not one of them. Under "lower_step" neither is the 0.5 quantile."""
+    # Under "lower_step" the 0.5 quantile of members that count equally
+    # is their plain median, as the historical tool defined it, and not a
+    # point of the step, which every other level is. So it sits above the
+    # step quantile just over 0.5, and above the -inf every step quantile
+    # of a single member is.
+    checked = [
+        i
+        for i, q in enumerate(quantiles)
+        if not (quantile_method == "lower_step" and q == 0.5)
+    ]
+    if len(checked) < 2:
+        return
+    labels = (["mean"] if include_mean else []) + [
+        _quantile_label(q) for q in quantiles
+    ]
+    n_groups, rest = divmod(len(out), len(labels))
+    if (
+        rest
+        or not (out[_STATISTIC_COLUMN].to_numpy() == np.repeat(labels, n_groups)).all()
+    ):
+        raise RuntimeError(
+            "the statistics are not one block of rows a statistic, in the "
+            "order asked for, which the check of the quantiles' order reads"
+        )
+    # Every statistic is a block of one row a group, in one group order,
+    # as `_statistic_pieces` builds them.
+    values = _float_values(out[value_col])
+    first = len(labels) - len(quantiles)
+    by_level = sorted(checked, key=lambda i: quantiles[i])
+    table = np.stack(
+        [values[(first + i) * n_groups : (first + i + 1) * n_groups] for i in by_level]
+    )
+    # the highest quantile at a lower level, a NaN left out
+    below = np.fmax.accumulate(table, axis=0)[:-1]
+    crossed = table[1:] < below
+    if not crossed.any():
+        return
+    group, step = (int(x) for x in np.argwhere(crossed.T)[0])
+    higher = by_level[step + 1]
+    lower = by_level[int(np.nanargmax(table[: step + 1, group]))]
+    row = out.iloc[(first + higher) * n_groups + group]
+    raise GroupError(
+        f"{int(crossed.any(axis=0).sum())} groups have quantiles out of order (first: ",
+        row[identity].to_dict(),
+        f", where {_quantile_label(quantiles[higher])} = "
+        f"{float(values[(first + higher) * n_groups + group])!r} is below "
+        f"{_quantile_label(quantiles[lower])} = "
+        f"{float(values[(first + lower) * n_groups + group])!r}). A quantile "
+        f"never falls as its level rises, so these statistics are wrong.",
     )
 
 
@@ -1012,8 +1124,9 @@ def _with_model_counts(
 
 def _reject_presummarized(data: pd.DataFrame, value_col: str) -> None:
     problems: list[str] = []
-    if _STATISTIC_COLUMN in data.columns:
-        problems.append(f"a {_STATISTIC_COLUMN!r} column")
+    for column in (_STATISTIC_COLUMN, _PLAIN_MEDIAN_COLUMN):
+        if column in data.columns:
+            problems.append(f"a {column!r} column")
     quantile_like = [c for c in data.columns if _QUANTILE_NAME_RE.search(str(c))]
     if quantile_like:
         problems.append(f"quantile-named columns {quantile_like}")
@@ -1197,8 +1310,8 @@ def pooled_statistics(
     ordinary identity column here. ``weight_col``,
     ``include_n_members``, ``model_dims``, ``quantile_method`` and
     ``summation`` behave the same, and the same input is refused.
-    Returns identity columns, 'statistic', ``value_col``, then
-    'n_members' and 'n_models' if asked for.
+    Returns identity columns, 'statistic', ``value_col``,
+    'plain_median', then 'n_members' and 'n_models' if asked for.
     """
     check_quantile_method(quantile_method, weighted=weight_col is not None)
     check_summation(summation)
@@ -1270,6 +1383,14 @@ def pooled_statistics(
     if identity == ["_all"]:
         out = out.drop(columns=["_all"])
     _refuse_infinite_statistics(out, value_col, quantile_method)
+    _refuse_crossing_quantiles(
+        out,
+        value_col,
+        quantiles,
+        include_mean,
+        [] if identity == ["_all"] else identity,
+        quantile_method,
+    )
     return out.reset_index(drop=True)
 
 

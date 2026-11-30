@@ -340,9 +340,9 @@ class TestNotJudgedHere:
         monkeypatch.setattr(sys, "platform", platform)
         assert _not_judged_here() == (
             f"a first block is judged only on Linux, and this ran on {platform}. "
-            "On macOS the same synthetic block, measured in one fresh worker "
-            "after another, read from 50 to 212 bytes a kept row, for a cause "
-            "not found, so its measurement is recorded and not judged"
+            "On macOS the same block has read several times more from one "
+            "fresh worker to the next, for a cause not found, so its "
+            "measurement is recorded and not judged"
         )
 
     def test_on_linux_there_is_no_reason(self, monkeypatch):

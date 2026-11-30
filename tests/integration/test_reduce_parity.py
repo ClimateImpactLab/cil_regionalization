@@ -831,6 +831,7 @@ class TestPooledYears:
             "band",
             "window",
             "value",
+            "plain_median",
             "n_members",
             "n_sample",
             "n_models",

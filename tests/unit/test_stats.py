@@ -195,7 +195,13 @@ class TestShapeAndPooling:
             quantile_method="linear",
             summation="fast",
         )
-        assert set(out.columns) == {"target", "flavor", "statistic", "value"}
+        assert set(out.columns) == {
+            "target",
+            "flavor",
+            "statistic",
+            "value",
+            "plain_median",
+        }
         assert set(out["statistic"]) == {"mean", "q05", "q95"}
         # 2 targets x 2 flavors x 3 statistics
         assert len(out) == 12
@@ -262,7 +268,7 @@ class TestShapeAndPooling:
             quantile_method="linear",
             summation="fast",
         )
-        assert list(out.columns) == ["statistic", "value"]
+        assert list(out.columns) == ["statistic", "value", "plain_median"]
         assert float(out["value"].iloc[0]) == pytest.approx(2.0)
 
     def test_nan_sample_member_excluded(self):
@@ -643,7 +649,7 @@ class TestPooledStatisticsGuards:
             quantile_method="linear",
             summation="fast",
         )
-        assert list(out.columns) == ["target", "statistic", "value"]
+        assert list(out.columns) == ["target", "statistic", "value", "plain_median"]
         assert set(out["statistic"]) == {"mean", "q50"}
 
 
@@ -672,7 +678,7 @@ class TestMemberCount:
             quantile_method="linear",
             summation="fast",
         )
-        assert list(out.columns) == ["target", "statistic", "value"]
+        assert list(out.columns) == ["target", "statistic", "value", "plain_median"]
 
     def test_nan_member_is_not_counted(self):
         from cil_regionalization.stats import pooled_statistics
@@ -690,6 +696,7 @@ class TestMemberCount:
             "target",
             "statistic",
             "value",
+            "plain_median",
             "n_members",
             "n_models",
         ]
@@ -721,6 +728,7 @@ class TestMemberCount:
             "target",
             "statistic",
             "value",
+            "plain_median",
             "n_members",
             "n_models",
         ]
@@ -776,6 +784,7 @@ class TestMemberCount:
             "target",
             "statistic",
             "value",
+            "plain_median",
             "n_members",
             "n_models",
         ]
@@ -825,7 +834,13 @@ class TestMemberCount:
             quantile_method="linear",
             summation="fast",
         )
-        assert list(out.columns) == ["target", "n_members", "statistic", "value"]
+        assert list(out.columns) == [
+            "target",
+            "n_members",
+            "statistic",
+            "value",
+            "plain_median",
+        ]
 
 
 class TestIdentityGroups:

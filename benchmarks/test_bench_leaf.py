@@ -39,7 +39,7 @@ pytestmark = pytest.mark.benchmark
 _KW = dict(time_col="year", windows=WINDOWS, value_col="pct", summation="fast")
 _COLUMNS = ID_FIELDS + list(LABELS) + ["window", "pct"]
 
-# Eight full-size workers need about 16 GiB, so the pool runs on leaves
+# Eight full-size workers swap on a laptop, so the pool runs on leaves
 # an eighth of the size unless told otherwise.
 POOL_SCALE = int(os.environ.get("BENCH_POOL_SCALE", "8"))
 POOL_WORKERS = int(os.environ.get("BENCH_WORKERS", min(8, os.cpu_count() or 1)))

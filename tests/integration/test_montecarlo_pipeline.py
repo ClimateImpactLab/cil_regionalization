@@ -290,6 +290,7 @@ class TestEndToEnd:
             "target_id",
             "statistic",
             "value",
+            "plain_median",
             "window",
             "weight_share",
         }
@@ -326,6 +327,7 @@ class TestEndToEnd:
             "target_id",
             "statistic",
             "value",
+            "plain_median",
             "window",
             "n_members",
             "n_models",
@@ -784,6 +786,7 @@ class TestLabelPlacement:
             "window",
             "statistic",
             "value",
+            "plain_median",
             "weight_share",
         ]
 
@@ -934,7 +937,7 @@ class TestLabelPlacement:
             }
         )
         stats = run_pipeline(cfg).stats
-        assert list(stats.columns) == ["window", "statistic", "value"]
+        assert list(stats.columns) == ["window", "statistic", "value", "plain_median"]
         # the six leaves average 100 + 10 i + 0.5 and 100 + 10 i + 30.5
         assert stats["value"].tolist() == [125.5, 155.5]
         reduced = pd.read_parquet(tmp_path / "out" / "statistics.reduced.parquet")
@@ -989,6 +992,7 @@ class TestConfigurableTree:
             "flavor",
             "statistic",
             "value",
+            "plain_median",
             "window",
             "weight_share",
         }
@@ -1877,7 +1881,13 @@ class TestPassthrough:
             assert report["mass_balance_rel_error"] is None
 
         stats = result.stats
-        assert set(stats.columns) == {"unit_id", "statistic", "value", "window"}
+        assert set(stats.columns) == {
+            "unit_id",
+            "statistic",
+            "value",
+            "plain_median",
+            "window",
+        }
         # 2 units x 2 windows x 3 statistics
         assert len(stats) == 12
 
@@ -1911,7 +1921,13 @@ class TestPassthrough:
         result = run_pipeline(cfg)
 
         stats = result.stats
-        assert set(stats.columns) == {"hierid", "statistic", "value", "window"}
+        assert set(stats.columns) == {
+            "hierid",
+            "statistic",
+            "value",
+            "plain_median",
+            "window",
+        }
         assert set(stats["hierid"]) == {"u1", "u2"}
         # the single-year window is labeled by the year alone
         assert set(stats["window"]) == {"2050-2051", "2081"}
@@ -3134,6 +3150,7 @@ class TestReduce:
             "window",
             "statistic",
             "value",
+            "plain_median",
             "n_members",
             "n_models",
             "weight_share",
@@ -3280,6 +3297,71 @@ class TestReduce:
             in message
         )
         assert not (out / "again.parquet").exists()
+
+    def test_both_routes_mark_the_step_median_alike(self, weights_dir, tmp_path):
+        """ "lower_step" without weights, as a warming-level product runs
+        it, so every q50 is the plain median of members that count
+        equally. The run and the reduce write the same column, True on
+        q50 and False elsewhere, and both manifests say what it means. It
+        went red with the column left out of the reduce's columns."""
+        tree, out = tmp_path / "tree", tmp_path / "out"
+        TestLabelPlacement._build_tree(tree)
+        raw = self._raw(weights_dir, tree, out, methods=("lower_step", "exact"))
+        raw["stats"]["quantiles"] = [0.5, 0.75]
+        whole = run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+        got = self._reduce(raw)
+        _same_frames(got.stats, whole.stats)
+        written = pd.read_parquet(out / "statistics.parquet")
+        assert written["plain_median"].dtype == bool
+        assert (written["plain_median"] == (written["statistic"] == "q50")).all()
+        for stem in ("statistics", "again"):
+            manifest = json.loads((out / f"{stem}.manifest.json").read_text())
+            assert manifest["plain_median"].startswith(
+                'true on a q50 row that "lower_step" gives as the plain median '
+                "of members that count equally"
+            )
+
+    @pytest.mark.parametrize("stage", ["all", "reduce"])
+    def test_quantiles_out_of_order_are_never_written(
+        self, weights_dir, tmp_path, monkeypatch, stage
+    ):
+        """Neither route writes statistics whose quantiles cross, and the
+        refusal names the target by its id. Here q75 and q95 of one group
+        are swapped where q95 is the higher. It went red with the check
+        not called, when both routes wrote them."""
+        from cil_regionalization import stats as statistics
+
+        if stage == "reduce":
+            raw, _, out = self._aggregated(weights_dir, tmp_path)
+        real = statistics._statistic_pieces
+
+        def crossed(*args, **kwargs):
+            pieces = real(*args, **kwargs)
+            by = {piece["statistic"].iloc[0]: piece for piece in pieces}
+            low, high = by["q75"], by["q95"]
+            i = low.index[(high["value"] > low["value"]).to_numpy()][0]
+            low.at[i, "value"], high.at[i, "value"] = (
+                high.at[i, "value"],
+                low.at[i, "value"],
+            )
+            return pieces
+
+        monkeypatch.setattr(statistics, "_statistic_pieces", crossed)
+        with pytest.raises(ValueError) as error:
+            if stage == "all":
+                self._aggregated(weights_dir, tmp_path)
+            else:
+                # one worker, the process that planned the run, so the
+                # swap above is the one the block meets
+                self._reduce(raw, n_workers=1)
+        message = str(error.value)
+        assert message.startswith(
+            "1 groups have quantiles out of order (first: {'target_id': "
+        ), message
+        assert "where q95 = " in message and " is below q75 = " in message
+        # the file each route writes its statistics to
+        stem = "statistics" if stage == "all" else "again"
+        assert not (tmp_path / "out" / f"{stem}.parquet").exists()
 
     @pytest.mark.usefixtures("forked_workers_with_a_rising_peak")
     def test_off_linux_a_heavy_first_block_is_recorded_and_the_run_goes_on(
@@ -3989,6 +4071,7 @@ class TestPooledYears:
             "window",
             "statistic",
             "value",
+            "plain_median",
             "n_members",
             "n_sample",
             "n_models",
@@ -4012,6 +4095,7 @@ class TestPooledYears:
             "window",
             "statistic",
             "value",
+            "plain_median",
             "weight_share",
         ]
 
@@ -4520,6 +4604,7 @@ class TestPerYear:
             "year",
             "statistic",
             "value",
+            "plain_median",
             "n_members",
             "n_models",
             "weight_share",
@@ -4921,7 +5006,15 @@ class TestWarmingLevels:
         cfg = MonteCarloPipelineConfig.model_validate(raw)
         result = run_pipeline(cfg)
         assert list(result.stats.columns) == (
-            ["target_id", "warming_level", "window", "statistic", "value", "n_members"]
+            [
+                "target_id",
+                "warming_level",
+                "window",
+                "statistic",
+                "value",
+                "plain_median",
+                "n_members",
+            ]
             + (["n_sample"] if pooled else [])
             + ["n_models", "n_bin_members", "weight_share"]
         )

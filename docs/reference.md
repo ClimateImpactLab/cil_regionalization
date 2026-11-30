@@ -407,11 +407,15 @@ model, so in an unbalanced sample a model's total weight grows with
 how often it appears. Leaving ``weight_col`` unset with
 ``model_dims`` given warns with `UnweightedModelWeightsWarning`.
 
-Returns a long frame with the identity columns, 'statistic' and
-``value_col``. Labels are 'mean' and 'qNN' in percent ('q05', 'q95',
-'q2.5').
+Returns a long frame with the identity columns, 'statistic',
+``value_col`` and 'plain_median'. Labels are 'mean' and 'qNN' in
+percent ('q05', 'q95', 'q2.5'). 'plain_median' is True on the q50 of
+"lower_step" where the members count equally, which is then their
+plain median, as the historical extraction tool gives it, and not a
+point of the step, so it can sit above the next quantile. It is
+False on every other row, under every method.
 
-``include_n_members`` adds two integer columns after ``value_col``.
+``include_n_members`` adds two integer columns after 'plain_median'.
 'n_members' is the samples behind a statistic, the members with a
 window mean that is not NaN and, when weighted, a weight above zero,
 so each batch of a model counts once. 'n_models' is the climate
@@ -430,13 +434,21 @@ quantile. It returns the member one below the one "inverted_cdf"
 returns, so it is biased low at every quantile, except at 0.5 with
 members that count equally, where it is the plain median. A
 quantile at or below the first member's share is ``-inf``, and with
-``weight_col`` unset every member counts the same.
+``weight_col`` unset every member counts the same. It reproduces the
+tool except where a member is left out for a weight of zero, a
+missing weight or a missing value. The tool asks whether the weights
+are equal with such a member among them at weight zero, and this
+function asks it of the members kept, so there q50 can be the plain
+median where the tool gives the step value. Only q50 differs, and
+only that way.
 
 ``summation`` is "fast" or "exact", and has no default. "fast" is
 the vectorised sum, whose last bits depend on the order of the
 rows. "exact" takes the means from exactly rounded sums, whatever
 the order. An infinite member value raises, and so does a statistic
-that comes out infinite other than the step's ``-inf``.
+that comes out infinite other than the step's ``-inf``. So does a
+group whose quantile is below one at a lower level, other than the
+step's plain median at 0.5, naming the group and the pair.
 
 The statistics are float64 whatever the dtype of ``value_col``. A
 column of another dtype is widened before the window mean, and a
@@ -501,8 +513,8 @@ The second half of `summarize_samples`. The window column is an
 ordinary identity column here. ``weight_col``,
 ``include_n_members``, ``model_dims``, ``quantile_method`` and
 ``summation`` behave the same, and the same input is refused.
-Returns identity columns, 'statistic', ``value_col``, then
-'n_members' and 'n_models' if asked for.
+Returns identity columns, 'statistic', ``value_col``,
+'plain_median', then 'n_members' and 'n_models' if asked for.
 
 ### `mixture_quantile`
 

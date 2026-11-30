@@ -682,8 +682,8 @@ WHERE it.{primary_id} IS NULL OR COALESCE(it.is_null, FALSE)
         # NEVER fail on geometry content; parsing is deferred to SQL
         # where we run ``ST_GEOGFROMTEXT(geometry, make_valid => TRUE)``
         # so spherical-invalid polygons (planar-valid but with edges
-        # that cross as geodesics, the exact failure mode of the 17
-        # 2022 NULLs) get repaired in the spherical domain at parse time.
+        # that cross as geodesics, the exact failure mode of the NULLs of
+        # 2022) get repaired in the spherical domain at parse time.
         # No SAFE. wrapper: if make_valid cannot repair we want the loud
         # named error, not a silent NULL.
         job_config = self._bq.LoadJobConfig(

@@ -351,11 +351,36 @@ written, and the member count beside it says why. Any other infinite
 statistic is the arithmetic passing the largest float, and is refused.
 A NaN is a group with no value, and is written.
 
+A group whose quantile is below one at a lower level is refused under
+every method and sum, before anything is written, and the refusal names
+the group and the pair with their values. It has no setting and no
+tolerance. Equal quantiles are in order, the NaN quantiles of a group
+with no value pass, the levels go in their own order and not in the
+order asked for, and the mean is not one of them. The one level left out
+is the 0.5 quantile of `"lower_step"`, which for members that count
+equally is their plain median, as the historical tool defined it, and
+not a point of the step. It can sit above the step quantile just over
+0.5, and above the `-inf` that every step quantile of a single member
+is. Its row says so. Every statistics file has a `plain_median` column,
+true on such a q50 and false on every other row and under every other
+method, so the schema does not change with the settings, and the
+manifest records what the column means.
+
 Files made before v0.6.0 had no such options. They are reproduced by
 `"lower_step"` if the run had weights and `"linear"` if it had none,
 with `"fast"`. Those without weights took their quantiles from pandas,
 whose arithmetic for the same interpolation differs from numpy's in
 the last bit of about one quantile in a hundred.
+
+`"lower_step"` reproduces the historical extraction tool except where a
+member is left out for a weight of zero, a missing weight or a missing
+value. The tool asks whether a group's weights are equal with such a
+member among them at weight zero, and the library asks it of the members
+kept. So there, and only at q50, the library can give the plain median
+where the tool gives the step value, never the other way. Anyone
+comparing a q50 with a number the tool published meets it there. The
+library drops such a member on purpose, since a member that does not
+count must not decide anything else either.
 
 ## Country values from state values
 
@@ -631,35 +656,34 @@ n_workers = 16    # run.n_workers unless set
 `--dry-run` prints the blocks and the number of file opens that budget
 gives. The blocks are sized from an estimate of the bytes a kept row
 takes, 240 for a leaf with no dimension and 40 more for each dimension,
-set from resident memory on macOS. On real data on Linux, in the one run
-measured there, a kept row of a leaf with no dimension took up to 223.05
-bytes, so the estimate covers it by 1.076. The first block is built
-alone in a worker of its own, and measured as the growth of that
-worker's peak resident memory over the block, from the peak once the
-worker has set itself up. The manifest records the estimate and the
-measurement side by side under `reduce.block_size`, and the setup peak,
-which every worker holds before its first block. On Linux a first block
-that keeps 100,000 rows or more and takes more than 1.25 times the
-estimate stops the run, with nothing written, since its blocks could
-take more than the budget. The first block stands for the others because
-every block is of one size and does the same work, and on real data, on
-Linux, the first blocks of sixteen workers agreed within 2%. On macOS
-the first block is measured and recorded and not judged, and
-`reduce.block_size.not_judged_here` says why. The same synthetic block
-read there from 50 to 212 bytes a kept row from one fresh worker to the
-next, for a cause not found, and a refusal against that would be one
-against noise. On one worker the blocks run in the process that planned
-the run, whose peak includes what it did before. A block that fits in
-memory the worker already held leaves its peak where it was. In both
-cases the manifest says there is no measurement and why, and the run is
-not judged. The peak is read as each platform keeps it, as VmHWM of
-`/proc/self/status` on Linux and as `ru_maxrss` on macOS. On Linux
-`ru_maxrss` survives an exec, so a spawned worker's would start from the
-peak of the process that started it. Under fork a worker counts the
-pages it shares with that process as its own, so the peaks under
-`reduce.block_size` and `max_worker_peak_gb` overstate what a worker
-alone holds, which errs on the side of the budget. The growth, the
-difference of two peaks that both count those pages, is exact.
+set from resident memory on macOS. The first block is built alone in a
+worker of its own, and measured as the growth of that worker's peak
+resident memory over the block, from the peak once the worker has set
+itself up. The manifest records the estimate and the measurement side by
+side under `reduce.block_size`, and the setup peak, which every worker
+holds before its first block. On Linux a first block that keeps 100,000
+rows or more and takes more than 1.25 times the estimate stops the run,
+with nothing written, since its blocks could take more than the budget.
+The first block stands for the others because every block of a run is
+sized to the same budget and does the same work, so a first block well
+above the estimate says the estimate is wrong for that data, and the
+tolerance can be tight. Each run's manifest has what its blocks took. On
+macOS the first block is measured and recorded and not judged, and
+`reduce.block_size.not_judged_here` says why. The same block has read
+there several times more from one fresh worker to the next, for a cause
+not found, and a refusal against that would be one against noise. On one
+worker the blocks run in the process that planned the run, whose peak
+includes what it did before. A block that fits in memory the worker
+already held leaves its peak where it was. In both cases the manifest
+says there is no measurement and why, and the run is not judged. The
+peak is read as each platform keeps it, as VmHWM of `/proc/self/status`
+on Linux and as `ru_maxrss` on macOS. On Linux `ru_maxrss` survives an
+exec, so a spawned worker's would start from the peak of the process
+that started it. Under fork a worker counts the pages it shares with
+that process as its own, so the peaks under `reduce.block_size` and
+`max_worker_peak_gb` overstate what a worker alone holds, which errs on
+the side of the budget. The growth, the difference of two peaks that
+both count those pages, is exact.
 
 Every block is recorded under `reduce.block_size.every_block`, each
 worker's first block is measured, and only the run's first block is

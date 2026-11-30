@@ -903,8 +903,8 @@ def _first_rows(codes: np.ndarray, card: int) -> np.ndarray:
 def _rows_in(frame: pd.DataFrame, keys: list[str], ids: set[tuple]) -> np.ndarray:
     """Boolean mask of the rows whose ``keys`` tuple is in ``ids``, the
     same as ``frame[keys].apply(tuple, axis=1).isin(ids)``."""
-    # This builds no Python tuple per row. Building one per row cost
-    # minutes and about 16 GiB at 100M rows.
+    # This builds no Python tuple per row. One per row is far slower and
+    # far larger at a hundred million rows.
     return pd.MultiIndex.from_frame(frame[keys]).isin(ids)
 
 

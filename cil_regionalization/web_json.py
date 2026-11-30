@@ -164,8 +164,7 @@ def write_document(
     """
     # Every sibling, including other products staged for the same rsync,
     # is left alone, as the comment at the top of the module says.
-    # Whitespace is about a tenth of the uncompressed document and
-    # survives gzip badly, hence the compact separators.
+    # Whitespace survives gzip badly, hence the compact separators.
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     path = out / filename

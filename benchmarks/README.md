@@ -93,6 +93,6 @@ workers mute the warning the library logs for every leaf.
 | `BENCH_WORKERS` | cores, at most 8 | pool size |
 | `BENCH_LEAVES` | 48 | leaves in one coarse pool task |
 
-A full-size leaf peaks at about 2 GiB in one process. The pool test
-uses smaller leaves by default because eight full-size workers swap on
-a 16 GB machine, and then the run measures swapping.
+The pool test uses smaller leaves by default because eight full-size
+workers swap on a laptop, and then the run measures swapping. The
+benchmark prints its times and not its memory.
