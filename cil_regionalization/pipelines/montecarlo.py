@@ -101,7 +101,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Literal, Optional, Sequence, Union
+from typing import Callable, Iterable, Literal, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
@@ -148,6 +148,13 @@ from cil_regionalization.stats import (
     check_summation,
     pooled_statistics,
     window_means,
+)
+from cil_regionalization.steps import (
+    ALLOWED,
+    COMPUTING,
+    POINTS,
+    StepConfig,
+    apply_steps,
 )
 from cil_regionalization.validate import _holding_lines
 from cil_regionalization.threads import pin_reader_threads, reader_threads
@@ -245,8 +252,7 @@ class DataConfig(_Strict):
     region dimension. The reader turns it into the source key column of
     the weights artifact, or into ``region_col`` in a run without
     weights. Every other dimension passes through as a parquet column
-    would. ``factor_cols`` names joins the value is multiplied by, each
-    at the point it was joined, before the weights.
+    would.
     """
 
     # Inferring the format from the extension invites a mismatch between
@@ -254,13 +260,24 @@ class DataConfig(_Strict):
     format: Literal["parquet", "csv", "netcdf"] = "parquet"
     value_col: str = "value"
     denominator_col: Optional[str] = None
-    factor_cols: list[str] = Field(default_factory=list)
     kind: VariableKind
     version: str = Field(min_length=1)
     group_col: Optional[str] = None
     region_dim: Optional[str] = None
     region_labels: Optional[str] = None
     region_col: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _factor_cols_is_a_step(cls, data):
+        if isinstance(data, dict) and "factor_cols" in data:
+            names = data["factor_cols"] or ["<join>"]
+            forms = " and ".join(
+                f'[[step]] op = "multiply", by = "{name}", at = "source"'
+                for name in names
+            )
+            raise ValueError(f"data.factor_cols is replaced by steps. Declare {forms}.")
+        return data
 
     @model_validator(mode="after")
     def _region_dim_matches_format(self) -> "DataConfig":
@@ -635,6 +652,7 @@ class MonteCarloPipelineConfig(_Strict):
     run: RunConfig = Field(default_factory=RunConfig)
     reduce: ReduceConfig = Field(default_factory=ReduceConfig)
     join: list[JoinConfig] = Field(default_factory=list)
+    step: list[StepConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _passthrough_is_coherent(self) -> "MonteCarloPipelineConfig":
@@ -712,14 +730,16 @@ class MonteCarloPipelineConfig(_Strict):
                     f"levels {self.tree.levels}. A leaf's member is read off "
                     f"its level values."
                 )
-        _check_joins(self)
+        _check_pass(self)
         return self
 
 
-def _check_joins(cfg: "MonteCarloPipelineConfig") -> None:
-    """Raise if the joins and their uses do not fit the run. A join's
-    name is a column no other part of the run has, a join keys only on
-    an earlier one, and every join is used."""
+def _check_pass(cfg: "MonteCarloPipelineConfig") -> None:
+    """Raise if the joins, the steps and their uses do not fit the run or
+    are not in the order the pass takes them. A join's name is a column
+    no other part of the run has, a join keys only on an earlier one at
+    its own point, every join is used, and a step reads a join made at
+    its own point."""
     names = [j.name for j in cfg.join]
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
@@ -750,23 +770,72 @@ def _check_joins(cfg: "MonteCarloPipelineConfig") -> None:
                 f"join {join.name!r} keys on {later}, which is not joined "
                 f"before it. A join keys only on the joins declared above it."
             )
+        made_at = {j.name: j.at for j in cfg.join[:i]}
+        elsewhere = [
+            d for d in join.keys.values() if made_at.get(d, join.at) != join.at
+        ]
+        if elsewhere:
+            raise ValueError(
+                f"join {join.name!r} at {join.at} keys on {elsewhere}, joined at "
+                f"another point. A join keys only on joins made at its own point."
+            )
+    _in_pass_order([(f"join {j.name!r} at {j.at}", j.at) for j in cfg.join], "joins")
+    _in_pass_order(
+        [(f"step {i} ({st.op} at {st.at})", st.at) for i, st in enumerate(cfg.step, 1)],
+        "steps",
+    )
+    joins_at = {j.name: j.at for j in cfg.join}
+    for i, step in enumerate(cfg.step, 1):
+        where = f"step {i} ({step.op} at {step.at})"
+        if step.at not in ALLOWED[step.op]:
+            raise ValueError(
+                f"{where}: {step.op} runs only at {list(ALLOWED[step.op])}."
+            )
+        if step.by is not None:
+            if step.by not in joins_at:
+                raise ValueError(
+                    f"{where} reads {step.by!r}, which is not a join. A step reads "
+                    f"a column a [[join]] adds."
+                )
+            if joins_at[step.by] != step.at:
+                raise ValueError(
+                    f"{where} reads {step.by!r}, joined at {joins_at[step.by]}. A "
+                    f"step reads a join made at its own point."
+                )
+        if step.op == "divide" and cfg.weights is not None:
+            raise ValueError(
+                f"{where} divides by {step.by!r} in a run with weights, which "
+                f"would sum or average ratios. Declare kind = 'ratio' with "
+                f"denominator_col = {step.by!r} for a ratio of totals, or divide "
+                f"in a run without weights."
+            )
+    denominator = cfg.data.denominator_col
+    if denominator in joins_at and joins_at[denominator] != "source":
+        raise ValueError(
+            f"data.denominator_col {denominator!r} is joined at "
+            f"{joins_at[denominator]}. A denominator is joined at source, after "
+            f"the difference, so it is not differenced."
+        )
     keyed = {d for j in cfg.join for d in j.keys.values()}
-    used = {cfg.data.denominator_col, *cfg.data.factor_cols} | keyed
+    used = {denominator} | {st.by for st in cfg.step} | keyed
     unused = [n for n in names if n not in used]
     if unused:
         raise ValueError(
             f"joins {unused} are used by nothing. A use names the column, as "
-            f"data.denominator_col, in data.factor_cols or as a later join's "
-            f"key, and an unused column would be taken as a dimension."
+            f"data.denominator_col, a step's by or a later join's key, and an "
+            f"unused column would be taken as a dimension."
         )
-    strangers = [n for n in cfg.data.factor_cols if n not in names]
-    if strangers:
-        raise ValueError(
-            f"data.factor_cols {strangers} are not joins. A factor is a "
-            f"column a [[join]] adds."
-        )
-    if len(set(cfg.data.factor_cols)) != len(cfg.data.factor_cols):
-        raise ValueError(f"data.factor_cols {cfg.data.factor_cols} repeats a name")
+
+
+def _in_pass_order(entries: list[tuple[str, str]], what: str) -> None:
+    """Raise if ``entries``, each a description and its point, are not in
+    the order the pass reaches the points in ``POINTS``."""
+    for (before, at_before), (after, at_after) in zip(entries, entries[1:]):
+        if POINTS.index(at_after) < POINTS.index(at_before):
+            raise ValueError(
+                f"{after} is listed after {before}, and the pass reaches "
+                f"{at_after} first. List the {what} in the order they run."
+            )
 
 
 def load_pipeline_config(path: str | Path) -> MonteCarloPipelineConfig:
@@ -1029,6 +1098,8 @@ def run_pipeline(
                 else None
             )
             notes = notes + _join_notes(_joins_checked(cfg, plan, artifact)[0])
+        if cfg.step:
+            notes = notes + _step_notes(cfg)
         return _with_notes(plan, notes) if notes else plan
     if plan.missing:
         shown = [str(m.path) for m in plan.missing[:10]]
@@ -1064,6 +1135,7 @@ def run_pipeline(
         "artifact_sha256": artifact_sha256,
         "join_sha256": [t.sha256 for t in join_tables],
         "joined": frozenset(j.name for j in cfg.join),
+        "steps": list(enumerate(cfg.step, 1)),
         "leaf_file": None,
     }
     if plan.leaves_manifest_path is not None:
@@ -1331,6 +1403,7 @@ def run_pipeline(
         "aggregate_threads": aggregate_threads,
         "package_versions": collect_package_versions(),
         **({"joins": _with_missing(join_records, outcomes)} if join_records else {}),
+        **({"steps": _with_bounded(_steps_record(cfg), outcomes)} if cfg.step else {}),
     }
     leaf_format.write_json(plan.manifest_path, manifest)
 
@@ -1610,7 +1683,8 @@ def _check_stage(cfg: MonteCarloPipelineConfig, stage: str) -> None:
 
 def _computed_with(cfg: MonteCarloPipelineConfig) -> frozenset[str]:
     """The joins a use computes with, which have to hold numbers."""
-    return frozenset({cfg.data.denominator_col, *cfg.data.factor_cols}) & {
+    computing = {st.by for st in cfg.step if st.op in COMPUTING}
+    return frozenset({cfg.data.denominator_col, *computing}) & {
         j.name for j in cfg.join
     }
 
@@ -1656,13 +1730,67 @@ def _join_notes(records: list[dict]) -> list[str]:
             for column, entry in record["unmatched"].items()
         )
         lacking = record["lacking"]
+        reduced = (
+            f" reduced by {record['reduce']['by']} over {record['reduce']['over']} "
+            f"from {record['reduced_from']} rows"
+            if record.get("reduce")
+            else ""
+        )
         lines.append(
-            f"join {record['name']}: {record['rows']} rows of {record['path']}, "
+            f"join {record['name']}: {record['rows']} rows of {record['path']}"
+            f"{reduced}, "
             f"values that match nothing: {unmatched or 'none checked'}, rows the "
             f"run declares and the table lacks: "
             + (str(lacking["count"]) if lacking is not None else "checked leaf by leaf")
         )
     return lines
+
+
+def _steps_record(cfg: MonteCarloPipelineConfig) -> list[dict]:
+    """The steps as the run takes them, each with its place in the list."""
+    return [{"place": i, **st.identity()} for i, st in enumerate(cfg.step, 1)]
+
+
+def _with_bounded(records: list[dict], reports: list[dict]) -> list[dict]:
+    """``records`` with, for each "min" step, the cells whose value its
+    bound took, over the leaves, and how many leaves had such cells."""
+    out = []
+    for record in records:
+        if record["op"] != "min":
+            out.append(record)
+            continue
+        counts = [r.get("bounded", {}).get(str(record["place"]), 0) for r in reports]
+        out.append(
+            {
+                **record,
+                "bounded": {
+                    "cells": int(sum(counts)),
+                    "leaves": sum(1 for c in counts if c),
+                },
+            }
+        )
+    return out
+
+
+def _step_notes(cfg: MonteCarloPipelineConfig) -> list[str]:
+    """One line a step for the dry run, in the order the pass takes them."""
+    lines = []
+    for i, step in enumerate(cfg.step, 1):
+        if step.by is not None:
+            operand = f" by {step.by}"
+        elif step.constant is not None:
+            operand = f" {step.constant:g}"
+        elif step.window is not None:
+            operand = f" over {step.window[0]}-{step.window[1]}"
+        else:
+            operand = ""
+        lines.append(f"step {i} at {step.at}: {step.op}{operand}")
+    return lines
+
+
+def _add_counts(into: dict, counts: dict) -> None:
+    for key, n in counts.items():
+        into[key] = into.get(key, 0) + n
 
 
 def _with_missing(records: list[dict], reports: list[dict]) -> list[dict]:
@@ -1789,7 +1917,7 @@ def _aggregation_identity(
 
 # Keys of the identity only a run that uses them has, so that the
 # identity of every other run is what it was.
-_OPTIONAL_IDENTITY = ("joins", "factor_cols")
+_OPTIONAL_IDENTITY = ("joins", "steps")
 
 
 def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
@@ -1808,7 +1936,7 @@ def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
         "subtract_filename": cfg.tree.subtract_filename,
         "levels": list(cfg.tree.levels),
         **({"joins": [j.identity() for j in cfg.join]} if cfg.join else {}),
-        **({"factor_cols": list(cfg.data.factor_cols)} if cfg.data.factor_cols else {}),
+        **({"steps": [st.identity() for st in cfg.step]} if cfg.step else {}),
     }
 
 
@@ -1859,6 +1987,7 @@ def _begin_leaves(
         "aggregation_digest": leaf_format.canonical_digest(identity),
         "aggregate_threads": threads,
         **({"joins": list(join_records)} if join_records else {}),
+        **({"steps": _steps_record(cfg)} if cfg.step else {}),
         # recorded, and never compared
         "paths": {
             "weights_dir": cfg.weights.dir,
@@ -1929,10 +2058,13 @@ def _finish_leaves(
                     if "join_missing" in outcome
                     else {}
                 ),
+                **({"bounded": outcome["bounded"]} if "bounded" in outcome else {}),
             }
         )
     if "joins" in document:
         document = {**document, "joins": _with_missing(document["joins"], entries)}
+    if "steps" in document:
+        document = {**document, "steps": _with_bounded(document["steps"], entries)}
     leaf_format.write_json(
         plan.leaves_manifest_path,
         {
@@ -2522,6 +2654,7 @@ def _run_reduce(
         "aggregate_threads": document.get("aggregate_threads"),
         "package_versions": collect_package_versions(),
         **({"joins": document["joins"]} if "joins" in document else {}),
+        **({"steps": document["steps"]} if "steps" in document else {}),
     }
     leaf_format.write_json(plan.manifest_path, manifest)
     return PipelineResult(
@@ -2802,16 +2935,20 @@ def _subtract_leaf(
     data_cfg: DataConfig,
     artifact: "WeightsArtifact",
     joined: frozenset[str] = frozenset(),
+    prepare: Optional[Callable[[pd.DataFrame], pd.DataFrame]] = None,
 ) -> pd.DataFrame:
     """``frame`` with the values of the file at ``path`` taken off, row
-    for row, in a float64 value column. In the projection trees this is
-    the scenario file minus its histclim sibling, before any weighting.
-    Raises if the two files differ in columns, if a key repeats in
-    either, or if a row of either has no match in the other. They are
-    one projection under two climates, so a row in one alone means the
-    other is incomplete.
+    for row, in a float64 value column. ``prepare`` takes the file
+    through what the leaf went through before the difference. In the
+    projection trees this is the scenario file minus its histclim
+    sibling, before any weighting. Raises if the two files differ in
+    columns, if a key repeats in either, or if a row of either has no
+    match in the other. They are one projection under two climates, so
+    a row in one alone means the other is incomplete.
     """
     other = _read_leaf(path, data_cfg, artifact, joined)
+    if prepare is not None:
+        other = prepare(other)
     keys = [c for c in frame.columns if c != data_cfg.value_col]
     if sorted(other.columns) != sorted(frame.columns):
         raise ValueError(
@@ -2882,32 +3019,77 @@ def _process_leaf(task: tuple) -> dict:
                 "started with. Their files changed during the run."
             )
         joined = job["joined"]
-        frame = _read_leaf(leaf.path, data_cfg, artifact, joined)
+        labels = leaf.labels(levels)
+        file_joins = [t for t in joins if t.config.at == "file"]
+        source_joins = [t for t in joins if t.config.at == "source"]
+        file_steps = [(i, st) for i, st in job["steps"] if st.at == "file"]
+        source_steps = [(i, st) for i, st in job["steps"] if st.at == "source"]
+        missing: dict[str, int] = {}
+        bounded: dict[int, int] = {}
+
+        def at_file(frame: pd.DataFrame, path: Path) -> pd.DataFrame:
+            # each file on its own, before the difference, so a level is
+            # transformed before it is differenced
+            if file_joins:
+                frame, lacks = join_leaf(frame, labels, file_joins, str(path))
+                _add_counts(missing, lacks)
+            if file_steps:
+                frame, took = apply_steps(
+                    frame,
+                    file_steps,
+                    data_cfg.value_col,
+                    stats_cfg.time_col,
+                    joined,
+                    str(path),
+                )
+                _add_counts(bounded, took)
+            return frame.drop(columns=[t.config.name for t in file_joins])
+
+        frame = at_file(_read_leaf(leaf.path, data_cfg, artifact, joined), leaf.path)
         if leaf.subtract_path is not None:
             frame = _subtract_leaf(
-                frame, leaf.subtract_path, data_cfg, artifact, joined
+                frame,
+                leaf.subtract_path,
+                data_cfg,
+                artifact,
+                joined,
+                prepare=lambda other: at_file(other, leaf.subtract_path),
             )
-        labels = leaf.labels(levels)
         for name in labels:
             if name in frame.columns:
                 raise ValueError(
                     f"leaf already has a column named {name!r}; tree level "
                     f"names must not collide with leaf columns"
                 )
-        join_missing = None
-        if joins:
+        if source_joins:
             # after the difference, so a joined denominator is not
             # differenced, and at source regions and years, so a ratio is
             # one of totals
-            frame, join_missing = join_leaf(frame, labels, joins, str(leaf.path))
-            for name in data_cfg.factor_cols:
-                frame[data_cfg.value_col] = (
-                    frame[data_cfg.value_col].astype("float64") * frame[name]
-                )
+            frame, lacks = join_leaf(frame, labels, source_joins, str(leaf.path))
+            _add_counts(missing, lacks)
+        if source_steps:
+            frame, took = apply_steps(
+                frame,
+                source_steps,
+                data_cfg.value_col,
+                stats_cfg.time_col,
+                joined,
+                str(leaf.path),
+            )
+            _add_counts(bounded, took)
+        if source_joins:
             # what no step after this one reads would be a dimension
             frame = frame.drop(
-                columns=[n for n in joined if n != data_cfg.denominator_col]
+                columns=[
+                    t.config.name
+                    for t in source_joins
+                    if t.config.name != data_cfg.denominator_col
+                ]
             )
+        join_missing = missing if joins else None
+        cells_bounded = {
+            str(i): bounded.get(i, 0) for i, st in job["steps"] if st.op == "min"
+        } or None
 
         if artifact is None:
             # passthrough: the leaf's own regions are the product rows,
@@ -2976,6 +3158,7 @@ def _process_leaf(task: tuple) -> dict:
                 "target_coverage": targets,
                 "said": said,
                 **({"join_missing": join_missing} if join_missing is not None else {}),
+                **({"bounded": cells_bounded} if cells_bounded is not None else {}),
                 "mass_balance_rel_error": rel_error,
                 "output": str(leaf.output_path),
                 "worker_peak_gb": round(_peak_rss_gb(), 2),
@@ -3031,6 +3214,7 @@ def _process_leaf(task: tuple) -> dict:
             "target_coverage": targets,
             "said": said,
             **({"join_missing": join_missing} if join_missing is not None else {}),
+            **({"bounded": cells_bounded} if cells_bounded is not None else {}),
             "mass_balance_rel_error": rel_error,
             "output": str(leaf.output_path) if leaf.output_path else None,
             "worker_peak_gb": round(_peak_rss_gb(), 2),

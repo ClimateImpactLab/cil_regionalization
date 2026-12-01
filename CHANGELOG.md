@@ -2,10 +2,13 @@
 
 ## Unreleased
 
+- New: a `[[step]]` transforms each cell's value in the leaf pass by `exp`, `add`, `multiply`, `min`, `divide` or `recentre`, at `"file"` on each file before the histclim difference or at `"source"` after it.
+- New: a `[[join]]` can be made at `"file"` and can reduce its table over named columns by their maximum before it joins.
+- `data.factor_cols` is replaced by a `[[step]]` with `op = "multiply"`, and a config that names it is refused with that step.
 - A ratio sums its numerator and its denominator over the same sources, those with both, so a file already made from sources missing one side has to be made again.
 - A join that feeds a ratio may declare `on_missing = "nan"`, and a row it lacks takes its source out of both sums and shows in `weight_share`.
 - Each process of a pipeline run sets the threads Arrow's readers take to its share of the CPUs the job was allotted and records them, so a run's memory no longer follows the shell it was submitted from.
-- New: a `[[join]]` adds a column from a table to each leaf's rows, which `data.denominator_col`, `data.factor_cols` or a later join's keys name.
+- New: a `[[join]]` adds a column from a table to each leaf's rows, which `data.denominator_col`, a step or a later join's keys name.
 - A ratio can be taken of a histclim difference when its denominator is joined from a table.
 - A pipeline config that needs an extra the environment does not have is refused before the tree is walked, by the dry run as well.
 - The pipeline logs the source units its leaves skip and the targets they leave out or rest on part of once for the run instead of once a leaf.

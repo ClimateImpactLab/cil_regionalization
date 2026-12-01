@@ -65,9 +65,15 @@ def _join(name: str, path: str, value: str, **extra) -> dict:
     }
 
 
-def _raw(weights_dir, tree, out, joins, **data) -> dict:
+def _multiply(name: str) -> dict:
+    """A step that multiplies the value by the join ``name``."""
+    return {"op": "multiply", "by": name, "at": "source"}
+
+
+def _raw(weights_dir, tree, out, joins, steps=(), **data) -> dict:
     raw = _pipeline_cfg(weights_dir, tree, out, levels=_LEVELS).model_dump()
     raw["join"] = joins
+    raw["step"] = list(steps)
     raw["data"].update(data)
     return raw
 
@@ -194,7 +200,7 @@ class TestUses:
                 tree,
                 tmp_path / "a",
                 [_join("price", table, "usd")],
-                factor_cols=["price"],
+                steps=[_multiply("price")],
             )
         ).stats
         plain = _run(_raw(weights_dir, multiplied, tmp_path / "b", [])).stats
@@ -241,7 +247,9 @@ class TestUses:
             },
             {**_join("price", prices, "usd"), "keys": {"iso": "country", "yr": "year"}},
         ]
-        joined = _run(raw(tree, tmp_path / "a", joins, factor_cols=["price"])).stats
+        joined = _run(
+            raw(tree, tmp_path / "a", joins, steps=[_multiply("price")])
+        ).stats
         plain = _run(raw(multiplied, tmp_path / "b", [])).stats
         assert "country" not in joined.columns and "price" not in joined.columns
         pd.testing.assert_frame_equal(joined, plain)
@@ -261,7 +269,7 @@ class TestUses:
                 tree,
                 tmp_path / "a",
                 [_join("price", parquet, "usd")],
-                factor_cols=["price"],
+                steps=[_multiply("price")],
             )
         ).stats
         b = _run(
@@ -270,7 +278,7 @@ class TestUses:
                 tree,
                 tmp_path / "b",
                 [_join("price", str(netcdf), "usd", format="netcdf")],
-                factor_cols=["price"],
+                steps=[_multiply("price")],
             )
         ).stats
         pd.testing.assert_frame_equal(a, b)
@@ -288,7 +296,7 @@ class TestTheTable:
             tree,
             tmp_path / "out",
             [_join("price", table, "usd", **join)],
-            factor_cols=["price"],
+            steps=[_multiply("price")],
         )
         with pytest.raises(ValueError, match=match):
             _run(raw, dry_run=True)
@@ -376,7 +384,7 @@ class TestTheRecord:
                 tree,
                 out,
                 [_join("price", table, "usd", on_missing="nan")],
-                factor_cols=["price"],
+                steps=[_multiply("price")],
             )
         )
         record = _manifest(out)["joins"][0]
@@ -409,7 +417,7 @@ class TestTheRecord:
             tree,
             tmp_path / "out",
             [_join("price", table, "usd")],
-            factor_cols=["price"],
+            steps=[_multiply("price")],
         )
         raw["weights"] = None
         with pytest.raises(
@@ -438,10 +446,11 @@ class TestTheConfig:
         self, weights_dir, tmp_path, change, match
     ):
         join = {**_join("price", "/t.parquet", "usd"), **change}
-        factor = [join["name"]]
         with pytest.raises(ValueError, match=match):
             MonteCarloPipelineConfig.model_validate(
-                self._raw(weights_dir, tmp_path, [join], factor_cols=factor)
+                self._raw(
+                    weights_dir, tmp_path, [join], steps=[_multiply(join["name"])]
+                )
             )
 
     def test_at_has_no_default(self, weights_dir, tmp_path):
@@ -449,7 +458,7 @@ class TestTheConfig:
         del join["at"]
         with pytest.raises(ValueError, match=r"join\.0\.at\s+Field required"):
             MonteCarloPipelineConfig.model_validate(
-                self._raw(weights_dir, tmp_path, [join], factor_cols=["price"])
+                self._raw(weights_dir, tmp_path, [join], steps=[_multiply("price")])
             )
 
     def test_a_join_nothing_uses_is_refused(self, weights_dir, tmp_path):
@@ -464,7 +473,9 @@ class TestTheConfig:
         second = {**_join("country", "/c.parquet", "iso"), "keys": {"ir": "unit_id"}}
         with pytest.raises(ValueError, match=r"keys on \['country'\], which is not"):
             MonteCarloPipelineConfig.model_validate(
-                self._raw(weights_dir, tmp_path, [first, second], factor_cols=["price"])
+                self._raw(
+                    weights_dir, tmp_path, [first, second], steps=[_multiply("price")]
+                )
             )
 
     def test_a_denominator_of_the_leaf_still_refuses_a_subtraction(
@@ -489,7 +500,7 @@ class TestTheTwoStages:
             tree,
             tmp_path / "out",
             [_join("price", table, "usd")],
-            factor_cols=["price"],
+            steps=[_multiply("price")],
         )
         raw["output"]["write_leaves"] = True
         _run(raw, stage="aggregate")
@@ -516,7 +527,7 @@ class TestTheTwoStages:
         """It went red with only the config's own keys compared."""
         raw, _ = self._aggregated(weights_dir, tmp_path)
         raw["join"] = []
-        raw["data"]["factor_cols"] = []
+        raw["step"] = []
         with pytest.raises(ValueError, match=r"aggregated with joins = \["):
             _run(raw, stage="reduce")
 
@@ -532,7 +543,7 @@ class TestTheTwoStages:
             tree,
             tmp_path / "out",
             [_join("price", table, "usd")],
-            factor_cols=["price"],
+            steps=[_multiply("price")],
         )
         real = montecarlo._init_worker
 
@@ -560,7 +571,7 @@ def test_the_dry_run_says_what_it_found(weights_dir, tmp_path):
             tree,
             tmp_path / "out",
             [_join("price", table, "usd")],
-            factor_cols=["price"],
+            steps=[_multiply("price")],
         ),
         dry_run=True,
     )
