@@ -272,6 +272,7 @@ class TestJudged:
             "peak_after_block_bytes": None if growth is None else 10**9 + growth,
             "measure_unavailable": unavailable,
             "start_method": "fork",
+            "threads": {"threads": 1},
         }
 
     def _record(self, first, plan=None):

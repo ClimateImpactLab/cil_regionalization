@@ -48,6 +48,7 @@ from cil_regionalization.reduce.base import (
     ReduceRequest,
 )
 from cil_regionalization.resident import peak_resident_bytes as _peak_resident_bytes
+from cil_regionalization.threads import pin_reader_threads, reader_threads
 from cil_regionalization.resident import readings as _readings
 from cil_regionalization.stats import (
     GroupError,
@@ -332,6 +333,7 @@ class PandasBlocks(ReduceBackend):
                 f"{plan['rows_in_largest_block']:,} rows",
                 f"  {n_blocks} opens a leaf, {n_blocks * n_leaves:,} in all",
                 sized,
+                _threads_line(plan["n_workers"]),
             ],
         }
 
@@ -378,6 +380,17 @@ class PandasBlocks(ReduceBackend):
         return stats[request.columns], report
 
 
+def _threads_line(n_workers: int) -> str:
+    """What the dry run says of the threads each worker's readers take."""
+    record = reader_threads(n_workers)
+    return (
+        f"  Arrow's readers take {record['threads']} "
+        f"{'thread' if record['threads'] == 1 else 'threads'} in each of "
+        f"{n_workers} {'worker' if n_workers == 1 else 'workers'}, from "
+        f"{record['from']}."
+    )
+
+
 def _block_size_record(request: ReduceRequest, plan: dict, first: dict) -> dict:
     """The manifest's account of how the blocks were sized, the estimate
     and the measurement of the first block side by side, and whether the
@@ -413,6 +426,9 @@ def _block_size_record(request: ReduceRequest, plan: dict, first: dict) -> dict:
         "peak_after_block_bytes": first["peak_after_block_bytes"],
         "measured_block": list(first["block"]),
         "start_method": first["start_method"],
+        # what the measurement holds for, since the memory a block takes
+        # follows the threads its readers decode with
+        "threads": first["threads"],
         "measure": (
             f"the growth of the peak resident memory of the worker that built "
             f"the first block, read as {resident.reading() or 'nothing'} on "
@@ -471,7 +487,7 @@ def _run_blocks(request: ReduceRequest, blocks, n_workers: int, judge) -> list[d
         return []
     first, rest = blocks[0], blocks[1:]
     if n_workers == 1:
-        _init_worker(request, own_process=False)
+        _init_worker(request, own_process=False, readers=1)
         results = [_measured_block(first)]
         results[0]["start_method"] = None
         judge(results[0])
@@ -487,7 +503,7 @@ def _run_blocks(request: ReduceRequest, blocks, n_workers: int, judge) -> list[d
         max_workers=n_workers,
         mp_context=context,
         initializer=_init_worker,
-        initargs=(request,),
+        initargs=(request, True, n_workers),
     )
     try:
         results.append(
@@ -536,6 +552,7 @@ def _measured_block(block: tuple[int, int]) -> dict:
     what the worker holds for every block, its imports and its target
     table, is outside it."""
     result = _read_block(block)
+    result["threads"] = _STATE["threads"]
     setup = result["reading"]["peak_before_bytes"]
     peak = result["reading"]["peak_after_bytes"]
     growth, unavailable = _growth(setup, peak, _STATE["own_process"])
@@ -686,12 +703,21 @@ def _log_block(results: list[dict], n_blocks: int) -> None:
 _STATE: dict = {}
 
 
-def _init_worker(request: ReduceRequest, own_process: bool = True) -> None:
-    """Load what every block needs. ``own_process`` is False where the
+def _init_worker(
+    request: ReduceRequest, own_process: bool = True, readers: int = 1
+) -> None:
+    """Load what every block needs, and set the threads Arrow's readers
+    take to this worker's share of the allotted CPUs, one of ``readers``
+    processes that read at once. ``own_process`` is False where the
     blocks run in the process that planned the run, whose peak resident
     memory is not the worker's own."""
-    # a forked worker starts with the state of the process it came from
-    _STATE.update(own_process=own_process, blocks_read=0)
+    # a forked worker starts with the state of the process it came from,
+    # and a spawned one with the pools of the environment that launched it
+    _STATE.update(
+        own_process=own_process,
+        blocks_read=0,
+        threads=pin_reader_threads(readers),
+    )
     targets = leaf_format.TargetTable.read(
         Path(request.leaves_root) / request.targets_file
     )
