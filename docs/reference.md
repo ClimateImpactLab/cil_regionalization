@@ -1344,13 +1344,15 @@ For ``netcdf`` leaves, which need the ``[netcdf]`` extra,
 region dimension. The reader turns it into the source key column of
 the weights artifact, or into ``region_col`` in a run without
 weights. Every other dimension passes through as a parquet column
-would.
+would. ``factor_cols`` names joins the value is multiplied by, each
+at the point it was joined, before the weights.
 
 | key | type | default |
 | --- | --- | --- |
 | `format` | "parquet" or "csv" or "netcdf" | "parquet" |
 | `value_col` | str | "value" |
 | `denominator_col` | str | not set |
+| `factor_cols` | list[str] | [] |
 | `kind` | "extensive" or "intensive" or "ratio" | required |
 | `version` | str, not empty | required |
 | `group_col` | str | not set |
@@ -1510,3 +1512,26 @@ needed and neither has a default. ``n_workers`` defaults to
 | `memory_gb` | float, above 0 | not set |
 | `targets_per_block` | int, at least 1 | not set |
 | `n_workers` | int, at least 1 | not set |
+
+### `[[join]]`
+
+A list of tables, each with these keys.
+
+One table joined onto each leaf's rows as the column ``name``.
+``keys`` maps each key column of the table to a dimension of the
+run, and ``fixed`` holds a key column of the table at one value.
+``at`` has no default and only "source" is built, where a row is a
+source region in a year. A run row with no table row, or with a NaN
+value, is refused under ``on_missing = "error"`` and becomes NaN
+under "nan".
+
+| key | type | default |
+| --- | --- | --- |
+| `name` | str, not empty | required |
+| `path` | str, not empty | required |
+| `format` | "parquet" or "csv" or "netcdf" | required |
+| `value` | str, not empty | required |
+| `keys` | dict[str, str], not empty | required |
+| `fixed` | dict[str, str or int or float] | {} |
+| `at` | "source" or "target" | required |
+| `on_missing` | "error" or "nan" | "error" |

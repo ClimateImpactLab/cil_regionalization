@@ -213,6 +213,50 @@ weights and take one quadratic form against the embedded covariance
 matrix (`aggregate_gradient` and `delta_method`); summing
 independently drawn region values understates the aggregate spread.
 
+## Joining a table
+
+A `[[join]]` adds one column from a table to each leaf's rows, under
+the name it gives, and a use names that column: `data.denominator_col`,
+`data.factor_cols`, or the keys of a later join. The join is made after
+the histclim difference and before the weights, where a row is one
+source region in one year. So a ratio is one of totals, and a factor
+multiplies before anything is summed.
+
+```toml
+[[join]]
+name = "pop"
+path = "tables/population.parquet"
+format = "parquet"           # parquet, csv or netcdf
+value = "people"
+keys = { region = "hierid", yr = "year", scenario = "ssp" }
+fixed = { sex = "all" }
+at = "source"
+on_missing = "error"         # "nan" lets the rows the table lacks through
+
+[data]
+kind = "ratio"
+denominator_col = "pop"
+```
+
+`keys` maps a column of the table to a dimension of the run, which is a
+leaf column, a tree level, or the column of an earlier join. `fixed`
+holds a column of the table at one value. `at` has no default, and only
+`"source"` is built. Two joins compose. A table of region to country
+adds a country column that only the next join keys on, so a national
+table reaches a run without weights.
+
+Before the tree is walked, the dry run as well, a table is refused if it
+holds statistics, if a key repeats, if a value a use computes with is
+not a number, if a key column holds another kind of value than its
+dimension, or if a key column matches none of the run's values. A row
+the run declares and the table lacks or holds as NaN is refused under
+`"error"` and counted under `"nan"`. Without weights the regions are
+known only in the leaves, and each leaf refuses its own. A ratio refuses
+`"nan"`, since its numerator and its denominator are summed apart. The
+path is local. The manifest records each join with the hash of its
+table, the values that match nothing and the rows it lacked, and a
+reduce refuses leaves joined with another table.
+
 ## Climate model weights
 
 Climate Impact Lab projections weight climate models by the SMME

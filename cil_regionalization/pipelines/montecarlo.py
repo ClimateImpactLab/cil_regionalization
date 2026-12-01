@@ -93,6 +93,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import sys
 import warnings
@@ -114,6 +115,14 @@ else:  # pragma: no cover
 from cil_regionalization import leaves as leaf_format
 from cil_regionalization.apply import SHARE_COLUMN, WeightsArtifact, apply_weights
 from cil_regionalization.config import SourceUnitPolicies, _Strict
+from cil_regionalization.joins import (
+    JoinConfig,
+    JoinTable,
+    check_up_front,
+    file_sha256,
+    join_leaf,
+    load_table,
+)
 from cil_regionalization.manifest import collect_package_versions
 from cil_regionalization.model_weights import ModelWeights, read_model_weights
 from cil_regionalization.model_weights import _listed as _quoted_list
@@ -124,7 +133,13 @@ from cil_regionalization.reduce import (
     get_backend,
 )
 from cil_regionalization.resident import peak_resident_bytes
-from cil_regionalization.statistics_input import refuse_statistics
+from cil_regionalization.statistics_input import (
+    PLAIN_MEDIAN_COLUMN,
+    QUANTILE_COLUMN,
+    QUANTILE_NAME_RE,
+    STATISTIC_COLUMN,
+    refuse_statistics,
+)
 from cil_regionalization.stats import (
     _quantile_label,
     _warn_if_unweighted_models,
@@ -230,7 +245,8 @@ class DataConfig(_Strict):
     region dimension. The reader turns it into the source key column of
     the weights artifact, or into ``region_col`` in a run without
     weights. Every other dimension passes through as a parquet column
-    would.
+    would. ``factor_cols`` names joins the value is multiplied by, each
+    at the point it was joined, before the weights.
     """
 
     # Inferring the format from the extension invites a mismatch between
@@ -238,6 +254,7 @@ class DataConfig(_Strict):
     format: Literal["parquet", "csv", "netcdf"] = "parquet"
     value_col: str = "value"
     denominator_col: Optional[str] = None
+    factor_cols: list[str] = Field(default_factory=list)
     kind: VariableKind
     version: str = Field(min_length=1)
     group_col: Optional[str] = None
@@ -617,6 +634,7 @@ class MonteCarloPipelineConfig(_Strict):
     policies: SourceUnitPolicies = Field(default_factory=SourceUnitPolicies)
     run: RunConfig = Field(default_factory=RunConfig)
     reduce: ReduceConfig = Field(default_factory=ReduceConfig)
+    join: list[JoinConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _passthrough_is_coherent(self) -> "MonteCarloPipelineConfig":
@@ -665,11 +683,14 @@ class MonteCarloPipelineConfig(_Strict):
         if (
             self.tree.subtract_filename is not None
             and self.data.denominator_col is not None
+            and self.data.denominator_col not in {j.name for j in self.join}
         ):
             raise ValueError(
-                "tree.subtract_filename with data.denominator_col is not "
-                "supported: differencing a ratio's numerator and denominator "
-                "is a different operation from differencing a value"
+                "tree.subtract_filename with a data.denominator_col of the "
+                "leaf is not supported: differencing a ratio's numerator and "
+                "denominator is a different operation from differencing a "
+                "value. A denominator joined from a table is joined after "
+                "the difference."
             )
         if (
             self.stats.model_weight_level is not None
@@ -691,7 +712,73 @@ class MonteCarloPipelineConfig(_Strict):
                     f"levels {self.tree.levels}. A leaf's member is read off "
                     f"its level values."
                 )
+        _check_joins(self)
         return self
+
+
+def _check_joins(cfg: "MonteCarloPipelineConfig") -> None:
+    """Raise if the joins and their uses do not fit the run. A join's
+    name is a column no other part of the run has, a join keys only on
+    an earlier one, every join is used, and a column the arithmetic of a
+    ratio meets is never NaN."""
+    names = [j.name for j in cfg.join]
+    twice = sorted({n for n in names if names.count(n) > 1})
+    if twice:
+        raise ValueError(f"join names {twice} are used twice")
+    taken = {
+        "a tree level": set(cfg.tree.levels),
+        "data.value_col": {cfg.data.value_col},
+        "data.group_col": {cfg.data.group_col} - {None},
+        "stats.time_col": {cfg.stats.time_col},
+        "stats.sample_dims": set(cfg.stats.sample_dims),
+    }
+    marks = (STATISTIC_COLUMN, PLAIN_MEDIAN_COLUMN, QUANTILE_COLUMN)
+    for i, join in enumerate(cfg.join):
+        for what, columns in taken.items():
+            if join.name in columns:
+                raise ValueError(
+                    f"join {join.name!r} has the name of {what}. A join adds "
+                    f"a column, so its name has to be new."
+                )
+        if join.name in marks or QUANTILE_NAME_RE.search(join.name):
+            raise ValueError(
+                f"join {join.name!r} has a name that marks statistics. Name "
+                f"it for what it holds."
+            )
+        later = [d for d in join.keys.values() if d in names[i:]]
+        if later:
+            raise ValueError(
+                f"join {join.name!r} keys on {later}, which is not joined "
+                f"before it. A join keys only on the joins declared above it."
+            )
+    keyed = {d for j in cfg.join for d in j.keys.values()}
+    used = {cfg.data.denominator_col, *cfg.data.factor_cols} | keyed
+    unused = [n for n in names if n not in used]
+    if unused:
+        raise ValueError(
+            f"joins {unused} are used by nothing. A use names the column, as "
+            f"data.denominator_col, in data.factor_cols or as a later join's "
+            f"key, and an unused column would be taken as a dimension."
+        )
+    strangers = [n for n in cfg.data.factor_cols if n not in names]
+    if strangers:
+        raise ValueError(
+            f"data.factor_cols {strangers} are not joins. A factor is a "
+            f"column a [[join]] adds."
+        )
+    if len(set(cfg.data.factor_cols)) != len(cfg.data.factor_cols):
+        raise ValueError(f"data.factor_cols {cfg.data.factor_cols} repeats a name")
+    if cfg.data.kind == "ratio":
+        # apply_weights sums a ratio's numerator and denominator apart, so
+        # a source with one of them NaN would count in the other
+        fed = {cfg.data.denominator_col, *cfg.data.factor_cols}
+        nan = [j.name for j in cfg.join if j.name in fed and j.on_missing == "nan"]
+        if nan:
+            raise ValueError(
+                f"joins {nan} feed a ratio and declare on_missing = 'nan'. A "
+                f"source with a NaN numerator or denominator would still count "
+                f"in the other sum, so a ratio refuses missing rows."
+            )
 
 
 def load_pipeline_config(path: str | Path) -> MonteCarloPipelineConfig:
@@ -723,6 +810,9 @@ def load_pipeline_config(path: str | Path) -> MonteCarloPipelineConfig:
             block = block.get(section) if isinstance(block, dict) else None
         if isinstance(block, dict) and isinstance(block.get(key), str):
             block[key] = _resolve(block[key])
+    for entry in data.get("join") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            entry["path"] = _resolve(entry["path"])
     return MonteCarloPipelineConfig.model_validate(data)
 
 
@@ -943,9 +1033,15 @@ def run_pipeline(
         _check_methods_supported(cfg, backend)
         warming = _warming_levels(cfg, plan)
     if dry_run:
-        if by_blocks:
-            return _with_notes(plan, _blocks_before_aggregation(cfg, plan, warming))
-        return plan
+        notes = _blocks_before_aggregation(cfg, plan, warming) if by_blocks else []
+        if cfg.join:
+            artifact = (
+                _load_artifact(cfg.weights.dir, cfg.weights.stem)[0]
+                if cfg.weights is not None
+                else None
+            )
+            notes = notes + _join_notes(_joins_checked(cfg, plan, artifact)[0])
+        return _with_notes(plan, notes) if notes else plan
     if plan.missing:
         shown = [str(m.path) for m in plan.missing[:10]]
         raise ValueError(
@@ -965,6 +1061,9 @@ def run_pipeline(
         list(artifact.schema.id_fields) if artifact is not None else [],
     )
     model_weights = _model_weights(cfg) if stage != "aggregate" else None
+    join_records, join_tables = (
+        _joins_checked(cfg, plan, artifact) if cfg.join else ([], [])
+    )
 
     # as many processes read as there are workers, or the parent alone
     readers = (
@@ -975,16 +1074,20 @@ def run_pipeline(
     job = {
         "reduce": stage == "all" and not by_blocks,
         "artifact_sha256": artifact_sha256,
+        "join_sha256": [t.sha256 for t in join_tables],
+        "joined": frozenset(j.name for j in cfg.join),
         "leaf_file": None,
     }
     if plan.leaves_manifest_path is not None:
         targets = leaf_format.TargetTable.from_frame(
             artifact.frame, artifact.schema.id_fields
         )
-        identity = _aggregation_identity(cfg, artifact, artifact_sha256)
+        identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
         # Nothing has been created under the output directory so far.
         # The config, the level names and the model weights are checked.
-        leaves_document = _begin_leaves(cfg, plan, targets, identity, aggregate_threads)
+        leaves_document = _begin_leaves(
+            cfg, plan, targets, identity, aggregate_threads, join_records
+        )
         job["leaf_file"] = {
             # read here and sent along, because a worker that is spawned
             # imports the module afresh
@@ -1010,6 +1113,8 @@ def run_pipeline(
         cfg.weights.stem if cfg.weights is not None else None,
         model_weights,
         readers,
+        list(cfg.join),
+        _computed_with(cfg),
     )
     # the log states which code ran: an editable install picks up
     # whatever is on disk at launch, so the file path plus this marker
@@ -1237,6 +1342,7 @@ def run_pipeline(
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": aggregate_threads,
         "package_versions": collect_package_versions(),
+        **({"joins": _with_missing(join_records, outcomes)} if join_records else {}),
     }
     leaf_format.write_json(plan.manifest_path, manifest)
 
@@ -1514,6 +1620,81 @@ def _check_stage(cfg: MonteCarloPipelineConfig, stage: str) -> None:
             )
 
 
+def _computed_with(cfg: MonteCarloPipelineConfig) -> frozenset[str]:
+    """The joins a use computes with, which have to hold numbers."""
+    return frozenset({cfg.data.denominator_col, *cfg.data.factor_cols}) & {
+        j.name for j in cfg.join
+    }
+
+
+def _joins_checked(
+    cfg: MonteCarloPipelineConfig,
+    plan: PipelinePlan,
+    artifact: Optional[WeightsArtifact],
+) -> tuple[list[dict], list[JoinTable]]:
+    """The record of each join and its table, checked against what the
+    run declares, its source units, the years its statistics take and
+    the level values of its leaves."""
+    numeric = _computed_with(cfg)
+    tables = [load_table(j, numeric=j.name in numeric) for j in cfg.join]
+    known = {}
+    if artifact is not None:
+        source_keys = list(artifact.schema.source_units.key_columns)
+        # a key of several columns is checked leaf by leaf, since its
+        # columns one by one would ask for every combination
+        if len(source_keys) == 1:
+            known[source_keys[0]] = pd.Series(artifact.frame[source_keys[0]].unique())
+    years = sorted(
+        {
+            year
+            for lo, hi in _windows(cfg)
+            for year in range(math.ceil(lo), math.floor(hi) + 1)
+        }
+    )
+    level_rows = pd.DataFrame(
+        [leaf.labels(cfg.tree.levels) for leaf in plan.leaves],
+        columns=cfg.tree.levels,
+    )
+    records = check_up_front(tables, known, cfg.stats.time_col, years, level_rows)
+    return records, tables
+
+
+def _join_notes(records: list[dict]) -> list[str]:
+    """One line a join for the dry run."""
+    lines = []
+    for record in records:
+        unmatched = ", ".join(
+            f"{column} {entry['count']}"
+            for column, entry in record["unmatched"].items()
+        )
+        lacking = record["lacking"]
+        lines.append(
+            f"join {record['name']}: {record['rows']} rows of {record['path']}, "
+            f"values that match nothing: {unmatched or 'none checked'}, rows the "
+            f"run declares and the table lacks: "
+            + (str(lacking["count"]) if lacking is not None else "checked leaf by leaf")
+        )
+    return lines
+
+
+def _with_missing(records: list[dict], reports: list[dict]) -> list[dict]:
+    """``records`` with the rows each join found no value for, over the
+    leaves, and how many leaves had such rows."""
+    out = []
+    for record in records:
+        counts = [r.get("join_missing", {}).get(record["name"], 0) for r in reports]
+        out.append(
+            {
+                **record,
+                "missing": {
+                    "rows": int(sum(counts)),
+                    "leaves": sum(1 for c in counts if c),
+                },
+            }
+        )
+    return out
+
+
 def _check_extras(cfg: MonteCarloPipelineConfig, stage: str) -> None:
     """Raise if the run needs a package of an extra that the environment
     does not have, before the tree is walked. NetCDF leaves need xarray
@@ -1529,6 +1710,18 @@ def _check_extras(cfg: MonteCarloPipelineConfig, stage: str) -> None:
                 "data.format = 'netcdf' needs xarray, which the [netcdf] extra "
                 "installs and this environment does not have. Install "
                 "cil_regionalization[netcdf] before the run."
+            ) from error
+    netcdf = [j.name for j in cfg.join if j.format == "netcdf"]
+    if netcdf and stage != "reduce":
+        from cil_regionalization.netcdf_io import _import_xarray
+
+        try:
+            _import_xarray()
+        except ImportError as error:
+            raise ImportError(
+                f"joins {netcdf} read NetCDF tables with xarray, which the "
+                f"[netcdf] extra installs and this environment does not "
+                f"have. Install cil_regionalization[netcdf] before the run."
             ) from error
     if cfg.weights is not None and cfg.weights.dir.startswith("gs://"):
         try:
@@ -1578,11 +1771,14 @@ def _load_artifact(
 
 
 def _aggregation_identity(
-    cfg: MonteCarloPipelineConfig, artifact: WeightsArtifact, sha256: dict
+    cfg: MonteCarloPipelineConfig,
+    artifact: WeightsArtifact,
+    sha256: dict,
+    join_tables: Sequence[JoinTable] = (),
 ) -> dict:
     """What decides the content of an aggregated leaf, apart from the
-    leaf itself. It holds the hashes of the weights artifact and no
-    path."""
+    leaf itself. It holds the hashes of the weights artifact and of the
+    join tables, and no path."""
     # A path says where something was, and the hashes say what it was.
     return {
         **_config_identity(cfg),
@@ -1591,7 +1787,21 @@ def _aggregation_identity(
             "regions_version": artifact.regions_version,
             "sha256": sha256,
         },
+        **(
+            {
+                "join_tables": [
+                    {"name": t.config.name, "sha256": t.sha256} for t in join_tables
+                ]
+            }
+            if join_tables
+            else {}
+        ),
     }
+
+
+# Keys of the identity only a run that uses them has, so that the
+# identity of every other run is what it was.
+_OPTIONAL_IDENTITY = ("joins", "factor_cols")
 
 
 def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
@@ -1609,6 +1819,8 @@ def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
         "filename": cfg.tree.filename,
         "subtract_filename": cfg.tree.subtract_filename,
         "levels": list(cfg.tree.levels),
+        **({"joins": [j.identity() for j in cfg.join]} if cfg.join else {}),
+        **({"factor_cols": list(cfg.data.factor_cols)} if cfg.data.factor_cols else {}),
     }
 
 
@@ -1636,6 +1848,7 @@ def _begin_leaves(
     targets: leaf_format.TargetTable,
     identity: dict,
     threads: dict,
+    join_records: Sequence[dict] = (),
 ) -> dict:
     """Write the target table and the leaves manifest of this stem,
     marked incomplete, and return the manifest. It lists the leaf files
@@ -1657,6 +1870,7 @@ def _begin_leaves(
         "aggregation": identity,
         "aggregation_digest": leaf_format.canonical_digest(identity),
         "aggregate_threads": threads,
+        **({"joins": list(join_records)} if join_records else {}),
         # recorded, and never compared
         "paths": {
             "weights_dir": cfg.weights.dir,
@@ -1722,8 +1936,15 @@ def _finish_leaves(
                 "size": written["size"],
                 "sha256": written["sha256"],
                 "profile": profiles.index(written["profile"]),
+                **(
+                    {"join_missing": outcome["join_missing"]}
+                    if "join_missing" in outcome
+                    else {}
+                ),
             }
         )
+    if "joins" in document:
+        document = {**document, "joins": _with_missing(document["joins"], entries)}
     leaf_format.write_json(
         plan.leaves_manifest_path,
         {
@@ -1774,14 +1995,33 @@ def _check_identity(cfg: MonteCarloPipelineConfig, document: dict) -> list[str]:
     reason to refuse. It comes back as a note, and so does a weights
     artifact that is no longer where the config says."""
     recorded = document["aggregation"]
-    for key, value in _config_identity(cfg).items():
-        if recorded[key] != value:
+    ours = _config_identity(cfg)
+    for key in list(ours) + [k for k in _OPTIONAL_IDENTITY if k not in ours]:
+        if recorded.get(key) != ours.get(key):
             raise ValueError(
-                f"the leaves were aggregated with {key} = {recorded[key]!r} "
-                f"and the config has {value!r}. Stage 'reduce' pools the "
-                f"leaves as they are. To change {key}, aggregate again."
+                f"the leaves were aggregated with {key} = {recorded.get(key)!r} "
+                f"and the config has {ours.get(key)!r}. Stage 'reduce' pools "
+                f"the leaves as they are. To change {key}, aggregate again."
             )
     notes = []
+    paths = {j.name: j.path for j in cfg.join}
+    for entry in recorded.get("join_tables", []):
+        path = paths[entry["name"]]
+        try:
+            found = file_sha256(path)
+        except OSError:
+            notes.append(
+                f"the table of join {entry['name']!r} is not at {path}. The "
+                f"leaves manifest holds its hash, and the leaves are reduced "
+                f"as they are."
+            )
+            continue
+        if found != entry["sha256"]:
+            raise ValueError(
+                f"the table of join {entry['name']!r} at {path} is not the one "
+                f"the leaves were aggregated with. It hashes to {found} and "
+                f"the leaves manifest has {entry['sha256']}."
+            )
     try:
         found = _artifact_sha256(cfg.weights.dir, cfg.weights.stem)
     except OSError:
@@ -2293,6 +2533,7 @@ def _run_reduce(
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": document.get("aggregate_threads"),
         "package_versions": collect_package_versions(),
+        **({"joins": document["joins"]} if "joins" in document else {}),
     }
     leaf_format.write_json(plan.manifest_path, manifest)
     return PipelineResult(
@@ -2494,6 +2735,8 @@ def _init_worker(
     weights_stem: Optional[str],
     model_weights: Optional[ModelWeights],
     readers: int = 1,
+    joins: Sequence[JoinConfig] = (),
+    computed_with: frozenset[str] = frozenset(),
 ) -> None:
     # a spawned worker starts with the pools of the environment that
     # launched it, so each one sets its own share of the allotment
@@ -2505,23 +2748,32 @@ def _init_worker(
     )
     _WORKER_STATE["targets"] = None
     _WORKER_STATE["model_weights"] = model_weights
+    _WORKER_STATE["joins"] = [
+        load_table(j, numeric=j.name in computed_with) for j in joins
+    ]
 
 
 def _read_leaf(
-    path: Path, data_cfg: DataConfig, artifact: Optional["WeightsArtifact"]
+    path: Path,
+    data_cfg: DataConfig,
+    artifact: Optional["WeightsArtifact"],
+    joined: frozenset[str] = frozenset(),
 ) -> pd.DataFrame:
     """One leaf, read in the declared format whatever its extension.
     Raises for a NetCDF leaf if the artifact keys its sources by more
     than one column, and for a file that holds statistics, since a
     difference, an aggregation or a window mean has to be taken of
     draws."""
-    frame = _read_leaf_file(path, data_cfg, artifact)
+    frame = _read_leaf_file(path, data_cfg, artifact, joined)
     refuse_statistics(frame, source=str(path))
     return frame
 
 
 def _read_leaf_file(
-    path: Path, data_cfg: DataConfig, artifact: Optional["WeightsArtifact"]
+    path: Path,
+    data_cfg: DataConfig,
+    artifact: Optional["WeightsArtifact"],
+    joined: frozenset[str] = frozenset(),
 ) -> pd.DataFrame:
     """The rows of the file at ``path``, as `_read_leaf` gives them
     before it looks for statistics."""
@@ -2544,7 +2796,7 @@ def _read_leaf_file(
         # passthrough: no artifact to name the key; config declares it
         region_col = data_cfg.region_col
     variables = [data_cfg.value_col]
-    if data_cfg.denominator_col is not None:
+    if data_cfg.denominator_col is not None and data_cfg.denominator_col not in joined:
         variables.append(data_cfg.denominator_col)
     return read_netcdf_leaf(
         path,
@@ -2557,7 +2809,11 @@ def _read_leaf_file(
 
 
 def _subtract_leaf(
-    frame: pd.DataFrame, path: Path, data_cfg: DataConfig, artifact: "WeightsArtifact"
+    frame: pd.DataFrame,
+    path: Path,
+    data_cfg: DataConfig,
+    artifact: "WeightsArtifact",
+    joined: frozenset[str] = frozenset(),
 ) -> pd.DataFrame:
     """``frame`` with the values of the file at ``path`` taken off, row
     for row, in a float64 value column. In the projection trees this is
@@ -2567,7 +2823,7 @@ def _subtract_leaf(
     one projection under two climates, so a row in one alone means the
     other is incomplete.
     """
-    other = _read_leaf(path, data_cfg, artifact)
+    other = _read_leaf(path, data_cfg, artifact, joined)
     keys = [c for c in frame.columns if c != data_cfg.value_col]
     if sorted(other.columns) != sorted(frame.columns):
         raise ValueError(
@@ -2631,9 +2887,18 @@ def _process_leaf(task: tuple) -> dict:
                 "the weights artifact this worker loaded is not the one the "
                 "run started with. Its files changed during the run."
             )
-        frame = _read_leaf(leaf.path, data_cfg, artifact)
+        joins = _WORKER_STATE["joins"]
+        if [t.sha256 for t in joins] != job["join_sha256"]:
+            raise ValueError(
+                "the join tables this worker loaded are not those the run "
+                "started with. Their files changed during the run."
+            )
+        joined = job["joined"]
+        frame = _read_leaf(leaf.path, data_cfg, artifact, joined)
         if leaf.subtract_path is not None:
-            frame = _subtract_leaf(frame, leaf.subtract_path, data_cfg, artifact)
+            frame = _subtract_leaf(
+                frame, leaf.subtract_path, data_cfg, artifact, joined
+            )
         labels = leaf.labels(levels)
         for name in labels:
             if name in frame.columns:
@@ -2641,6 +2906,20 @@ def _process_leaf(task: tuple) -> dict:
                     f"leaf already has a column named {name!r}; tree level "
                     f"names must not collide with leaf columns"
                 )
+        join_missing = None
+        if joins:
+            # after the difference, so a joined denominator is not
+            # differenced, and at source regions and years, so a ratio is
+            # one of totals
+            frame, join_missing = join_leaf(frame, labels, joins, str(leaf.path))
+            for name in data_cfg.factor_cols:
+                frame[data_cfg.value_col] = (
+                    frame[data_cfg.value_col].astype("float64") * frame[name]
+                )
+            # what no step after this one reads would be a dimension
+            frame = frame.drop(
+                columns=[n for n in joined if n != data_cfg.denominator_col]
+            )
 
         if artifact is None:
             # passthrough: the leaf's own regions are the product rows,
@@ -2708,6 +2987,7 @@ def _process_leaf(task: tuple) -> dict:
                 "coverage": coverage,
                 "target_coverage": targets,
                 "said": said,
+                **({"join_missing": join_missing} if join_missing is not None else {}),
                 "mass_balance_rel_error": rel_error,
                 "output": str(leaf.output_path),
                 "worker_peak_gb": round(_peak_rss_gb(), 2),
@@ -2762,6 +3042,7 @@ def _process_leaf(task: tuple) -> dict:
             "coverage": coverage,
             "target_coverage": targets,
             "said": said,
+            **({"join_missing": join_missing} if join_missing is not None else {}),
             "mass_balance_rel_error": rel_error,
             "output": str(leaf.output_path) if leaf.output_path else None,
             "worker_peak_gb": round(_peak_rss_gb(), 2),
