@@ -719,8 +719,7 @@ class MonteCarloPipelineConfig(_Strict):
 def _check_joins(cfg: "MonteCarloPipelineConfig") -> None:
     """Raise if the joins and their uses do not fit the run. A join's
     name is a column no other part of the run has, a join keys only on
-    an earlier one, every join is used, and a column the arithmetic of a
-    ratio meets is never NaN."""
+    an earlier one, and every join is used."""
     names = [j.name for j in cfg.join]
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
@@ -768,17 +767,6 @@ def _check_joins(cfg: "MonteCarloPipelineConfig") -> None:
         )
     if len(set(cfg.data.factor_cols)) != len(cfg.data.factor_cols):
         raise ValueError(f"data.factor_cols {cfg.data.factor_cols} repeats a name")
-    if cfg.data.kind == "ratio":
-        # apply_weights sums a ratio's numerator and denominator apart, so
-        # a source with one of them NaN would count in the other
-        fed = {cfg.data.denominator_col, *cfg.data.factor_cols}
-        nan = [j.name for j in cfg.join if j.name in fed and j.on_missing == "nan"]
-        if nan:
-            raise ValueError(
-                f"joins {nan} feed a ratio and declare on_missing = 'nan'. A "
-                f"source with a NaN numerator or denominator would still count "
-                f"in the other sum, so a ratio refuses missing rows."
-            )
 
 
 def load_pipeline_config(path: str | Path) -> MonteCarloPipelineConfig:

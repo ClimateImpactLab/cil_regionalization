@@ -251,10 +251,10 @@ not a number, if a key column holds another kind of value than its
 dimension, or if a key column matches none of the run's values. A row
 the run declares and the table lacks or holds as NaN is refused under
 `"error"` and counted under `"nan"`. Without weights the regions are
-known only in the leaves, and each leaf refuses its own. A ratio refuses
-`"nan"`, since its numerator and its denominator are summed apart. The
-path is local. The manifest records each join with the hash of its
-table, the values that match nothing and the rows it lacked, and a
+known only in the leaves, and each leaf refuses its own. In a ratio a
+row left NaN takes its source out of both sums, and `weight_share` says
+so. The path is local. The manifest records each join with the hash of
+its table, the values that match nothing and the rows it lacked, and a
 reduce refuses leaves joined with another table.
 
 ## Climate model weights

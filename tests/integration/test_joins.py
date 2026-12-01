@@ -11,6 +11,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from cil_regionalization.apply import WeightsArtifact
 from cil_regionalization.pipelines import montecarlo
 from cil_regionalization.pipelines.montecarlo import (
     MonteCarloPipelineConfig,
@@ -128,6 +129,51 @@ class TestUses:
         raw["tree"]["filename"] = "damages.nc4"
         raw["data"].update(format="netcdf", region_dim="spatial_thing")
         assert len(_run(raw).stats) > 0
+
+    def test_a_ratio_takes_a_row_the_table_lacks_out_of_both_sums(
+        self, weights_dir, tmp_path
+    ):
+        """The table lacks u2, which under on_missing = 'nan' takes u2 out of
+        both sums, as a u2 with no value does. T1 then rests on u1 alone,
+        and its weight_share says so. It went red with the refusal of
+        on_missing = 'nan' for a ratio, and with a ratio's denominator
+        summed over every source."""
+        lacking, valueless = tmp_path / "lacking", tmp_path / "valueless"
+        _build_tree(lacking, _LEVELS)
+        _build_tree(valueless, _LEVELS)
+        for path in valueless.rglob("damages.parquet"):
+            leaf = pd.read_parquet(path)
+            leaf.loc[leaf["unit_id"] == "u2", "value"] = math.nan
+            leaf.to_parquet(path, index=False)
+        only_u1 = _by_unit_year(tmp_path / "u1.parquet", "people", {"u1": 2.0})
+        both = _by_unit_year(
+            tmp_path / "both.parquet", "people", {"u1": 2.0, "u2": 4.0}
+        )
+        ratio = {"kind": "ratio", "denominator_col": "pop"}
+        a = _run(
+            _raw(
+                weights_dir,
+                lacking,
+                tmp_path / "a",
+                [_join("pop", only_u1, "people", on_missing="nan")],
+                **ratio,
+            )
+        ).stats
+        b = _run(
+            _raw(
+                weights_dir,
+                valueless,
+                tmp_path / "b",
+                [_join("pop", both, "people")],
+                **ratio,
+            )
+        ).stats
+        pd.testing.assert_frame_equal(a, b)
+        frame = WeightsArtifact.load(weights_dir).frame
+        basis = frame[frame["target_id"] == "T1"].set_index("unit_id")["area_raw"]
+        shares = a.groupby("target_id")["weight_share"].unique()
+        assert shares["T1"].tolist() == [float(basis["u1"] / basis.sum())]
+        assert shares["T2"].tolist() == [0.0]
 
     def test_a_factor_gives_what_the_multiplied_leaves_give(
         self, weights_dir, tmp_path
@@ -419,17 +465,6 @@ class TestTheConfig:
         with pytest.raises(ValueError, match=r"keys on \['country'\], which is not"):
             MonteCarloPipelineConfig.model_validate(
                 self._raw(weights_dir, tmp_path, [first, second], factor_cols=["price"])
-            )
-
-    def test_a_ratio_refuses_missing_rows(self, weights_dir, tmp_path):
-        """apply_weights sums a ratio's two sides apart. It went red with
-        on_missing = 'nan' let through for a denominator."""
-        join = _join("pop", "/t.parquet", "people", on_missing="nan")
-        with pytest.raises(ValueError, match=r"feed a ratio and declare on_missing"):
-            MonteCarloPipelineConfig.model_validate(
-                self._raw(
-                    weights_dir, tmp_path, [join], kind="ratio", denominator_col="pop"
-                )
             )
 
     def test_a_denominator_of_the_leaf_still_refuses_a_subtraction(
