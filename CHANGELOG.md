@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Each process of a pipeline run sets the threads Arrow's readers take to its share of the CPUs the job was allotted and records them, so a run's memory no longer follows the shell it was submitted from.
 - A pipeline config that needs an extra the environment does not have is refused before the tree is walked, by the dry run as well.
 - The pipeline logs the source units its leaves skip and the targets they leave out or rest on part of once for the run instead of once a leaf.
 - The example SLURM jobs and the cluster setup script purge the loaded modules before they load their own.

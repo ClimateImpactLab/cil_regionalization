@@ -2275,6 +2275,7 @@ class TestLeafFiles:
         manifest = _leaves_manifest(out)
 
         assert sorted(manifest) == [
+            "aggregate_threads",
             "aggregation",
             "aggregation_digest",
             "complete",
@@ -4118,6 +4119,9 @@ class TestReduce:
         raw, _, out = self._aggregated(weights_dir, tmp_path)
         before = sorted(p.name for p in out.iterdir())
         plan = self._reduce(raw, memory_gb=_ONE_GROUP_GB, dry_run=True)
+        from cil_regionalization.threads import reader_threads
+
+        threads = reader_threads(1)
         assert plan.summary().splitlines() == [
             "pipeline plan: 6 declared leaves",
             f"  statistics -> {out / 'again.parquet'}",
@@ -4132,6 +4136,9 @@ class TestReduce:
             "every leaf to spread its rows over the groups alike. The first "
             "block is measured in a worker of its own, and the run is refused "
             "if it takes more than 1.25 times that.",
+            f"  Arrow's readers take {threads['threads']} "
+            f"{'thread' if threads['threads'] == 1 else 'threads'} in each of 1 "
+            f"worker, from {threads['from']}.",
             f"  leaves: every file under {out / 'leaves'} is in a leaves manifest",
         ]
         assert plan.missing == []

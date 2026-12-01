@@ -675,7 +675,16 @@ worker of its own, and measured as the growth of that worker's peak
 resident memory over the block, from the peak once the worker has set
 itself up. The manifest records the estimate and the measurement side by
 side under `reduce.block_size`, and the setup peak, which every worker
-holds before its first block. On Linux a first block that keeps 100,000
+holds before its first block. What a block takes follows the threads
+Arrow's readers decode with, so each process that reads sets them to its
+share of the CPUs the job was allotted, at least one, and to one where
+the platform does not say, whatever the shell that submitted the run
+had set. `reduce.block_size.threads` records the count beside the
+measurement, and `aggregate_threads` the aggregate's. The allocator
+Arrow takes its memory from is recorded there too and is not set. It is
+the one `ARROW_DEFAULT_MEMORY_POOL` names where the run was launched, or
+else the build's default, so the readings of two runs compare only when
+their `memory_pool` is the same. On Linux a first block that keeps 100,000
 rows or more and takes more than 1.25 times the estimate stops the run,
 with nothing written, since its blocks could take more than the budget.
 The first block stands for the others because every block of a run is

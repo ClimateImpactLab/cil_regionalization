@@ -135,6 +135,7 @@ from cil_regionalization.stats import (
     window_means,
 )
 from cil_regionalization.validate import _holding_lines
+from cil_regionalization.threads import pin_reader_threads, reader_threads
 from cil_regionalization.warming_levels import (
     GMSTTable,
     Period,
@@ -965,6 +966,11 @@ def run_pipeline(
     )
     model_weights = _model_weights(cfg) if stage != "aggregate" else None
 
+    # as many processes read as there are workers, or the parent alone
+    readers = (
+        1 if cfg.run.n_workers == 1 or len(plan.leaves) <= 1 else cfg.run.n_workers
+    )
+    aggregate_threads = reader_threads(readers)
     leaves_document = None
     job = {
         "reduce": stage == "all" and not by_blocks,
@@ -978,7 +984,7 @@ def run_pipeline(
         identity = _aggregation_identity(cfg, artifact, artifact_sha256)
         # Nothing has been created under the output directory so far.
         # The config, the level names and the model weights are checked.
-        leaves_document = _begin_leaves(cfg, plan, targets, identity)
+        leaves_document = _begin_leaves(cfg, plan, targets, identity, aggregate_threads)
         job["leaf_file"] = {
             # read here and sent along, because a worker that is spawned
             # imports the module afresh
@@ -1003,6 +1009,7 @@ def run_pipeline(
         cfg.weights.dir if cfg.weights is not None else None,
         cfg.weights.stem if cfg.weights is not None else None,
         model_weights,
+        readers,
     )
     # the log states which code ran: an editable install picks up
     # whatever is on disk at launch, so the file path plus this marker
@@ -1228,6 +1235,7 @@ def run_pipeline(
         ),
         "subtract_filename": cfg.tree.subtract_filename,
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
+        "aggregate_threads": aggregate_threads,
         "package_versions": collect_package_versions(),
     }
     leaf_format.write_json(plan.manifest_path, manifest)
@@ -1627,6 +1635,7 @@ def _begin_leaves(
     plan: PipelinePlan,
     targets: leaf_format.TargetTable,
     identity: dict,
+    threads: dict,
 ) -> dict:
     """Write the target table and the leaves manifest of this stem,
     marked incomplete, and return the manifest. It lists the leaf files
@@ -1647,6 +1656,7 @@ def _begin_leaves(
         },
         "aggregation": identity,
         "aggregation_digest": leaf_format.canonical_digest(identity),
+        "aggregate_threads": threads,
         # recorded, and never compared
         "paths": {
             "weights_dir": cfg.weights.dir,
@@ -2281,6 +2291,7 @@ def _run_reduce(
         ),
         "subtract_filename": cfg.tree.subtract_filename,
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
+        "aggregate_threads": document.get("aggregate_threads"),
         "package_versions": collect_package_versions(),
     }
     leaf_format.write_json(plan.manifest_path, manifest)
@@ -2482,7 +2493,11 @@ def _init_worker(
     weights_dir: Optional[str],
     weights_stem: Optional[str],
     model_weights: Optional[ModelWeights],
+    readers: int = 1,
 ) -> None:
+    # a spawned worker starts with the pools of the environment that
+    # launched it, so each one sets its own share of the allotment
+    _WORKER_STATE["threads"] = pin_reader_threads(readers)
     _WORKER_STATE["artifact"], _WORKER_STATE["artifact_sha256"] = (
         _load_artifact(weights_dir, weights_stem)
         if weights_dir is not None
