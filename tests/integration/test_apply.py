@@ -111,6 +111,58 @@ def _mc_data() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+class TestRatioBothSides:
+    """A ratio's numerator and denominator run over the same sources, those
+    with both sides, whichever side a source lacks. One target over s1 and
+    s2, each at weight 1."""
+
+    @staticmethod
+    def _apply(value, den):
+        frame = pd.DataFrame(
+            {"adm0": ["C", "C"], "unit_id": ["s1", "s2"], "popwt": [1.0, 1.0]}
+        )
+        data = pd.DataFrame({"unit_id": ["s1", "s2"], "value": value, "den": den})
+        return apply_weights(
+            _artifact(frame, id_fields=["adm0"], normalization="per_source"),
+            data,
+            kind="ratio",
+            weight="pop",
+            data_version=SOURCE_VERSION,
+            value_col="value",
+            denominator_col="den",
+        )
+
+    def test_a_source_without_a_denominator_leaves_both_sums(self):
+        """s2 has a value and no denominator. It went red with the
+        numerator summed over every source, which gave 2 / 10."""
+        result = self._apply([1.0, 1.0], [10.0, np.nan])
+        assert result.frame["value"].tolist() == [0.1]
+        assert result.frame["weight_share"].tolist() == [0.5]
+
+    def test_a_source_without_a_value_leaves_both_sums(self):
+        """The mirror. It went red with the denominator summed over every
+        source, which gave 1 / 20."""
+        result = self._apply([1.0, np.nan], [10.0, 10.0])
+        assert result.frame["value"].tolist() == [0.1]
+        assert result.frame["weight_share"].tolist() == [0.5]
+
+    def test_the_mass_balance_takes_its_totals_over_the_same_sources(self):
+        """Over every applied source the numerator's input is 3 and the sums
+        hold 1, which the balance would refuse as mass lost. It went red
+        with the balance's input taken over every applied source."""
+        result = self._apply([1.0, 2.0], [10.0, np.nan])
+        numerator, denominator = result.mass_balance, result.mass_balance_denominator
+        assert numerator.source_total == numerator.target_total == 1.0
+        assert denominator.source_total == denominator.target_total == 10.0
+
+    def test_a_target_whose_sources_each_lack_a_side_is_nan(self):
+        """s1 has no denominator and s2 no value, so no source has both. It
+        went red with each sum over its own sources, which gave 1 / 10."""
+        result = self._apply([1.0, np.nan], [np.nan, 10.0])
+        assert np.isnan(result.frame["value"].item())
+        assert result.frame["weight_share"].tolist() == [0.0]
+
+
 class TestStatisticsRefused:
     def test_statistics_are_not_aggregated(self):
         """Per-unit quantiles summed across units give a number that is

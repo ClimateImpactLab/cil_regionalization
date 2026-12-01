@@ -556,8 +556,11 @@ def apply_weights(
     target with no basis at all, fed by the area fallback alone, is
     measured by its weights. ``AppliedResult.targets`` lists the targets
     the weights have that are not in the output, with the reason, and
-    the partial ones. A sum over no value is NaN, not zero. Data that
-    holds statistics is refused, since only draws can be aggregated.
+    the partial ones. A sum over no value is NaN, not zero. A ratio's
+    numerator and denominator are summed over the same sources, those
+    with both, so a source missing either side is left out of both and
+    shows in ``weight_share``. Data that holds statistics is refused,
+    since only draws can be aggregated.
     """
     # statistics cannot be aggregated, only the draws they come from
     refuse_statistics(data)
@@ -648,9 +651,9 @@ def apply_weights(
     merged = weighted.merge(data, on=source_keys, how="inner")
 
     out_keys = id_fields + dim_cols
-    contributing = merged[value_col].notna()
-    if denominator_col is not None:
-        contributing &= merged[denominator_col].notna()
+    # the rows that count, by the rule a ratio's mass balance below also
+    # takes its rows by
+    contributing = _contributing(merged, value_col, denominator_col)
     columns = {
         "_bc": merged["_basis"].where(contributing, 0.0),
         "_cc": (contributing & (merged["_basis"] > 0)).astype(np.int64),
@@ -658,10 +661,13 @@ def apply_weights(
     if kind == "intensive":
         columns["_wx"] = merged[wcol] * merged[value_col]
         columns["_w"] = merged[wcol].where(merged[value_col].notna(), 0.0)
+    elif kind == "ratio":
+        # the two sums run over the same sources, those with both sides, so
+        # a source missing either side counts in neither
+        columns["_num"] = (merged[wcol] * merged[value_col]).where(contributing)
+        columns["_den"] = (merged[wcol] * merged[denominator_col]).where(contributing)
     else:
         columns["_num"] = merged[wcol] * merged[value_col]
-        if kind == "ratio":
-            columns["_den"] = merged[wcol] * merged[denominator_col]
     grouped = (
         merged[out_keys + ["_total", "_rows"]]
         .assign(**columns)
@@ -724,12 +730,23 @@ def apply_weights(
             )
         else:
             # For ratio, conservation applies to the numerator and the
-            # denominator separately, never to their quotient.
+            # denominator separately, never to their quotient, and over the
+            # rows the two sums ran over, by the rule `contributing` above
+            # takes them by.
+            both = _contributing(applied_data, value_col, denominator_col)
             balance = _run_mass_balance(
-                applied_data, num, value_col, group_col, mass_balance_tolerance
+                applied_data.loc[both],
+                num,
+                value_col,
+                group_col,
+                mass_balance_tolerance,
             )
             balance_den = _run_mass_balance(
-                applied_data, den, denominator_col, group_col, mass_balance_tolerance
+                applied_data.loc[both],
+                den,
+                denominator_col,
+                group_col,
+                mass_balance_tolerance,
             )
 
     return AppliedResult(
@@ -741,6 +758,18 @@ def apply_weights(
         mass_balance_denominator=balance_den,
         targets=targets,
     )
+
+
+def _contributing(
+    frame: pd.DataFrame, value_col: str, denominator_col: str | None
+) -> pd.Series:
+    """The rows that count, those with a value and, for a ratio, a
+    denominator. The sums take theirs from here and a ratio's mass
+    balance its own, over other rows, so the two cannot drift apart."""
+    counts = frame[value_col].notna()
+    if denominator_col is not None:
+        counts &= frame[denominator_col].notna()
+    return counts
 
 
 def _ids(frame: pd.DataFrame, id_fields: list[str]) -> set[tuple]:
