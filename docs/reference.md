@@ -216,8 +216,11 @@ numerator and denominator are summed over the same sources, those
 with both, so a source missing either side is left out of both and
 shows in ``weight_share``. A row whose denominator sums to zero has
 no ratio and is not in the output, and a target with no other row
-is left out for that reason. Data that holds statistics is refused,
-since only draws can be aggregated.
+is left out for that reason. A row left out for a zero denominator
+in a target that keeps other rows is not recorded, and
+``weight_share`` does not show it, since its sources all
+contributed. Data that holds statistics is refused, since only draws
+can be aggregated.
 
 ### `SourceUnitPolicies`
 

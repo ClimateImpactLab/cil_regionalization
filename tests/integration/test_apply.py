@@ -215,11 +215,14 @@ class TestZeroDenominator:
         assert result.mass_balance.source_total == 16.0
 
     def test_a_year_whose_denominator_is_zero_is_left_out_and_not_the_target(self):
-        """B keeps 2051. It went red with B's 2050 a NaN row."""
+        """B keeps 2051 at a share of one, so nothing records the year it
+        lost. It went red with B's 2050 a NaN row."""
         result = self._apply([0.0, 4.0])
         b = result.frame[result.frame["adm0"] == "B"]
         assert b["t"].tolist() == [2051] and b["value"].tolist() == [1.25]
+        assert b["weight_share"].tolist() == [1.0]
         assert result.targets.left_out["zero denominator"] == ()
+        assert result.targets.partial == ()
 
     def test_only_a_ratio_has_the_reason(self):
         """An extensive report keeps the two reasons it had."""
