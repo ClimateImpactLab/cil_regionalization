@@ -182,6 +182,12 @@ under `target_coverage` the targets left out of every pooled leaf, by
 reason, and the partial ones with their shares. The leaves manifest
 records the same for each leaf.
 
+`window_means`, `pooled_statistics` and `summarize_samples` do not group
+by a `weight_share` column. A window mean carries the smallest share of
+its years with a value, and a statistic the smallest of the members
+`n_members` counts, since a statistic is only as good as its weakest
+draw.
+
 ## Choosing the right type of weights
 
 Ask one question: does adding your variable across regions produce a

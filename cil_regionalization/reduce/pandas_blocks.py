@@ -54,6 +54,8 @@ from cil_regionalization.resident import readings as _readings
 from cil_regionalization.stats import (
     GroupError,
     UnweightedModelWeightsWarning,
+    _behind,
+    _float_values,
     _window_label,
     pooled_statistics,
     window_means,
@@ -1038,13 +1040,17 @@ def _pool_block(block: tuple[int, int]) -> dict:
         if reduced is None:
             continue
         pieces = [reduced]
-        if count_members and (not weighted or leaf.model_weight > 0):
+        if count_members:
             # A leaf's rows are members of their own, since every level
             # is either pooled or kept. So the members are counted leaf
-            # by leaf, from far fewer rows than the block pools.
-            has_value = reduced[request.value_col].notna().to_numpy()
+            # by leaf, from far fewer rows than the block pools, and they
+            # are the members the statistics are taken over.
+            behind = _behind(
+                _float_values(reduced[request.value_col]),
+                leaf.model_weight if weighted else None,
+            )
             with_value = reduced.loc[
-                has_value,
+                behind,
                 [
                     c
                     for c in reduced.columns
