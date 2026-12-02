@@ -524,6 +524,76 @@ gives from the weights the states were aggregated with, the crop area
 or the population of each. The regroup is exact when every impact
 region lies in one country, as they do.
 
+## Combining runs
+
+A total over crops is the sum of each crop's run, and a change is one
+tree's run less another's. Neither is a sum of statistics, so a combine
+config adds the runs' leaves member by member, target by target and
+year by year inside the windows, and the statistics are taken after, as
+stage `reduce` takes them.
+
+```toml
+[combine]
+op = "sum"
+
+[[combine.input]]
+name = "corn"
+leaves_manifest = "corn/leaves/corn.leaves.manifest.json"
+
+[[combine.input]]
+name = "rice"
+leaves_manifest = "rice/leaves/rice.leaves.manifest.json"
+
+[stats]  # as in a pipeline config
+
+[output]
+dir = "all_crops"
+
+[reduce.pandas]
+memory_gb = 6
+```
+
+`cilreg pipeline combine.toml` runs it, and writes the statistics and
+their manifest and nothing else. An input is named by the leaves
+manifest its run wrote with `output.write_leaves = true`. A statistics
+file is never an input. `"sum"` adds two or more extensive runs, since
+a sum of rates is not a rate of anything. `"difference"` takes the
+second of two runs of one kind from the first. A NaN in any run makes
+the member's value NaN at that target and year. Under `"exact"`
+summation a sum of three or more runs is exactly rounded, so the order
+of the inputs does not change it, and under `"fast"` they are added in
+the order given.
+
+Warming levels are a limitation of this version. A combine config with
+`[stats.warming_levels]` is refused, since the path that would take each
+member's periods from the declared GMST table, with whole windows and
+the members counted at each level, has no test yet. Nothing in the
+runs' leaves stands in the way, since they hold every year, so the
+limitation lifts once that path is tested.
+
+The runs have to share their tree levels, their target table and their
+leaf columns. A member is the leaves of the runs with the same level
+values. `members = "same"`, the default, refuses runs whose members
+differ, and `members = "common"` combines the members every run has and
+records those left out of each run. Pairing members by their level
+values is asserted and not checked, and the manifest says so in words.
+Where a level such as the batch indexes draws each run made on its own,
+the combination pairs independent draws.
+
+A target an extensive run leaves out for "no weight" holds none of that
+run's quantity, so it counts as zero there. A target a run leaves out
+for any other reason is left out of the combination as "left out of an
+input", and one every run leaves out for "no weight" is left out for
+that reason. A run that lacks a row another has inside a window is
+refused, since a window mean over fewer years is another quantity.
+
+The manifest records each input by the SHA256 of its leaves manifest,
+with its sign, its aggregation digest, its kind and the targets it
+counts as zero, and a digest of the operation and the inputs in order.
+So two combinations of different runs, or of the same runs in another
+order, are told apart. `cilreg.combine` is the same arithmetic on
+frames a script holds.
+
 ## Warming levels
 
 `assign_warming_levels` gives each member of a temperature table the

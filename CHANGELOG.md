@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New: a config with `[combine]` sums extensive runs, or takes one run from another, member by member, target and year before the statistics, and records each input by the hash of its leaves manifest. Warming levels are not built for it yet.
 - A ratio's row whose denominator sums to zero is left out of the output, where it was a NaN row, and a target with no other row is listed as left out for "zero denominator".
 - A weighted statistic of a group in which no member has a value is NaN, as an unweighted one is, and a group whose members with a value all weigh zero is refused by that name.
 - New: a `[[step]]` transforms each cell's value in the leaf pass by `exp`, `add`, `multiply`, `min`, `divide` or `recentre`, at `"file"` on each file before the histclim difference or at `"source"` after it.

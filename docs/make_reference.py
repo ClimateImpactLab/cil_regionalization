@@ -23,6 +23,7 @@ from pydantic import BaseModel
 
 import cil_regionalization as cilreg
 from cil_regionalization.config import Config
+from cil_regionalization.pipelines.combine import CombinePipelineConfig
 from cil_regionalization.pipelines.montecarlo import MonteCarloPipelineConfig
 
 OUT = Path(__file__).resolve().parent / "reference.md"
@@ -52,6 +53,7 @@ GROUPS = {
         "ModelWeights",
         "regroup",
         "target_basis",
+        "combine",
         "UnweightedModelWeightsWarning",
     ],
     "Warming levels": [
@@ -89,6 +91,11 @@ CONFIGS = [
         "The pipeline config",
         "`cilreg pipeline <config.toml>` reads it.",
         MonteCarloPipelineConfig,
+    ),
+    (
+        "The combine config",
+        "`cilreg pipeline <config.toml>` reads it when it has a `[combine]` table.",
+        CombinePipelineConfig,
     ),
 ]
 

@@ -13,7 +13,8 @@ long frame. `apply_weights` aggregates source-level data to the
 artifact's targets, and `SourceUnitPolicies` says what it does with
 source units it cannot use. `regroup` sums or averages targets into
 groups, such as states into countries, and `target_basis` gives each
-target's weight basis for the average.
+target's weight basis for the average. `combine` adds runs row by row,
+or takes one from another, before their statistics.
 
 `summarize_samples` takes window means and then pooled statistics over
 the sample members. `window_means` and `pooled_statistics` are its two
@@ -99,6 +100,7 @@ from cil_regionalization.gradients import (
     window_gradient,
 )
 from cil_regionalization.model_weights import ModelWeights, read_model_weights
+from cil_regionalization.combine import combine
 from cil_regionalization.regroup import regroup, target_basis
 from cil_regionalization.netcdf_io import read_netcdf_grid, read_netcdf_leaf
 from cil_regionalization.schema import GRID_CELLS, OutputSchema, SourceUnits
@@ -138,6 +140,7 @@ __all__ = [
     "apply_weights",
     "assign_warming_levels",
     "clear_cache",
+    "combine",
     "delta_method",
     "fetch_model_weights",
     "fetch_weights",

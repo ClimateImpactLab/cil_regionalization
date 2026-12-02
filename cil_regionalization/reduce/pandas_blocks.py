@@ -41,6 +41,7 @@ import pandas as pd
 
 from cil_regionalization import leaves as leaf_format
 from cil_regionalization import resident
+from cil_regionalization.combine import combine as combine_frames
 from cil_regionalization.manifest import collect_package_versions
 from cil_regionalization.reduce.base import (
     PandasReduceOptions,
@@ -902,6 +903,75 @@ def _check_whole_spans(request: ReduceRequest, leaf, frame: pd.DataFrame) -> Non
         )
 
 
+def _combined_member(
+    request: ReduceRequest, leaf, first: int, stop: int, read: list[str]
+) -> tuple[pd.DataFrame | None, int]:
+    """One member's rows of a block, each run's leaf added with its sign,
+    inside the member's windows, and the failed opens. Targets left out
+    of the member's combination are dropped, and a target a run counts
+    as zero takes 0 in that run. None if no run has a row here. Raises
+    if a run lacks a row another has, naming the run, the target and
+    the time, since a window mean over fewer years is another
+    quantity."""
+    runs = request.combine
+    dropped = np.fromiter(set(request.combine_drop) | set(leaf.drop), dtype=np.int64)
+    frames, failed_opens = [], 0
+    for part in leaf.parts:
+        run = runs[part.run]
+        table, failed = leaf_format.read_groups(
+            Path(run.root) / part.file,
+            first,
+            stop,
+            expect={**run.footer, "rows": part.rows},
+            columns=read,
+        )
+        failed_opens += failed
+        frame = table.to_pandas()
+        times = frame[request.time_col]
+        inside = np.zeros(len(frame), dtype=bool)
+        for _, start, end in leaf.windows:
+            inside |= times.between(start, end).to_numpy()
+        kept = inside & ~np.isin(frame[leaf_format.ORDINAL_COLUMN].to_numpy(), dropped)
+        frames.append(frame[kept].reset_index(drop=True))
+    keys = [c for c in read if c != request.value_col]
+    present = pd.concat([f[keys] for f in frames], ignore_index=True).drop_duplicates()
+    if present.empty:
+        return None, failed_opens
+    for i, part in enumerate(leaf.parts):
+        run = runs[part.run]
+        lacking = present.merge(frames[i][keys], on=keys, how="left", indicator=True)
+        lacking = lacking[lacking["_merge"] == "left_only"].drop(columns="_merge")
+        if lacking.empty:
+            continue
+        zero = np.fromiter(set(run.zero) | set(part.zero), dtype=np.int64)
+        counted = np.isin(lacking[leaf_format.ORDINAL_COLUMN].to_numpy(), zero)
+        if not counted.all():
+            row = lacking[~counted].iloc[0].to_dict()
+            ordinal = int(row.pop(leaf_format.ORDINAL_COLUMN))
+            time = row.pop(request.time_col)
+            target = dict(zip(request.id_fields, _STATE["targets"].ids[ordinal]))
+            at = f" at {row}" if row else ""
+            raise ValueError(
+                f"input {run.name!r} has no row for target {target}{at} in "
+                f"{time.item() if hasattr(time, 'item') else time} in member "
+                f"{'/'.join(leaf.levels)}, and its leaves manifest does not "
+                f"leave the target out. A window mean over fewer years is "
+                f"another quantity, so the runs have to hold the same rows "
+                f"inside the windows."
+            )
+        # an extensive run with no weight in a target holds none of it
+        filled = lacking.assign(**{request.value_col: 0.0})[read]
+        frames[i] = pd.concat([frames[i], filled], ignore_index=True)
+    combined = combine_frames(
+        frames,
+        signs=[runs[part.run].sign for part in leaf.parts],
+        value_col=request.value_col,
+        summation=request.summation,
+        names=[f"input {runs[part.run].name!r}" for part in leaf.parts],
+    )
+    return combined, failed_opens
+
+
 def _plain_labels(frame: pd.DataFrame) -> pd.DataFrame:
     for name in frame.columns:
         if isinstance(frame[name].dtype, pd.CategoricalDtype):
@@ -941,18 +1011,24 @@ def _pool_block(block: tuple[int, int]) -> dict:
     bins = list(dict.fromkeys(leaf.bin_member for leaf in request.leaves))
     frames, members, failed_opens = [], [], 0
     for leaf in request.leaves:
-        table, failed = leaf_format.read_groups(
-            root / leaf.file,
-            first,
-            stop,
-            expect={**request.footer, "rows": leaf.rows},
-            columns=read,
-        )
-        failed_opens += failed
-        if table.num_rows == 0:
-            # nothing to turn into a frame
-            continue
-        frame = table.to_pandas()
+        if leaf.parts is None:
+            table, failed = leaf_format.read_groups(
+                root / leaf.file,
+                first,
+                stop,
+                expect={**request.footer, "rows": leaf.rows},
+                columns=read,
+            )
+            failed_opens += failed
+            if table.num_rows == 0:
+                # nothing to turn into a frame
+                continue
+            frame = table.to_pandas()
+        else:
+            frame, failed = _combined_member(request, leaf, first, stop, read)
+            failed_opens += failed
+            if frame is None:
+                continue
         if request.whole_spans:
             _check_whole_spans(request, leaf, frame)
         if per_year:

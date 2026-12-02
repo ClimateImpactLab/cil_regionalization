@@ -2752,6 +2752,16 @@ def _ordered(frame: pd.DataFrame, cfg: MonteCarloPipelineConfig) -> pd.DataFrame
         **{level: list(cfg.tree.expect[level]) for level in cfg.tree.levels},
         **time,
     }
+    return _in_declared_order(frame, declared, cfg.data.value_col)
+
+
+def _in_declared_order(
+    frame: pd.DataFrame, declared: dict[str, list], value_col: str
+) -> pd.DataFrame:
+    """``frame`` with its rows by the values ``declared`` gives each
+    column, in that order, then the other columns ascending, leaving out
+    ``value_col``, the counts, the share and the model weight. Raises if
+    a declared column holds a value not declared."""
     # Rows are picked by label below, and a frame put together from
     # several without a new index has labels that repeat.
     frame = frame.reset_index(drop=True)
@@ -2778,7 +2788,7 @@ def _ordered(frame: pd.DataFrame, cfg: MonteCarloPipelineConfig) -> pd.DataFrame
             )
     for column in frame.columns:
         if column in declared or column in (
-            cfg.data.value_col,
+            value_col,
             "plain_median",
             "n_members",
             "n_sample",
@@ -3277,6 +3287,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    from cil_regionalization.pipelines import combine
+
+    if Path(args.config).exists() and combine.is_combine_config(args.config):
+        # a combination of runs has its own config and only reduces
+        return combine.main(args)
     cfg = load_pipeline_config(args.config)
     if args.dry_run:
         plan = run_pipeline(cfg, dry_run=True, stage=args.stage)

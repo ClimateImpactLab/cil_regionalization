@@ -12,6 +12,7 @@ change.
 - [Generating weights](#generating-weights)
 - [The weights config](#the-weights-config)
 - [The pipeline config](#the-pipeline-config)
+- [The combine config](#the-combine-config)
 
 ## Published weights
 
@@ -696,6 +697,30 @@ Each target's weight basis, the sum of the raw column of
 ``weight`` over its rows, its population or its crop area, as the id
 fields and a column 'basis'. A row with no basis counts as none.
 Raises if the artifact has no raw column for the weight.
+
+### `combine`
+
+```python
+combine(
+    frames: Sequence[pd.DataFrame],
+    *,
+    signs: Sequence[int],
+    value_col: str,
+    summation: str,
+    names: Sequence[str] | None = None,
+) -> pd.DataFrame
+```
+
+Each row's ``value_col`` added over ``frames``, each frame's taken
+with its sign of 1 or -1, keyed on every other column. The rows come
+back in key order with the first frame's columns.
+
+A NaN in any frame makes the row NaN, never the other frames' value.
+Under "exact" the sum is exactly rounded, so the order of the frames
+does not matter, and under "fast" they are added in the order given.
+Raises if a row is in one frame and not another, naming the frame
+from ``names``, if the frames have other columns, if a key repeats,
+if a value is infinite, or if a frame holds statistics.
 
 ### `UnweightedModelWeightsWarning`
 
@@ -1576,3 +1601,169 @@ subtracts.
 | `by` | str, not empty | not set |
 | `constant` | float | not set |
 | `window` | tuple[int, int] | not set |
+
+## The combine config
+
+`cilreg pipeline <config.toml>` reads it when it has a `[combine]` table.
+
+The config of a combination of runs. ``[stats]`` decides the
+statistics of the combined members, whatever the runs' own were.
+``[stats.warming_levels]`` is refused in this version, a limitation
+and not a rule, since members windowed by their warming levels have
+no tested path through a combination.
+
+### `[combine]`
+
+Required.
+
+``op`` "sum" adds two or more extensive runs, and "difference"
+takes the second of two runs of one kind from the first. ``members``
+"same" refuses runs whose members differ, and "common" combines the
+members every run has and records the others.
+
+| key | type | default |
+| --- | --- | --- |
+| `op` | "sum" or "difference" | required |
+| `members` | "same" or "common" | "same" |
+
+### `[[combine.input]]`
+
+A list of tables, each with these keys.
+
+A run to combine, by the leaves manifest its aggregation wrote.
+``name`` is how the records and refusals call it.
+
+| key | type | default |
+| --- | --- | --- |
+| `name` | str, not empty | required |
+| `leaves_manifest` | str, not empty | required |
+
+### `[stats]`
+
+Required.
+
+Statistics stage.
+
+Under stage ``all`` with "window_mean" each leaf is reduced to its
+window means as it is aggregated, so other ``windows`` take a new
+run, or a run of the reduce stage over leaves that were kept.
+
+| key | type | default |
+| --- | --- | --- |
+| `sample_dims` | list[str], not empty | required |
+| `time_col` | str, not empty | required |
+| `windows` | list[tuple[float, float]] | [] |
+| `quantiles` | list[float] | [] |
+| `include_mean` | bool | true |
+| `include_n_members` | bool | false |
+| `quantile_method` | "linear" or "lower_step" or "inverted_cdf" | required |
+| `summation` | "fast" or "exact" | required |
+| `time_reduction` | "window_mean" or "pooled" or "per_year" | required |
+| `years` | tuple[int, int] | not set |
+| `model_weights` | str | not set |
+| `model_weight_level` | str | not set |
+| `model_weight_names` | dict[str, str] | {} |
+| `model_dims` | list[str] | not set |
+
+### `[stats.warming_levels]`
+
+Can be left out.
+
+Warming levels in place of calendar windows.
+
+``gmst`` is the temperature table and ``member`` its columns that
+name a series, each of them also a tree level. Nothing that decides
+a level has a default. ``reference_period`` and ``offset`` go
+together, since the offset is the warming up to that period.
+``smoothing`` says in words how the series in the table was
+smoothed, and "unknown" is an answer. ``join`` names the members
+that join, "declared" for every member the tree declares, or a table
+of member columns to the values that join. A member of the tree
+that does not join is pooled at no level, and the record lists it.
+
+| key | type | default |
+| --- | --- | --- |
+| `gmst` | str, not empty | required |
+| `member` | list[str], not empty | required |
+| `time_col` | str | "year" |
+| `value_col` | str | "temp" |
+| `sep` | str | "," |
+| `reference_period` | tuple[int, int] | required |
+| `offset` | float | required |
+| `levels` | list[float], not empty | required |
+| `half_width` | float, above 0 | required |
+| `smoothing` | str, not empty | required |
+| `join` | "declared" or dict[str, list[str]] | required |
+
+### `[[stats.warming_levels.periods]]`
+
+A list of tables, each with these keys.
+
+A calendar period of a warming level product. ``gmst_span`` is
+the years the temperature is averaged over to pick a member's
+level, and ``impact_span`` the years of the impacts. Both include
+their first and last year.
+
+| key | type | default |
+| --- | --- | --- |
+| `gmst_span` | tuple[int, int] | required |
+| `impact_span` | tuple[int, int] | required |
+
+### `[output]`
+
+Required.
+
+Where the results are written. ``stem`` names the statistics and
+manifest files, so several runs can share one directory.
+``write_reduced`` also writes the pooled window means, one row a
+target, window and sample member, which `regroup` works on.
+``write_leaves`` keeps every aggregated leaf with its years under
+``leaves/``. It is off unless asked for, because the leaves take far
+more disk than the statistics. ``leaves_stem`` names the leaves
+manifest, and is ``stem`` unless set, so a product with other
+windows can take its own stem and reduce the leaves of another.
+
+| key | type | default |
+| --- | --- | --- |
+| `dir` | str, not empty | required |
+| `write_leaves` | bool | false |
+| `leaves_stem` | str | not set |
+| `stem` | str | "statistics" |
+| `write_reduced` | bool | false |
+
+### `[reduce]`
+
+Can be left out.
+
+| key | type | default |
+| --- | --- | --- |
+| `kind` | "pandas" | "pandas" |
+
+### `[reduce.pandas]`
+
+Can be left out.
+
+Options of the pandas backend. ``memory_gb`` is the memory all
+its workers may hold together, which the blocks are sized from, and
+``targets_per_block`` declares their size instead. One of the two is
+needed and neither has a default. ``n_workers`` defaults to
+``run.n_workers``.
+
+| key | type | default |
+| --- | --- | --- |
+| `memory_gb` | float, above 0 | not set |
+| `targets_per_block` | int, at least 1 | not set |
+| `n_workers` | int, at least 1 | not set |
+
+### `[run]`
+
+Can be left out.
+
+``n_workers`` processes aggregate the leaves in waves, each wave on
+new workers, since a worker's resident memory grows with the leaves
+it has taken. A worker that dies stops the run, naming the leaves in
+flight and saying how the workers ended.
+
+| key | type | default |
+| --- | --- | --- |
+| `n_workers` | int, at least 1 | 1 |
