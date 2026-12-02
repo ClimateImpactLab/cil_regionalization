@@ -64,6 +64,8 @@ SHARE_COLUMN = "weight_share"
 # why a target the weights know is not in the output
 NO_WEIGHT = "no weight"
 NO_DATA = "no data"
+# a ratio's only, since only a ratio divides
+ZERO_DENOMINATOR = "zero denominator"
 
 # column spellings accepted for cell centroids in external tables,
 # including the pix_cent_x / pix_cent_y of CIL segment weight files
@@ -500,11 +502,14 @@ class TargetReport:
     A target is asked for when the weights, restricted to the sources
     asked for, have a row of it. It is left out for "no weight" when
     none of those rows has a weight, and for "no data" when none of its
-    weighted sources is in the data."""
+    weighted sources is in the data. A ratio's target is left out for
+    "zero denominator" when its ``denominator`` sums to zero in every
+    row it has, a reason only a ratio's report carries."""
 
     basis: str
     left_out: Mapping[str, tuple[tuple, ...]]
     partial: tuple[tuple[tuple, float], ...]
+    denominator: str | None = None
 
     @property
     def counts(self) -> dict:
@@ -559,7 +564,9 @@ def apply_weights(
     the partial ones. A sum over no value is NaN, not zero. A ratio's
     numerator and denominator are summed over the same sources, those
     with both, so a source missing either side is left out of both and
-    shows in ``weight_share``. Data that holds statistics is refused,
+    shows in ``weight_share``. A row whose denominator sums to zero has
+    no ratio and is not in the output, and a target with no other row
+    is left out for that reason. Data that holds statistics is refused,
     since only draws can be aggregated.
     """
     # statistics cannot be aggregated, only the draws they come from
@@ -689,6 +696,11 @@ def apply_weights(
         sums["_bc"].fillna(0.0) / sums["_total"],
     )
     out = sums[out_keys + [value_col, SHARE_COLUMN]]
+    found = _ids(out, id_fields)
+    if kind == "ratio":
+        # zero over zero or a number over zero is no ratio, and a NaN row
+        # would read as missing data
+        out = out.loc[(sums["_den"] != 0.0).to_numpy()]
     if kind != "intensive":
         num = sums[out_keys + ["_num"]].rename(columns={"_num": value_col})
     if kind == "ratio":
@@ -698,12 +710,16 @@ def apply_weights(
     weighted_ids = _ids(weighted, id_fields)
     shares = out.groupby(id_fields, sort=False)[SHARE_COLUMN].min()
     partial = shares[shares < 1.0]
+    left_out = {
+        NO_WEIGHT: tuple(sorted(requested - weighted_ids)),
+        NO_DATA: tuple(sorted(weighted_ids - found)),
+    }
+    if kind == "ratio":
+        left_out[ZERO_DENOMINATOR] = tuple(sorted(found - present))
     targets = TargetReport(
         basis=basis_col,
-        left_out={
-            NO_WEIGHT: tuple(sorted(requested - weighted_ids)),
-            NO_DATA: tuple(sorted(weighted_ids - present)),
-        },
+        left_out=left_out,
+        denominator=denominator_col,
         partial=tuple(
             sorted(
                 ((key if isinstance(key, tuple) else (key,)), float(share))
@@ -801,9 +817,15 @@ def _say_targets(targets: TargetReport, n_requested: int) -> None:
         return
     parts = []
     if left:
+        named = {
+            # the reason names the column, which is where to look
+            ZERO_DENOMINATOR: f"denominator {targets.denominator!r} sums to zero",
+        }
         parts.append(
             f"{sum(left.values())} of {n_requested} targets are left out ("
-            + ", ".join(f"{reason}: {n}" for reason, n in left.items())
+            + ", ".join(
+                f"{named.get(reason, reason)}: {n}" for reason, n in left.items()
+            )
             + ")"
         )
     if targets.partial:

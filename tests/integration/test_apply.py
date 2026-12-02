@@ -23,6 +23,7 @@ ADM1 name in two countries) that name-based joins merge silently.
 from __future__ import annotations
 
 import itertools
+import logging
 
 import numpy as np
 import pandas as pd
@@ -161,6 +162,76 @@ class TestRatioBothSides:
         result = self._apply([1.0, np.nan], [np.nan, 10.0])
         assert np.isnan(result.frame["value"].item())
         assert result.frame["weight_share"].tolist() == [0.0]
+
+
+class TestZeroDenominator:
+    """A ratio's row whose denominator sums to zero has no ratio. Target A
+    is s1 alone and target B s2 alone, each at weight 1, in two years."""
+
+    @staticmethod
+    def _apply(den_s2):
+        frame = pd.DataFrame(
+            {"adm0": ["A", "B"], "unit_id": ["s1", "s2"], "popwt": [1.0, 1.0]}
+        )
+        data = pd.DataFrame(
+            {
+                "unit_id": ["s1", "s1", "s2", "s2"],
+                "t": [2050, 2051, 2050, 2051],
+                "value": [3.0, 3.0, 5.0, 5.0],
+                "den": [2.0, 2.0] + list(den_s2),
+            }
+        )
+        return apply_weights(
+            _artifact(frame, id_fields=["adm0"], normalization="per_source"),
+            data,
+            kind="ratio",
+            weight="pop",
+            data_version=SOURCE_VERSION,
+            value_col="value",
+            denominator_col="den",
+        )
+
+    def test_a_target_whose_denominator_is_zero_is_left_out_for_it(self, caplog):
+        """B is not in the output, its report says why, and the line names
+        the denominator. It went red with B a NaN row the report left out
+        of every reason."""
+        with caplog.at_level(logging.WARNING, logger="cil_regionalization.apply"):
+            result = self._apply([0.0, 0.0])
+        assert list(result.frame["adm0"]) == ["A", "A"]
+        assert result.frame["value"].tolist() == [1.5, 1.5]
+        assert result.targets.left_out == {
+            "no weight": (),
+            "no data": (),
+            "zero denominator": (("B",),),
+        }
+        assert "denominator 'den' sums to zero: 1" in caplog.text
+        assert "weights sum to zero" not in caplog.text
+
+    def test_the_mass_balance_keeps_the_rows_left_out(self):
+        """B's numerator is still the data's. It went red with the
+        balance taken over the output, where B's 10 is missing."""
+        result = self._apply([0.0, 0.0])
+        assert result.mass_balance.source_total == result.mass_balance.target_total
+        assert result.mass_balance.source_total == 16.0
+
+    def test_a_year_whose_denominator_is_zero_is_left_out_and_not_the_target(self):
+        """B keeps 2051. It went red with B's 2050 a NaN row."""
+        result = self._apply([0.0, 4.0])
+        b = result.frame[result.frame["adm0"] == "B"]
+        assert b["t"].tolist() == [2051] and b["value"].tolist() == [1.25]
+        assert result.targets.left_out["zero denominator"] == ()
+
+    def test_only_a_ratio_has_the_reason(self):
+        """An extensive report keeps the two reasons it had."""
+        frame = pd.DataFrame({"adm0": ["A"], "unit_id": ["s1"], "popwt": [1.0]})
+        result = apply_weights(
+            _artifact(frame, id_fields=["adm0"], normalization="per_source"),
+            pd.DataFrame({"unit_id": ["s1"], "value": [0.0]}),
+            kind="extensive",
+            weight="pop",
+            data_version=SOURCE_VERSION,
+        )
+        assert set(result.targets.left_out) == {"no weight", "no data"}
 
 
 class TestStatisticsRefused:

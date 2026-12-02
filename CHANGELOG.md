@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A ratio's row whose denominator sums to zero is left out of the output, where it was a NaN row, and a target with no other row is listed as left out for "zero denominator".
+- A weighted statistic of a group in which no member has a value is NaN, as an unweighted one is, and a group whose members with a value all weigh zero is refused by that name.
 - New: a `[[step]]` transforms each cell's value in the leaf pass by `exp`, `add`, `multiply`, `min`, `divide` or `recentre`, at `"file"` on each file before the histclim difference or at `"source"` after it.
 - New: a `[[join]]` can be made at `"file"` and can reduce its table over named columns by their maximum before it joins.
 - `data.factor_cols` is replaced by a `[[step]]` with `op = "multiply"`, and a config that names it is refused with that step.

@@ -11,7 +11,8 @@ member counting equally. ``weight_col`` names a per-member weight
 instead, which is how the SMME weights enter.
 
 NaN values drop out of the window mean, and a member whose whole window
-is NaN drops out of the statistics.
+is NaN drops out of the statistics. A group with no member left has NaN
+statistics, with weights or without.
 
 ``quantile_method`` names how a quantile is computed, and the three are
 not three estimators of one thing. "inverted_cdf" is the estimator, the
@@ -239,6 +240,11 @@ def summarize_samples(
     that comes out infinite other than the step's ``-inf``. So does a
     group whose quantile is below one at a lower level, other than the
     step's plain median at 0.5, naming the group and the pair.
+
+    A group in which no member has a value has NaN statistics, with
+    weights or without. With weights, a group whose members with a
+    value all have weight zero raises, naming the group, since its
+    statistics are undefined by the weights and not by the data.
 
     The statistics are float64 whatever the dtype of ``value_col``. A
     column of another dtype is widened before the window mean, and a
@@ -522,9 +528,9 @@ def _statistic_pieces(
     under "lower_step" from the historical step distribution. Without
     weights every member counts equally. Pass ``groups`` if the caller
     already has them. ``count_members`` adds to every frame the number
-    of members each group's statistics were computed from. With weights,
-    raises if no member of a group has both a value and a weight above
-    zero."""
+    of members each group's statistics were computed from. A group in
+    which no member has a value gets NaN. With weights, raises if the
+    members of a group with a value all have weight zero."""
     if groups is None:
         groups = _identity_groups(members, identity)
     gid, n_groups = _grouping_ids(groups)
@@ -609,24 +615,26 @@ def _statistic_pieces(
     for key_tuple, start, end in zip(key_tuples, starts, ends):
         values = all_values[start:end]
         weights = all_weights[start:end]
-        # a member with weight zero is not in the sample, so no method
-        # can return its value
-        keep = ~np.isnan(values) & (weights > 0)
-        values, weights = values[keep], weights[keep]
-        if len(values) == 0 and weight_col is None:
-            # no member has a value, so the group has no statistic, as
-            # on the other paths without weights
+        valued = ~np.isnan(values)
+        if not valued.any():
+            # no member has a value, so the group has no statistic, with
+            # weights or without, as on the other paths
             for label in labels:
                 rows[label].append((*key_tuple, float("nan")))
             if count_members:
                 member_counts.append(0)
             plain_medians.append(False)
             continue
-        if len(values) == 0 or weights.sum() == 0:
+        # a member with weight zero is not in the sample, so no method
+        # can return its value
+        keep = valued & (weights > 0)
+        values, weights = values[keep], weights[keep]
+        if len(values) == 0:
             raise GroupError(
-                "weights sum to zero for identity group ",
+                "the members of identity group ",
                 dict(zip(identity, key_tuple)),
-                ", so no member carries any weight",
+                f" that have a value all have weight zero in {weight_col!r}, so "
+                f"the group has no weighted statistic",
             )
         if count_members:
             member_counts.append(len(values))

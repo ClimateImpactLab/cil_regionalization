@@ -83,7 +83,9 @@ def _leaf_frame(
     - m1/d0 has no T1 and T2, and m2/d1 no T6.
 
     Values tie across leaves, some are missing unless ``missing`` is
-    False, and T5 is zero."""
+    False, and T5 is zero. ``special`` "all_nan" takes every value of T6
+    from 2080, and "weightless" those of the models that carry weight,
+    so the only values left are m2's, at weight zero."""
     seed = list(MODELS).index(model) * 2 + DRAWS.index(draw)
     rng = np.random.default_rng(seed)
     rows = []
@@ -107,6 +109,13 @@ def _leaf_frame(
                 if missing and gid == "T1" and year == 2051 and seed % 2:
                     value = np.nan
                 if special == "all_nan" and gid == "T6" and year >= 2080:
+                    value = np.nan
+                if (
+                    special == "weightless"
+                    and gid == "T6"
+                    and year >= 2080
+                    and MODELS[model] > 0
+                ):
                     value = np.nan
                 if special == "infinite" and gid == "T1" and year == 2080 and seed == 0:
                     value = np.inf
@@ -438,13 +447,15 @@ class TestParity:
             assert report["failed_opens"] == 0
         assert report["blocks"] == 3
 
-    @pytest.mark.parametrize("special", ["all_nan", "infinite"])
+    @pytest.mark.parametrize("special", ["all_nan", "weightless", "infinite"])
     def test_what_one_side_refuses_the_other_refuses(
         self, tmp_path, methods, weighted, n_members, time_reduction, special
     ):
-        """A group whose members are all missing is a NaN row without
-        weights and an error with them. An infinite member is refused
-        under every quantile method and sum."""
+        """A group whose members are all missing is a NaN row, with
+        weights or without. One whose members with a value all weigh zero
+        is an error with weights. An infinite member is refused under
+        every quantile method and sum. It went red with the missing group
+        an error with weights."""
         request, joined = build_request(
             tmp_path,
             weighted=weighted,
@@ -456,7 +467,7 @@ class TestParity:
         assert_same_statistics(
             _one_group_a_block(request), _one_group_a_block(request), request
         )
-        raises = (special == "all_nan" and weighted) or special == "infinite"
+        raises = (special == "weightless" and weighted) or special == "infinite"
         if raises:
             for backend in (_backend(), _one_group_a_block(request)):
                 with pytest.raises(ValueError):
@@ -473,11 +484,8 @@ class TestParity:
                     request,
                     to_the_bit=request.summation == "exact",
                 )
-            assert (
-                stats["value"].isna().any()
-                if special == "all_nan"
-                else np.isinf(stats["value"]).any()
-            )
+            if special == "all_nan":
+                assert stats["value"].isna().any()
             if special == "all_nan" and n_members and time_reduction == "pooled":
                 # no member and no row behind a statistic that is NaN
                 empty = stats[stats["value"].isna()]
@@ -551,7 +559,7 @@ class TestTheHarnessFails:
                 raise RuntimeError("another engine, another error")
 
         request, _ = build_request(
-            tmp_path, weighted=True, n_members=False, special="all_nan"
+            tmp_path, weighted=True, n_members=False, special="weightless"
         )
         with pytest.raises(ValueError):
             _backend().run(request)
@@ -1144,14 +1152,16 @@ class TestRefusalsNameTheTarget:
     id, from the target table, in one worker or two."""
 
     @pytest.mark.parametrize("n_workers", [1, 2])
-    def test_weights_that_sum_to_zero(self, tmp_path, n_workers):
+    def test_values_that_all_weigh_zero(self, tmp_path, n_workers):
+        """It went red with the refusal saying the weights sum to zero."""
         request, _ = build_request(
-            tmp_path, weighted=True, n_members=False, special="all_nan"
+            tmp_path, weighted=True, n_members=False, special="weightless"
         )
         with pytest.raises(ValueError) as refused:
             _one_group_a_block(request, n_workers=n_workers).run(request)
         message = str(refused.value)
-        assert "weights sum to zero for identity group {'gid': 'T6'" in message
+        assert "the members of identity group {'gid': 'T6'" in message
+        assert "that have a value all have weight zero in 'model_weight'" in message
         assert "target_ordinal" not in message
 
     @pytest.mark.parametrize(

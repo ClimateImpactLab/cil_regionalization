@@ -1219,7 +1219,7 @@ class TestWeightedStatistics:
     def test_all_zero_weights_raise(self):
         from cil_regionalization.stats import pooled_statistics
 
-        with pytest.raises(ValueError, match="sum to zero"):
+        with pytest.raises(ValueError, match="that have a value all have weight zero"):
             pooled_statistics(
                 self._members([1.0, 2.0], [0.0, 0.0]),
                 sample_dims=["zeppelin"],
