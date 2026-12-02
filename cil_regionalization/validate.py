@@ -18,6 +18,7 @@ import logging
 from dataclasses import dataclass
 from typing import Iterable
 
+import numpy as np
 import pandas as pd
 
 from cil_regionalization.config import SourceUnitPolicies
@@ -397,6 +398,13 @@ def _rel_error(a: float, b: float) -> float:
     return abs(a - b) / scale
 
 
+def _as_float64(values: pd.Series) -> pd.Series:
+    """``values`` as float64, a missing value as NaN."""
+    return pd.Series(
+        values.to_numpy(dtype=np.float64, na_value=np.nan), index=values.index
+    )
+
+
 def check_mass_balance(
     source: pd.DataFrame,
     target: pd.DataFrame,
@@ -413,8 +421,10 @@ def check_mass_balance(
     The global sums and each group's sums are compared with the relative
     error ``|source - target| / max(|source|, |target|)``. A group on
     only one side is compared with 0, so a dropped group fails in full.
-    NaN values are left out of the sums. Raises if a frame lacks
-    ``value_col`` or ``group_col``.
+    NaN values are left out of the sums. Both sides are summed in
+    float64 whatever their dtype, as the aggregation computes, so a
+    float32 source is not failed by the rounding of its own sum. Raises
+    if a frame lacks ``value_col`` or ``group_col``.
 
     A pass says the quantity was conserved globally and within every
     group, not that it went to the right targets within a group. An
@@ -431,8 +441,12 @@ def check_mass_balance(
                 f"check_mass_balance: {name} frame missing group column {group_col!r}"
             )
 
-    source_total = float(source[value_col].sum())
-    target_total = float(target[value_col].sum())
+    # A float32 column sums in float32, which can lose more than the
+    # tolerance of a total that is small beside its terms.
+    source_values = _as_float64(source[value_col])
+    target_values = _as_float64(target[value_col])
+    source_total = float(source_values.sum())
+    target_total = float(target_values.sum())
     rel = _rel_error(source_total, target_total)
 
     if group_col is None:
@@ -440,8 +454,16 @@ def check_mass_balance(
             columns=["group", "source_sum", "target_sum", "abs_error", "rel_error"]
         )
     else:
-        s = source.groupby(group_col, sort=False)[value_col].sum().rename("source_sum")
-        t = target.groupby(group_col, sort=False)[value_col].sum().rename("target_sum")
+        s = (
+            source_values.groupby(source[group_col], sort=False)
+            .sum()
+            .rename("source_sum")
+        )
+        t = (
+            target_values.groupby(target[group_col], sort=False)
+            .sum()
+            .rename("target_sum")
+        )
         merged = pd.concat([s, t], axis=1).fillna(0.0).reset_index()
         merged = merged.rename(columns={group_col: "group"})
         merged["abs_error"] = (merged["source_sum"] - merged["target_sum"]).abs()
