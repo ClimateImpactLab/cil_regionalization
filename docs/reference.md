@@ -1347,15 +1347,13 @@ For ``netcdf`` leaves, which need the ``[netcdf]`` extra,
 region dimension. The reader turns it into the source key column of
 the weights artifact, or into ``region_col`` in a run without
 weights. Every other dimension passes through as a parquet column
-would. ``factor_cols`` names joins the value is multiplied by, each
-at the point it was joined, before the weights.
+would.
 
 | key | type | default |
 | --- | --- | --- |
 | `format` | "parquet" or "csv" or "netcdf" | "parquet" |
 | `value_col` | str | "value" |
 | `denominator_col` | str | not set |
-| `factor_cols` | list[str] | [] |
 | `kind` | "extensive" or "intensive" or "ratio" | required |
 | `version` | str, not empty | required |
 | `group_col` | str | not set |
@@ -1536,5 +1534,35 @@ under "nan".
 | `value` | str, not empty | required |
 | `keys` | dict[str, str], not empty | required |
 | `fixed` | dict[str, str or int or float] | {} |
-| `at` | "source" or "target" | required |
+| `at` | "file" or "source" or "target" | required |
 | `on_missing` | "error" or "nan" | "error" |
+
+### `[join.reduce]`
+
+Can be left out.
+
+A reduction of a join's table over the columns ``over``, which are
+gone from it after, by ``by``. Only "max" is built.
+
+| key | type | default |
+| --- | --- | --- |
+| `over` | list[str], not empty | required |
+| `by` | "max" | required |
+
+### `[[step]]`
+
+A list of tables, each with these keys.
+
+One step of the per-cell transform, on the value column. ``op`` and
+``at`` have no default. "exp" takes no operand, "add", "multiply" and
+"min" take a joined column ``by`` or a ``constant``, "divide" takes
+``by``, and "recentre" takes the ``window`` of years whose mean it
+subtracts.
+
+| key | type | default |
+| --- | --- | --- |
+| `op` | "exp" or "add" or "multiply" or "min" or "divide" or "recentre" | required |
+| `at` | "file" or "source" | required |
+| `by` | str, not empty | not set |
+| `constant` | float | not set |
+| `window` | tuple[int, int] | not set |

@@ -217,10 +217,11 @@ independently drawn region values understates the aggregate spread.
 
 A `[[join]]` adds one column from a table to each leaf's rows, under
 the name it gives, and a use names that column: `data.denominator_col`,
-`data.factor_cols`, or the keys of a later join. The join is made after
-the histclim difference and before the weights, where a row is one
-source region in one year. So a ratio is one of totals, and a factor
-multiplies before anything is summed.
+a step's `by`, or the keys of a later join. A join at `"source"` is made
+after the histclim difference and before the weights, where a row is
+one source region in one year, so a ratio is one of totals. A join at
+`"file"` is made on each file before the difference, for the steps
+there, and is gone before it.
 
 ```toml
 [[join]]
@@ -240,10 +241,13 @@ denominator_col = "pop"
 
 `keys` maps a column of the table to a dimension of the run, which is a
 leaf column, a tree level, or the column of an earlier join. `fixed`
-holds a column of the table at one value. `at` has no default, and only
-`"source"` is built. Two joins compose. A table of region to country
-adds a country column that only the next join keys on, so a national
-table reaches a run without weights.
+holds a column of the table at one value. `at` has no default, and
+`"file"` and `"source"` are built. `reduce = { over = ["region"], by =
+"max" }` reduces the table over those columns before it joins, so a cap
+over regions arrives as one value for each of the keys left, and a NaN
+in the reduced rows leaves that value NaN. Two joins compose. A table of
+region to country adds a country column that only the next join keys on,
+so a national table reaches a run without weights.
 
 Before the tree is walked, the dry run as well, a table is refused if it
 holds statistics, if a key repeats, if a value a use computes with is
@@ -256,6 +260,48 @@ row left NaN takes its source out of both sums, and `weight_share` says
 so. The path is local. The manifest records each join with the hash of
 its table, the values that match nothing and the rows it lacked, and a
 reduce refuses leaves joined with another table.
+
+## Transforming each cell
+
+A `[[step]]` transforms each cell's value in the leaf pass, in the order
+the steps are listed. At `"file"` a step acts on the leaf and on its
+histclim sibling apart, before the difference, so a level is transformed
+before it is differenced. At `"source"` it acts on the difference,
+before the weights. The steps below make a level of each file and then
+bound it, so the difference is one of levels.
+
+```toml
+[[step]]
+op = "exp"
+at = "file"
+
+[[step]]
+op = "multiply"
+by = "baseline"        # a join made at "file"
+at = "file"
+
+[[step]]
+op = "min"
+by = "cap"             # a join made at "file", reduced over regions
+at = "file"
+```
+
+`exp` takes no operand. `add`, `multiply` and `min` take a joined column
+`by` or a `constant`, `divide` takes `by` and runs only at `"source"` in
+a run without weights, which is how an impact-region share is made, and
+`recentre` subtracts the mean over a `window` of years, which every
+group of a leaf has to have in full. `op` and `at` have no default, and
+a step that names the operand its op does not take is refused.
+
+The steps and the joins are each listed in the order the pass reaches
+their points, `"file"` before `"source"`, and a step reads only a join
+made at its own point. A list out of that order is refused with the
+step and the point it should come after, before the tree is walked. In
+a run with weights a `divide` is refused, and `kind = "ratio"` divides
+the totals instead. The manifest records the steps and, for each `min`,
+the cells its bound took, and a reduce refuses leaves made with other
+steps. `data.factor_cols` is gone, and a config that names it is refused
+with the `multiply` step that replaces it.
 
 ## Climate model weights
 

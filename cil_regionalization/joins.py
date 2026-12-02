@@ -15,6 +15,7 @@ import math
 from dataclasses import dataclass
 from typing import Literal, Optional, Union
 
+import numpy as np
 import pandas as pd
 from pydantic import Field, model_validator
 
@@ -23,6 +24,14 @@ from cil_regionalization.statistics_input import refuse_statistics
 
 # How many values a refusal or a record shows.
 _SHOWN = 10
+
+
+class JoinReduce(_Strict):
+    """A reduction of a join's table over the columns ``over``, which are
+    gone from it after, by ``by``. Only "max" is built."""
+
+    over: list[str] = Field(min_length=1)
+    by: Literal["max"]
 
 
 class JoinConfig(_Strict):
@@ -40,7 +49,8 @@ class JoinConfig(_Strict):
     value: str = Field(min_length=1)
     keys: dict[str, str] = Field(min_length=1)
     fixed: dict[str, Union[str, int, float]] = Field(default_factory=dict)
-    at: Literal["source", "target"]
+    reduce: Optional[JoinReduce] = None
+    at: Literal["file", "source", "target"]
     on_missing: Literal["error", "nan"] = "error"
 
     @model_validator(mode="after")
@@ -66,6 +76,16 @@ class JoinConfig(_Strict):
             raise ValueError(
                 f"join {self.name!r}: value {self.value!r} is also a key column"
             )
+        if self.reduce is not None:
+            taken = sorted(
+                set(self.reduce.over)
+                & (set(self.keys) | set(self.fixed) | {self.value})
+            )
+            if taken:
+                raise ValueError(
+                    f"join {self.name!r}: reduce.over {taken} are also keys, fixed "
+                    f"or the value. A reduction takes its columns out of the table."
+                )
         dims = list(self.keys.values())
         twice = sorted({d for d in dims if dims.count(d) > 1})
         if twice:
@@ -88,6 +108,8 @@ class JoinTable:
     frame: pd.DataFrame
     sha256: str
     file_rows: int
+    # the rows the reduction took in, or None where there is none
+    reduced_from: Optional[int] = None
 
 
 def kind(dtype) -> str:
@@ -154,7 +176,8 @@ def load_table(cfg: JoinConfig, *, numeric: bool) -> JoinTable:
     if file_sha256(cfg.path) != before:
         raise ValueError(f"join {cfg.name!r}: {cfg.path} changed while it was read")
     refuse_statistics(table, source=cfg.path)
-    wanted = list(cfg.keys) + list(cfg.fixed) + [cfg.value]
+    over = list(cfg.reduce.over) if cfg.reduce is not None else []
+    wanted = list(cfg.keys) + list(cfg.fixed) + over + [cfg.value]
     absent = [c for c in wanted if c not in table.columns]
     if absent:
         raise ValueError(
@@ -175,31 +198,54 @@ def load_table(cfg: JoinConfig, *, numeric: bool) -> JoinTable:
             f"join {cfg.name!r}: no row of {cfg.path} has {dict(cfg.fixed)}"
         )
     keys = list(cfg.keys)
-    rows = rows[keys + [cfg.value]].reset_index(drop=True)
-    empty = [c for c in keys if rows[c].isna().any()]
+    rows = rows[keys + over + [cfg.value]].reset_index(drop=True)
+    empty = [c for c in keys + over if rows[c].isna().any()]
     if empty:
         raise ValueError(
             f"join {cfg.name!r}: key columns {empty} of {cfg.path} have empty "
             f"values, which match no row"
         )
-    repeated = rows.duplicated(subset=keys, keep=False)
+    # before a reduction the rows it takes in are named by the keys and
+    # the columns it reduces over, so it reduces over those and no others
+    repeated = rows.duplicated(subset=keys + over, keep=False)
     if repeated.any():
-        first = rows.loc[repeated, keys].iloc[0].to_dict()
+        first = rows.loc[repeated, keys + over].iloc[0].to_dict()
         raise ValueError(
             f"join {cfg.name!r}: {int(repeated.sum())} rows of {cfg.path} "
             f"share their keys with another row (first: {first}). A key "
             f"names one row. Declare the column that tells them apart in "
             f"keys or fixed."
         )
-    if numeric:
+    if numeric or over:
         dtype = rows[cfg.value].dtype
         if not pd.api.types.is_numeric_dtype(dtype) or kind(dtype) == "bool":
             raise ValueError(
                 f"join {cfg.name!r}: value {cfg.value!r} of {cfg.path} holds "
-                f"{kind(dtype)} values, and a use computes with it"
+                f"{kind(dtype)} values, and "
+                + ("its reduction" if over else "a use")
+                + " computes with it"
             )
         rows[cfg.value] = rows[cfg.value].astype("float64")
-    return JoinTable(config=cfg, frame=rows, sha256=before, file_rows=len(table))
+    reduced_from = None
+    if over:
+        reduced_from = len(rows)
+        rows = _reduced(rows, keys, cfg.value)
+    return JoinTable(
+        config=cfg,
+        frame=rows,
+        sha256=before,
+        file_rows=len(table),
+        reduced_from=reduced_from,
+    )
+
+
+def _reduced(rows: pd.DataFrame, keys: list[str], value: str) -> pd.DataFrame:
+    """The maximum of ``value`` for each combination of ``keys``, NaN where
+    a row of it is NaN, so a missing value is not passed over."""
+    out = rows.groupby(keys, sort=False)[value].max()
+    gaps = rows[value].isna().groupby([rows[k] for k in keys], sort=False).any()
+    out[gaps.reindex(out.index).to_numpy()] = np.nan
+    return out.reset_index()
 
 
 def join_leaf(
@@ -348,6 +394,7 @@ def check_up_front(
                 **cfg.model_dump(),
                 "sha256": table.sha256,
                 "file_rows": table.file_rows,
+                "reduced_from": table.reduced_from,
                 "rows": len(table.frame),
                 "unmatched": unmatched,
                 "lacking": lacking,
