@@ -5,6 +5,8 @@ decides how to compute them. `pandas_blocks` is the one backend.
 """
 
 from cil_regionalization.reduce.base import (
+    CombinedRun,
+    LeafPart,
     LeafRequest,
     PandasReduceOptions,
     ReduceBackend,
@@ -14,6 +16,8 @@ from cil_regionalization.reduce.base import (
 )
 
 __all__ = [
+    "CombinedRun",
+    "LeafPart",
     "LeafRequest",
     "PandasReduceOptions",
     "ReduceBackend",

@@ -157,6 +157,40 @@ class TestMassBalance:
             )
 
 
+class TestPrecision:
+    """A leaf read without a histclim difference keeps the file's
+    float32, and its aggregation is float64, since every product is.
+    2^25 + 1 is not a float32, so a float32 sum of these loses the ones."""
+
+    VALUES = [2.0**25, 1.0, 1.0, 1.0, -(2.0**25)]
+
+    def _frames(self):
+        source = pd.DataFrame(
+            {"value": np.array(self.VALUES, dtype=np.float32), "country": "C"}
+        )
+        target = pd.DataFrame({"value": [3.0], "country": ["C"]})
+        return source, target
+
+    def test_a_float32_source_is_summed_as_its_float64_target(self):
+        """It went red with the source summed in float32 to 0."""
+        source, target = self._frames()
+        report = check_mass_balance(source, target, value_col="value")
+        assert report.source_total == 3.0 and report.ok
+
+    def test_its_groups_are_too(self):
+        """It went red with the group summed in float32 to 4."""
+        source, target = self._frames()
+        report = check_mass_balance(
+            source, target, value_col="value", group_col="country"
+        )
+        assert report.ok and report.failures.empty
+
+    def test_a_mass_lost_still_fails(self):
+        source, _ = self._frames()
+        lost = pd.DataFrame({"value": [2.0], "country": ["C"]})
+        assert not check_mass_balance(source, lost, value_col="value").ok
+
+
 class TestSourceCoverage:
     def test_constructed_cases_identified_exactly(self):
         source = _source_units_frame()

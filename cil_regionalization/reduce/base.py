@@ -55,6 +55,32 @@ class ReduceConfig(_Strict):
 
 
 @dataclass(frozen=True)
+class LeafPart:
+    """One run's leaf of a member that several runs combine. ``run`` is
+    the run's place in `ReduceRequest.combine`, and ``zero`` the target
+    ordinals this leaf counts as zero beyond those its run counts as
+    zero in every leaf."""
+
+    run: int
+    file: str
+    rows: int
+    zero: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class CombinedRun:
+    """A run whose leaves a request combines with those of others.
+    ``zero`` holds the target ordinals it counts as zero in every leaf,
+    targets an extensive run leaves out for "no weight"."""
+
+    name: str
+    sign: int
+    root: str
+    footer: dict
+    zero: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class LeafRequest:
     """One leaf to pool. ``windows`` are this leaf's own, each a label
     with the first and last time value it covers. Two leaves may give
@@ -71,6 +97,11 @@ class LeafRequest:
     profile: dict
     model_weight: Optional[float] = None
     bin_member: Optional[tuple[str, ...]] = None
+    # A member several runs combine has a leaf of each in ``parts`` and
+    # no ``file`` of its own. ``drop`` holds the target ordinals left out
+    # of this member's combination beyond those every member leaves out.
+    parts: Optional[tuple[LeafPart, ...]] = None
+    drop: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -119,6 +150,10 @@ class ReduceRequest:
     include_n_bin_members: bool = False
     whole_spans: bool = False
     n_workers: int = 1
+    # the runs whose leaves are combined per member, and the target
+    # ordinals every member's combination leaves out
+    combine: Optional[tuple[CombinedRun, ...]] = None
+    combine_drop: tuple[int, ...] = ()
 
     @property
     def methods(self) -> Methods:

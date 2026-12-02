@@ -237,6 +237,35 @@ class TestZeroDenominator:
         assert set(result.targets.left_out) == {"no weight", "no data"}
 
 
+class TestFloat32Values:
+    def test_values_read_as_float32_pass_the_mass_balance(self):
+        """As a NetCDF leaf without a histclim difference comes in. The
+        aggregation is float64, and the check went red summing the
+        source in float32, which loses the ones beside 2^25."""
+        frame = pd.DataFrame(
+            {
+                "adm0": ["A", "B", "C", "D", "E"],
+                "unit_id": ["s1", "s2", "s3", "s4", "s5"],
+                "popwt": 1.0,
+            }
+        )
+        data = pd.DataFrame(
+            {
+                "unit_id": ["s1", "s2", "s3", "s4", "s5"],
+                "value": np.array([2.0**25, 1.0, 1.0, 1.0, -(2.0**25)], np.float32),
+            }
+        )
+        result = apply_weights(
+            _artifact(frame, id_fields=["adm0"], normalization="per_source"),
+            data,
+            kind="extensive",
+            weight="pop",
+            data_version=SOURCE_VERSION,
+        )
+        assert result.mass_balance.source_total == result.mass_balance.target_total
+        assert result.mass_balance.source_total == 3.0
+
+
 class TestStatisticsRefused:
     def test_statistics_are_not_aggregated(self):
         """Per-unit quantiles summed across units give a number that is
