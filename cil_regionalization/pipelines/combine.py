@@ -40,6 +40,7 @@ from cil_regionalization.pipelines.montecarlo import (
     _load_leaves_document,
     _log_memory,
     _model_dims,
+    _read_toml,
     _resolved,
     _verify_leaves,
     _windows,
@@ -161,14 +162,10 @@ def load_combine_config(path: str | Path) -> CombinePipelineConfig:
     ``leaves_manifest``, ``output.dir`` and ``stats.model_weights``
     given as relative paths resolve against the config file's
     directory."""
-    import tomllib
-
     p = Path(path).resolve()
     if not p.exists():
         raise FileNotFoundError(f"combine config not found: {p}")
-    with p.open("rb") as f:
-        data = tomllib.load(f)
-    return _resolve(data, p.parent)
+    return _resolve(_read_toml(p), p.parent)
 
 
 def _resolve(data: dict, base: Path) -> CombinePipelineConfig:
@@ -748,10 +745,7 @@ def run_combine(
 def is_combine_config(path: str | Path) -> bool:
     """Whether the TOML at ``path`` is a combine config, by its
     ``[combine]`` table."""
-    import tomllib
-
-    with Path(path).open("rb") as f:
-        return "combine" in tomllib.load(f)
+    return "combine" in _read_toml(Path(path))
 
 
 def main(args: argparse.Namespace) -> int:

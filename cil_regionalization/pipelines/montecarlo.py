@@ -849,8 +849,7 @@ def load_pipeline_config(path: str | Path) -> MonteCarloPipelineConfig:
     p = Path(path).resolve()
     if not p.exists():
         raise FileNotFoundError(f"pipeline config not found: {p}")
-    with p.open("rb") as f:
-        data = tomllib.load(f)
+    data = _read_toml(p)
 
     def _resolve(value: str) -> str:
         return _resolved(value, p.parent)
@@ -871,6 +870,13 @@ def load_pipeline_config(path: str | Path) -> MonteCarloPipelineConfig:
         if isinstance(entry, dict) and isinstance(entry.get("path"), str):
             entry["path"] = _resolve(entry["path"])
     return MonteCarloPipelineConfig.model_validate(data)
+
+
+def _read_toml(path: Path) -> dict:
+    """The TOML file at ``path`` as a dict, read as every pipeline config
+    is, by tomllib or by tomli below Python 3.11."""
+    with Path(path).open("rb") as f:
+        return tomllib.load(f)
 
 
 def _resolved(value: str, base: Path) -> str:
