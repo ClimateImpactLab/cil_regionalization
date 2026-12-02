@@ -524,10 +524,16 @@ stats = cilreg.pooled_statistics(
 )
 ```
 
-`"extensive"` sums the states. `"intensive"` takes the mean weighted
-by each state's basis, which `target_basis(artifact, "croparea")`
-gives from the weights the states were aggregated with, the crop area
-or the population of each. The regroup is exact when every impact
+`"extensive"` sums the states. A country is NaN in a window and member
+where one of its states has no value, since a sum over fewer states is
+not the country's total, and its statistics take the members where it
+has one. `"intensive"` takes the mean weighted by each state's basis,
+which `target_basis(artifact, "croparea")` gives from the weights the
+states were aggregated with, the crop area or the population of each,
+over the states with a value. It writes `weight_share`, the share of the
+country's basis that mean rests on, exactly 1 for a country whose states
+all have a value, and `pooled_statistics` carries the smallest of its
+members' into each statistic. The regroup is exact when every impact
 region lies in one country, as they do.
 
 ## Combining runs
