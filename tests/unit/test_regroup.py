@@ -3,11 +3,13 @@ weighted by each target's basis, before the statistics are pooled."""
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from cil_regionalization.apply import WeightsArtifact
+from cil_regionalization.apply import SHARE_COLUMN, WeightsArtifact
 from cil_regionalization.regroup import regroup, target_basis
 from cil_regionalization.schema import OutputSchema, SourceUnits
 from cil_regionalization.stats import pooled_statistics
@@ -165,6 +167,154 @@ class TestRegroup:
         # each state's batch offset counts twice in A's sum, so A is 30,
         # 32, 31 and 33 over the two batches of two models
         assert a["value"].item() == 31.5
+
+
+class TestAStateWithNoValue:
+    """A sum over fewer states is not the country's total, so under
+    "extensive" a country is NaN in a member and window where a state of
+    it has no value, and only there."""
+
+    KEYS = ["ISO", "window", "batch", "gcm"]
+
+    @staticmethod
+    def _of(frame, summation):
+        return regroup(
+            frame,
+            id_fields=ID,
+            by=["ISO"],
+            kind="extensive",
+            value_col="value",
+            summation=summation,
+        )
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    def test_the_country_is_nan_in_that_member_and_window(self, summation):
+        """It went red with A the value of its other state, 10."""
+        frame = _reduced()
+        hole = (
+            (frame["ISO"] == "A")
+            & (frame["ID_1"] == 2)
+            & (frame["batch"] == "b0")
+            & (frame["gcm"] == "CCSM4")
+        )
+        frame.loc[hole, "value"] = np.nan
+        out = self._of(frame, summation).set_index(self.KEYS)["value"]
+        assert np.isnan(out[("A", "2080-2099", "b0", "CCSM4")])
+        assert out[("A", "2080-2099", "b1", "CCSM4")] == 10.5 + 20.5
+        assert out[("B", "2080-2099", "b0", "CCSM4")] == 40.0
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    def test_a_country_whose_states_all_have_values_is_unchanged(self, summation):
+        """To the bit, beside a country that has a NaN. B has three states
+        of values whose sum depends on the order they are added in."""
+        rng = np.random.default_rng(0)
+        rows = [
+            {
+                "ISO": iso,
+                "ID_1": state,
+                "window": "2080-2099",
+                "batch": f"b{b}",
+                "gcm": gcm,
+                "value": float(rng.normal()) * 10.0 ** int(rng.integers(-3, 4)),
+            }
+            for iso, states in (("A", 2), ("B", 3))
+            for state in range(1, states + 1)
+            for b in range(3)
+            for gcm in ("CCSM4", "MIROC5")
+        ]
+        frame = pd.DataFrame(rows)
+        frame.loc[(frame["ISO"] == "A") & (frame["ID_1"] == 1), "value"] = np.nan
+        got = self._of(frame, summation)
+        got_b = got[got["ISO"] == "B"].reset_index(drop=True)
+        alone = self._of(frame[frame["ISO"] == "B"], summation).reset_index(drop=True)
+        pd.testing.assert_frame_equal(got_b, alone, check_exact=True)
+        b = frame[frame["ISO"] == "B"]
+        if summation == "fast":
+            want = b.groupby(self.KEYS, sort=False)["value"].sum(min_count=1)
+        else:
+            want = b.groupby(self.KEYS, sort=False)["value"].agg(
+                lambda part: math.fsum(part)
+            )
+        assert got_b["value"].to_numpy().tobytes() == want.to_numpy().tobytes()
+        assert got.loc[got["ISO"] == "A", "value"].isna().all()
+
+
+class TestTheShareOfAnIntensiveGroup:
+    """An intensive country is the mean over its states with a value, and
+    weight_share says how much of its basis that is. A's states hold 1
+    and 3 of its basis of 4, and B's one state all of its."""
+
+    KEYS = ["ISO", "window", "batch", "gcm"]
+
+    @staticmethod
+    def _of(frame, summation="exact", kind="intensive"):
+        return regroup(
+            frame,
+            id_fields=ID,
+            by=["ISO"],
+            kind=kind,
+            value_col="value",
+            summation=summation,
+            basis=BASIS if kind == "intensive" else None,
+        )
+
+    @staticmethod
+    def _hole(frame, states=(2,)):
+        at = (
+            (frame["ISO"] == "A")
+            & frame["ID_1"].isin(states)
+            & (frame["batch"] == "b0")
+            & (frame["gcm"] == "CCSM4")
+        )
+        frame.loc[at, "value"] = np.nan
+        return frame
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    def test_a_complete_group_rests_on_exactly_all_of_it(self, summation):
+        """It went red with no column."""
+        out = self._of(_reduced(), summation)
+        assert list(out.columns) == self.KEYS + ["value", SHARE_COLUMN]
+        assert out[SHARE_COLUMN].tolist() == [1.0] * len(out)
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    def test_a_state_with_no_value_takes_its_basis_out(self, summation):
+        """Without state 2, A is state 1 and rests on a quarter of its
+        basis, and only in that member."""
+        out = self._of(self._hole(_reduced()), summation).set_index(self.KEYS)
+        hole = ("A", "2080-2099", "b0", "CCSM4")
+        assert out.loc[hole, "value"] == 10.0
+        assert out.loc[hole, SHARE_COLUMN] == 0.25
+        assert out.loc[("A", "2080-2099", "b1", "CCSM4"), SHARE_COLUMN] == 1.0
+
+    def test_a_group_with_no_value_rests_on_none_of_it(self):
+        out = self._of(self._hole(_reduced(), states=(1, 2))).set_index(self.KEYS)
+        hole = ("A", "2080-2099", "b0", "CCSM4")
+        assert np.isnan(out.loc[hole, "value"])
+        assert out.loc[hole, SHARE_COLUMN] == 0.0
+
+    def test_an_extensive_group_has_no_share(self):
+        """Its NaN is the record."""
+        out = self._of(_reduced(), kind="extensive")
+        assert SHARE_COLUMN not in out.columns
+
+    def test_pooled_after_it_a_country_is_one_row_with_its_smallest_share(self):
+        """The statistics are those of the frame without the share, and A
+        carries the quarter its one partial member rests on."""
+        out = self._of(self._hole(_reduced()))
+        options = dict(
+            sample_dims=["batch", "gcm"],
+            value_col="value",
+            quantiles=[0.5],
+            quantile_method="inverted_cdf",
+            summation="exact",
+        )
+        stats = pooled_statistics(out, **options)
+        plain = pooled_statistics(out.drop(columns=SHARE_COLUMN), **options)
+        pd.testing.assert_frame_equal(
+            stats.drop(columns=SHARE_COLUMN), plain, check_exact=True
+        )
+        shares = stats.groupby("ISO")[SHARE_COLUMN].unique()
+        assert shares["A"].tolist() == [0.25] and shares["B"].tolist() == [1.0]
 
 
 class TestTargetBasis:
