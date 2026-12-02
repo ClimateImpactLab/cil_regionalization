@@ -21,6 +21,7 @@ from cil_regionalization.pipelines.combine import (
     CombinePipelineConfig,
     run_combine,
 )
+from cil_regionalization.reduce.pandas_blocks import BYTES_PER_ROW
 from cil_regionalization.pipelines.montecarlo import (
     MonteCarloPipelineConfig,
     run_pipeline,
@@ -227,6 +228,26 @@ class TestTheArithmetic:
         got = _combine(_combine_raw(tmp_path, [("a", a), ("b", b)])).stats
         want = _plain(tmp_path, "c", weights_dir, scale=4.0, offset=5.0, edit=hole)
         _same(got[got["target_id"] == "T2"], want[want["target_id"] == "T2"])
+
+
+class TestTheBlocks:
+    def test_a_combination_is_sized_by_the_rows_one_run_keeps(
+        self, weights_dir, tmp_path
+    ):
+        """A block keeps one combination's window means, as many rows as
+        one run keeps, whatever the number of runs. The budget holds one
+        run's row group and a half, so it runs. It went red refused as too
+        small, with the blocks sized over every run's rows and one more."""
+        a = _leaves(tmp_path, "a", weights_dir)
+        b = _leaves(tmp_path, "b", weights_dir, scale=3.0, offset=5.0)
+        rows = max(json.loads(a.read_text())["rows_per_group"])
+        # two windows of the four years, each row at the bytes of a leaf
+        # with no dimension of its own
+        one_group = rows * 0.5 * BYTES_PER_ROW
+        raw = _combine_raw(tmp_path, [("a", a), ("b", b)])
+        raw["reduce"] = {"pandas": {"memory_gb": 1.5 * one_group / 1e9}}
+        got = _combine(raw).stats
+        _same(got, _plain(tmp_path, "c", weights_dir, scale=4.0, offset=5.0))
 
 
 class TestMembers:

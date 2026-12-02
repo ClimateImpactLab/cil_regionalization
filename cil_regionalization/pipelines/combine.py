@@ -456,7 +456,8 @@ def _plan(cfg: CombinePipelineConfig):
                 file="",
                 levels=member,
                 windows=windows,
-                rows=sum(entry["rows_out"] for entry in own),
+                # the rows the member's combination holds, as one run's
+                rows=own[0]["rows_out"],
                 profile=first.document["profiles"][own[0]["profile"]][time_col],
                 model_weight=(
                     model_weights.weight_of(member[weight_level])
@@ -481,19 +482,16 @@ def _plan(cfg: CombinePipelineConfig):
         reasons.append(
             "the runs' members differ, and only the members every run has are combined"
         )
-    # A block reads the rows of every run and holds their combination
-    # too, so it is sized as if one run more were read.
-    rows_per_group = np.zeros(len(first.document["rows_per_group"]))
+    # A block keeps each member's combination, as many rows as one run
+    # keeps, and reads the runs' rows one member at a time, so it is sized
+    # by the first run's rows of the members combined.
     chosen = set(members)
-    for run in runs:
-        kept = sum(
-            e["rows_out"] for e in run.document["leaves"] if tuple(e["leaf"]) in chosen
-        )
-        every = sum(e["rows_out"] for e in run.document["leaves"])
-        rows_per_group += np.asarray(run.document["rows_per_group"]) * (
-            kept / every if every else 0.0
-        )
-    rows_per_group *= 1 + 1 / len(runs)
+    listed = first.document["leaves"]
+    kept = sum(e["rows_out"] for e in listed if tuple(e["leaf"]) in chosen)
+    every = sum(e["rows_out"] for e in listed)
+    rows_per_group = np.asarray(first.document["rows_per_group"], dtype=np.float64) * (
+        kept / every if every else 0.0
+    )
     if cfg.stats.time_reduction == "per_year":
         labels = [label for label, _, _ in windows]
     else:
