@@ -214,8 +214,13 @@ the weights have that are not in the output, with the reason, and
 the partial ones. A sum over no value is NaN, not zero. A ratio's
 numerator and denominator are summed over the same sources, those
 with both, so a source missing either side is left out of both and
-shows in ``weight_share``. Data that holds statistics is refused,
-since only draws can be aggregated.
+shows in ``weight_share``. A row whose denominator sums to zero has
+no ratio and is not in the output, and a target with no other row
+is left out for that reason. A row left out for a zero denominator
+in a target that keeps other rows is not recorded, and
+``weight_share`` does not show it, since its sources all
+contributed. Data that holds statistics is refused, since only draws
+can be aggregated.
 
 ### `SourceUnitPolicies`
 
@@ -453,6 +458,11 @@ the order. An infinite member value raises, and so does a statistic
 that comes out infinite other than the step's ``-inf``. So does a
 group whose quantile is below one at a lower level, other than the
 step's plain median at 0.5, naming the group and the pair.
+
+A group in which no member has a value has NaN statistics, with
+weights or without. With weights, a group whose members with a
+value all have weight zero raises, naming the group, since its
+statistics are undefined by the weights and not by the data.
 
 The statistics are float64 whatever the dtype of ``value_col``. A
 column of another dtype is widened before the window mean, and a

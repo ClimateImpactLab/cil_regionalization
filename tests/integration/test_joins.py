@@ -5,6 +5,7 @@ half in T1 and half in T2."""
 from __future__ import annotations
 
 import json
+import logging
 import math
 from pathlib import Path
 
@@ -282,6 +283,72 @@ class TestUses:
             )
         ).stats
         pd.testing.assert_frame_equal(a, b)
+
+
+class TestAZeroDenominator:
+    """u2's GDP is zero in every year, and T2 is half of u2 alone, so T2's
+    denominator sums to zero. The run is weighted by model, where a
+    group with no value was refused as weights that sum to zero."""
+
+    @staticmethod
+    def _raw(weights_dir, tmp_path) -> dict:
+        tree = tmp_path / "tree"
+        _build_subtract_tree(tree, _LEVELS)
+        table = _by_unit_year(tmp_path / "gdp.parquet", "usd", {"u1": 2.0, "u2": 0.0})
+        raw = _raw(
+            weights_dir,
+            tree,
+            tmp_path / "out",
+            [_join("gdp", table, "usd")],
+            kind="ratio",
+            denominator_col="gdp",
+        )
+        raw["tree"]["subtract_filename"] = "histclim.parquet"
+        weights = tmp_path / "model_weights.tsv"
+        pd.DataFrame({"model": ["z0", "z1", "z2"], "weight": [0.6, 0.3, 0.1]}).to_csv(
+            weights, sep="\t", index=False
+        )
+        raw["stats"].update(
+            model_weights=str(weights),
+            model_weight_level="zeppelin",
+            quantile_method="inverted_cdf",
+            summation="exact",
+        )
+        return raw
+
+    @staticmethod
+    def _says_why(target_coverage: dict) -> None:
+        assert target_coverage["left_out"]["zero denominator"] == {
+            "count": 1,
+            "ids": [["T2"]],
+        }
+
+    def test_one_stage_leaves_the_target_out_and_says_why(
+        self, weights_dir, tmp_path, caplog
+    ):
+        """T1 is (7 + 7 * 0.5) / (2 + 0 * 0.5), since u2's half keeps its
+        numerator. It went red with the run refused, naming T2 and the
+        weights."""
+        with caplog.at_level(logging.WARNING):
+            stats = _run(self._raw(weights_dir, tmp_path)).stats
+        assert set(stats["target_id"]) == {"T1"}
+        assert set(stats["value"]) == {10.5 / 2.0}
+        self._says_why(_manifest(tmp_path / "out")["target_coverage"])
+        assert "denominator 'gdp' sums to zero: 1" in caplog.text
+
+    def test_two_stages_leave_it_out_and_say_why(self, weights_dir, tmp_path):
+        """It went red with the reduce refused, naming T2 and the
+        weights."""
+        raw = self._raw(weights_dir, tmp_path)
+        one = _run(raw).stats
+        raw["output"].update(dir=str(tmp_path / "stages"), write_leaves=True)
+        _run(raw, stage="aggregate")
+        raw["reduce"] = {"pandas": {"memory_gb": 1.0, "n_workers": None}}
+        two = _run(raw, stage="reduce").stats
+        pd.testing.assert_frame_equal(
+            one.reset_index(drop=True), two.reset_index(drop=True), check_exact=True
+        )
+        self._says_why(_manifest(tmp_path / "stages")["target_coverage"])
 
 
 class TestTheTable:

@@ -171,7 +171,10 @@ A target the weights have and the output lacks is listed in
 `AppliedResult.targets` with its reason. "no weight" is a target none of
 whose pieces has a weight, a unit with no crop area for that crop.
 "no data" is one whose weighted regions are none of them in the data.
-`apply_weights` logs how many of each it found.
+"zero denominator" is a ratio's target whose denominator sums to zero
+in every row, which has no ratio. A row of a target whose denominator
+sums to zero in that row alone is left out and the target is not.
+`apply_weights` logs how many of each it found, naming the denominator.
 
 A pipeline run writes `weight_share` on every row of its statistics,
 the smallest share any pooled leaf gave the target. Its manifest lists

@@ -552,35 +552,6 @@ class TestLowerStep:
         ones = summarize_samples(frame.assign(w=1.0), weight_col="w", **kwargs)
         pd.testing.assert_frame_equal(got, ones, check_exact=True)
 
-    def test_a_group_with_no_value_is_nan_without_weights(self):
-        """As on the other paths without weights, and the count says
-        nobody is behind it. With weights such a group is an error."""
-        frame = pd.concat(
-            [_members([1.0, 2.0, 3.0], target="a"), _members([np.nan] * 3, target="b")]
-        )
-        got = pooled_statistics(
-            frame,
-            sample_dims=["draw"],
-            quantiles=[0.5],
-            quantile_method="lower_step",
-            include_n_members=True,
-            model_dims=["draw"],
-            summation="fast",
-        )
-        empty = got[got["target"] == "b"]
-        assert empty["value"].isna().all() and len(empty) == 2
-        assert set(empty["n_members"]) == {0}
-        assert set(got.loc[got["target"] == "a", "n_members"]) == {3}
-        with pytest.raises(ValueError, match="weights sum to zero"):
-            pooled_statistics(
-                frame.assign(w=1.0),
-                sample_dims=["draw"],
-                quantiles=[0.5],
-                weight_col="w",
-                quantile_method="lower_step",
-                summation="fast",
-            )
-
     def test_missing_values_drop_out(self):
         got = _pooled(
             _members([4.0, np.nan, 1.0, 3.0, 2.0]),
@@ -609,6 +580,70 @@ class TestLowerStep:
         )
         assert got["value"].dtype == np.float64
         assert got["value"].tolist() == [8.0 / 3.0, 3.0]
+
+
+class TestAGroupWithoutAValue:
+    """A group in which no member has a value has no statistic, with
+    weights or without. A group whose members with a value all weigh
+    zero is refused, since the weights leave it undefined and the data
+    does not."""
+
+    WEIGHTED = ["inverted_cdf", "lower_step"]
+
+    @staticmethod
+    def _of(frame, method, summation, weighted):
+        return pooled_statistics(
+            frame if weighted else frame.drop(columns="w"),
+            sample_dims=["draw"],
+            quantiles=[0.05, 0.5, 0.95],
+            weight_col="w" if weighted else None,
+            include_n_members=True,
+            model_dims=["draw"],
+            quantile_method=method,
+            summation=summation,
+        )
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    @pytest.mark.parametrize(
+        "method,weighted",
+        [(m, False) for m in ("inverted_cdf", "linear", "lower_step")]
+        + [(m, True) for m in WEIGHTED],
+    )
+    def test_it_is_nan_with_weights_or_without(self, method, weighted, summation):
+        """And the count says nobody is behind it, and the other group
+        is what it is alone. It went red with weights, which refused the
+        group as weights that sum to zero."""
+        has = _members([1.0, 2.0, 3.0], weights=[0.5, 0.3, 0.2], target="a")
+        none = _members([np.nan] * 3, weights=[0.5, 0.3, 0.2], target="b")
+        got = self._of(pd.concat([has, none]), method, summation, weighted)
+        empty = got[got["target"] == "b"]
+        assert len(empty) == 4 and empty["value"].isna().all()
+        assert set(empty["n_members"]) == set(empty["n_models"]) == {0}
+        alone = self._of(has, method, summation, weighted)
+        pd.testing.assert_frame_equal(
+            got[got["target"] == "a"].reset_index(drop=True), alone, check_exact=True
+        )
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    @pytest.mark.parametrize("method", WEIGHTED)
+    def test_values_that_all_weigh_zero_are_refused(self, method, summation):
+        """b has values only where the weight is zero, and a weight only
+        where there is no value. The refusal names the group and the
+        weights. It went red with the refusal saying the weights sum to
+        zero, which they do not."""
+        frame = pd.concat(
+            [
+                _members([1.0, 2.0, 3.0], weights=[0.5, 0.3, 0.2], target="a"),
+                _members([1.0, 2.0, np.nan], weights=[0.0, 0.0, 0.5], target="b"),
+            ]
+        )
+        with pytest.raises(
+            stats.GroupError,
+            match=r"^the members of identity group \{'target': 'b'\} that have a "
+            r"value all have weight zero in 'w', so the group has no weighted "
+            r"statistic$",
+        ):
+            self._of(frame, method, summation, weighted=True)
 
 
 class TestExactShares:
