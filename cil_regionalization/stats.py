@@ -57,7 +57,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import ndtr, ndtri
 
-from cil_regionalization.apply import _dense_ok, _distinct_count
+from cil_regionalization.apply import SHARE_COLUMN, _dense_ok, _distinct_count
 from cil_regionalization.statistics_input import (
     PLAIN_MEDIAN_COLUMN,
     STATISTIC_COLUMN,
@@ -214,6 +214,12 @@ def summarize_samples(
     then has to name, such as ``["gcm"]``. ``data`` must not already
     have columns of those names.
 
+    A 'weight_share' column, which `apply_weights` writes on every row,
+    is not an identity column. A window mean carries the smallest share
+    of its years with a value, and a statistic the smallest of its
+    members' and comes after the counts, as `pooled_statistics` takes
+    it.
+
     ``quantile_method`` is "inverted_cdf", "linear" or "lower_step",
     and has no default. "inverted_cdf" is the estimator of a quantile.
     It returns, weighted or not, the smallest member value whose
@@ -289,6 +295,9 @@ def summarize_samples(
     drop = sample_dims + [time_col, value_col]
     if weight_col is not None:
         drop = drop + [weight_col]
+    share = _share_of(data, drop)
+    if share is not None:
+        drop = drop + [share]
     identity = [c for c in data.columns if c not in drop]
 
     full_key = identity + sample_dims + [time_col]
@@ -332,6 +341,11 @@ def summarize_samples(
     agg = {value_col: (value_col, "mean")}
     if weight_col is not None:
         agg[weight_col] = (weight_col, "first")
+    if share is not None:
+        # the share of the years a window mean is taken over, those with
+        # a value
+        work = work.assign(_valued_share=work[share].where(work[value_col].notna()))
+        agg[share] = ("_valued_share", "min")
     window_mean = (
         work.groupby(identity + sample_dims, sort=False, observed=True)
         .agg(**agg)
@@ -367,6 +381,8 @@ def summarize_samples(
         out = _with_model_counts(
             out, window_mean, identity, value_col, weight_col, model_dims
         )
+    if share is not None:
+        out = _with_smallest_share(out, window_mean, identity, value_col, weight_col)
     if identity == ["_all"]:
         out = out.drop(columns=["_all"])
     _refuse_infinite_statistics(out, value_col, quantile_method)
@@ -578,11 +594,9 @@ def _statistic_pieces(
             for i, q in enumerate(quantiles)
         ]
         if count_members:
-            # count() leaves out NaN, as mean() and quantile() do
-            counts = (
-                grouped.count()
-                .reindex(range(n_groups), fill_value=0)
-                .to_numpy(dtype=np.int64)
+            # the members behind each statistic, as every count takes them
+            counts = np.bincount(gid[_behind(floats)], minlength=n_groups).astype(
+                np.int64
             )
         for label, compute in stats:
             piece = keys.copy()
@@ -607,16 +621,17 @@ def _statistic_pieces(
         # the step with no weights given: every member counts the same
         all_values = _float_values(members[value_col])[order]
         all_weights = np.ones(len(all_values))
+        all_behind = _behind(all_values)
     else:
         all_values = members[value_col].to_numpy(dtype=float)[order]
         all_weights = members[weight_col].to_numpy(dtype=float)[order]
+        all_behind = _behind(all_values, all_weights)
     del order
     key_tuples = keys.itertuples(index=False, name=None)
     for key_tuple, start, end in zip(key_tuples, starts, ends):
         values = all_values[start:end]
         weights = all_weights[start:end]
-        valued = ~np.isnan(values)
-        if not valued.any():
+        if not _behind(values).any():
             # no member has a value, so the group has no statistic, with
             # weights or without, as on the other paths
             for label in labels:
@@ -627,7 +642,7 @@ def _statistic_pieces(
             continue
         # a member with weight zero is not in the sample, so no method
         # can return its value
-        keep = valued & (weights > 0)
+        keep = all_behind[start:end]
         values, weights = values[keep], weights[keep]
         if len(values) == 0:
             raise GroupError(
@@ -1095,6 +1110,103 @@ def _check_counts(
     return model_dims
 
 
+def _behind(values: np.ndarray, weights=None) -> np.ndarray:
+    """Which members a statistic is taken over, those with a value and,
+    with weights, a weight above zero. 'n_members', 'n_models' and
+    'weight_share' beside a statistic, and the members a block reduce
+    counts, all take it from here. Without weights the statistics' own
+    NaN skip leaves the same members."""
+    has = ~np.isnan(values)
+    if weights is None:
+        return has
+    return has & (np.asarray(weights, dtype=np.float64) > 0)
+
+
+def _members_behind(
+    members: pd.DataFrame, value_col: str, weight_col: str | None
+) -> np.ndarray:
+    """`_behind` of the rows of a frame of members."""
+    weights = (
+        members[weight_col].to_numpy(dtype=np.float64)
+        if weight_col is not None
+        else None
+    )
+    return _behind(_float_values(members[value_col]), weights)
+
+
+def _share_of(data: pd.DataFrame, named: list[str]) -> str | None:
+    """The column `apply_weights` writes the share of a target's basis
+    in, if ``data`` has it and the caller has not named it as something
+    else."""
+    if SHARE_COLUMN in data.columns and SHARE_COLUMN not in named:
+        return SHARE_COLUMN
+    return None
+
+
+def _with_smallest_share(
+    out: pd.DataFrame,
+    members: pd.DataFrame,
+    identity: list[str],
+    value_col: str,
+    weight_col: str | None,
+) -> pd.DataFrame:
+    """``out`` with the smallest share of the members behind each of its
+    statistics, those 'n_members' counts, NaN where no member is."""
+    counted = _members_behind(members, value_col, weight_col)
+    smallest = (
+        members.loc[counted]
+        .groupby(identity, sort=False, observed=True, dropna=False)[SHARE_COLUMN]
+        .min()
+        .reset_index()
+    )
+    found = (
+        out[identity]
+        .astype(object)
+        .merge(smallest.astype({c: object for c in identity}), on=identity, how="left")[
+            SHARE_COLUMN
+        ]
+    )
+    return out.assign(**{SHARE_COLUMN: found.to_numpy(dtype=np.float64)})
+
+
+def _with_window_shares(
+    out: pd.DataFrame,
+    data: pd.DataFrame,
+    group: list[str],
+    labels: list[str],
+    in_window: list[np.ndarray],
+    value_col: str,
+    window_col: str,
+) -> pd.DataFrame:
+    """``out`` with the smallest share of the rows each window mean is
+    taken over, those with a value, NaN where none has one."""
+    valued = data[value_col].notna().to_numpy()
+    parts = []
+    for label, rows in zip(labels, in_window):
+        chosen = data.loc[rows & valued]
+        if group:
+            part = (
+                chosen.groupby(group, sort=False, observed=True, dropna=False)[
+                    SHARE_COLUMN
+                ]
+                .min()
+                .reset_index()
+            )
+        else:
+            part = pd.DataFrame({SHARE_COLUMN: [chosen[SHARE_COLUMN].min()]})
+        parts.append(part.assign(**{window_col: label}))
+    keys = group + [window_col]
+    shares = pd.concat(parts, ignore_index=True)
+    found = (
+        out[keys]
+        .astype(object)
+        .merge(shares.astype({c: object for c in keys}), on=keys, how="left")[
+            SHARE_COLUMN
+        ]
+    )
+    return out.assign(**{SHARE_COLUMN: found.to_numpy(dtype=np.float64)})
+
+
 def _with_model_counts(
     out: pd.DataFrame,
     members: pd.DataFrame,
@@ -1105,9 +1217,7 @@ def _with_model_counts(
 ) -> pd.DataFrame:
     """``out`` with 'n_models', the distinct climate models among the
     members of each identity group that 'n_members' counts."""
-    counted = members[value_col].notna()
-    if weight_col is not None:
-        counted &= members[weight_col] > 0
+    counted = _members_behind(members, value_col, weight_col)
     models = (
         members.loc[counted, identity + model_dims]
         .drop_duplicates()
@@ -1156,6 +1266,10 @@ def window_means(
     float64 whatever the dtype of ``value_col``, and a column of another
     dtype is widened before the mean is taken. A nullable column comes
     back with NaN where it had no value.
+
+    A 'weight_share' column, which `apply_weights` writes on every row,
+    is not grouped by. Each window mean carries the smallest share of
+    the rows it is taken over, those with a value, after ``value_col``.
     """
     # A float32 column is widened before the mean and not after, because
     # a float32 mean stored as float64 still holds seven digits.
@@ -1186,7 +1300,8 @@ def window_means(
     # values and for the means
     in_window = [data[time_col].between(lo, hi).to_numpy() for lo, hi in windows]
     _refuse_infinite_values(data, value_col, rows=np.logical_or.reduce(in_window))
-    group = [c for c in data.columns if c not in (time_col, value_col)]
+    share = _share_of(data, [time_col, value_col])
+    group = [c for c in data.columns if c not in (time_col, value_col, share)]
     full_key = group + [time_col]
     # The group codes are worked out once and serve the duplicate check
     # (extended by the time column, over every row) and each window.
@@ -1261,7 +1376,12 @@ def window_means(
         # and how pandas types a column assigned over another has
         # changed between its versions
         out[value_col] = _float_values(out[value_col])
-    return out[group + [window_col, value_col]]
+    out = out[group + [window_col, value_col]]
+    if share is not None:
+        out = _with_window_shares(
+            out, data, group, labels, in_window, value_col, window_col
+        )
+    return out
 
 
 def _window_label(lo: float, hi: float) -> str:
@@ -1296,7 +1416,17 @@ def pooled_statistics(
     ``include_n_members``, ``model_dims``, ``quantile_method`` and
     ``summation`` behave the same, and the same input is refused.
     Returns identity columns, 'statistic', ``value_col``,
-    'plain_median', then 'n_members' and 'n_models' if asked for.
+    'plain_median', then 'n_members' and 'n_models' if asked for, then
+    'weight_share' if ``data`` has it.
+
+    A 'weight_share' column, which `apply_weights` writes on every row,
+    is not an identity column. Each statistic carries the smallest share
+    of the members behind it, those 'n_members' counts, since a
+    statistic is only as good as its weakest draw. A mean of the shares
+    would hide a member that rests on little of its target, and the
+    smallest lets a reader drop any cell below a threshold. The pipeline
+    takes the smallest of the shares its leaves report too, there per
+    target over all its windows and every leaf it pools.
     """
     check_quantile_method(quantile_method, weighted=weight_col is not None)
     check_summation(summation)
@@ -1331,6 +1461,9 @@ def pooled_statistics(
     drop = sample_dims + [value_col]
     if weight_col is not None:
         drop = drop + [weight_col]
+    share = _share_of(data, drop)
+    if share is not None:
+        drop = drop + [share]
     identity = [c for c in data.columns if c not in drop]
     full_key = identity + sample_dims
     # The identity codes are worked out once and serve both the duplicate
@@ -1365,6 +1498,8 @@ def pooled_statistics(
     out = out[_output_columns(identity, value_col, include_n_members)]
     if include_n_members:
         out = _with_model_counts(out, work, identity, value_col, weight_col, model_dims)
+    if share is not None:
+        out = _with_smallest_share(out, work, identity, value_col, weight_col)
     if identity == ["_all"]:
         out = out.drop(columns=["_all"])
     _refuse_infinite_statistics(out, value_col, quantile_method)

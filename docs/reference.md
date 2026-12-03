@@ -433,6 +433,12 @@ models among them, the distinct values of ``model_dims``, which it
 then has to name, such as ``["gcm"]``. ``data`` must not already
 have columns of those names.
 
+A 'weight_share' column, which `apply_weights` writes on every row,
+is not an identity column. A window mean carries the smallest share
+of its years with a value, and a statistic the smallest of its
+members' and comes after the counts, as `pooled_statistics` takes
+it.
+
 ``quantile_method`` is "inverted_cdf", "linear" or "lower_step",
 and has no default. "inverted_cdf" is the estimator of a quantile.
 It returns, weighted or not, the smallest member value whose
@@ -504,6 +510,10 @@ float64 whatever the dtype of ``value_col``, and a column of another
 dtype is widened before the mean is taken. A nullable column comes
 back with NaN where it had no value.
 
+A 'weight_share' column, which `apply_weights` writes on every row,
+is not grouped by. Each window mean carries the smallest share of
+the rows it is taken over, those with a value, after ``value_col``.
+
 ### `pooled_statistics`
 
 ```python
@@ -529,7 +539,17 @@ ordinary identity column here. ``weight_col``,
 ``include_n_members``, ``model_dims``, ``quantile_method`` and
 ``summation`` behave the same, and the same input is refused.
 Returns identity columns, 'statistic', ``value_col``,
-'plain_median', then 'n_members' and 'n_models' if asked for.
+'plain_median', then 'n_members' and 'n_models' if asked for, then
+'weight_share' if ``data`` has it.
+
+A 'weight_share' column, which `apply_weights` writes on every row,
+is not an identity column. Each statistic carries the smallest share
+of the members behind it, those 'n_members' counts, since a
+statistic is only as good as its weakest draw. A mean of the shares
+would hide a member that rests on little of its target, and the
+smallest lets a reader drop any cell below a threshold. The pipeline
+takes the smallest of the shares its leaves report too, there per
+target over all its windows and every leaf it pools.
 
 ### `mixture_quantile`
 
