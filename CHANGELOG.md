@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `regroup` gives NaN for an extensive group in a window and member where one of its targets has no value, so a country made from a reduced frame that holds a NaN changes when made again.
+- New: an intensive `regroup` writes `weight_share`, the share of each group's basis its mean rests on, exactly 1 for a complete group.
 - `window_means`, `pooled_statistics` and `summarize_samples` take a `weight_share` column as a share rather than as part of the group key, and give each value the smallest share of what it was taken over, so statistics taken of a frame that holds the column change when taken again.
 - The mass balance sums both sides in float64, so a leaf read as float32, as a NetCDF leaf without a histclim difference is, is no longer failed by the rounding of its own total.
 - New: a config with `[combine]` sums extensive runs, or takes one run from another, member by member, target and year before the statistics, and records each input by the hash of its leaves manifest. Warming levels are not built for it yet.

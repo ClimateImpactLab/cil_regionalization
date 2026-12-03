@@ -14,7 +14,7 @@ from typing import Literal, Sequence
 import numpy as np
 import pandas as pd
 
-from cil_regionalization.apply import WeightsArtifact
+from cil_regionalization.apply import SHARE_COLUMN, WeightsArtifact
 from cil_regionalization.schema import raw_column
 from cil_regionalization.statistics_input import refuse_statistics
 
@@ -56,14 +56,21 @@ def regroup(
     value a group and every other column, so that a country is the sum
     or the mean of its states in each window and sample member.
 
-    "extensive" sums the values and takes no ``basis``. "intensive"
-    takes the mean weighted by each target's basis, the frame
-    `target_basis` gives, over the targets with a value. A group with no
-    value is NaN, and so is an intensive group whose targets with a
-    value have a basis of zero. ``summation`` is "fast" or "exact", as
-    for the statistics. Raises if ``by`` is not among ``id_fields``, if
-    ``basis`` is given for "extensive" or left out for "intensive", if
-    a row's target has no basis, or if ``reduced`` holds statistics."""
+    "extensive" sums the values and takes no ``basis``. A group in which
+    a target has no value is NaN in that window and member, since a sum
+    over fewer targets is not the group's total, and that NaN is its
+    record. "intensive" takes the mean weighted by each target's basis,
+    the frame `target_basis` gives, over the targets with a value, and
+    writes 'weight_share', the share of the group's basis the mean rests
+    on. It is exactly 1 where every target has a value, 0 where none
+    has, and NaN where the group's basis is zero, and
+    `pooled_statistics` carries the smallest of a statistic's members
+    into it. A group with no value is NaN, and so is an intensive group
+    whose targets with a value have a basis of zero. ``summation`` is
+    "fast" or "exact", as for the statistics. Raises if ``by`` is not
+    among ``id_fields``, if ``basis`` is given for "extensive" or left
+    out for "intensive", if a row's target has no basis, or if
+    ``reduced`` holds statistics."""
     from cil_regionalization.stats import check_summation
 
     check_summation(summation)
@@ -99,18 +106,32 @@ def regroup(
         weights = pd.Series(found.to_numpy(dtype="float64"), index=reduced.index)
     has = values.notna()
     work = reduced[keys].assign(
-        _wx=(weights * values).where(has), _w=weights.where(has, 0.0)
+        _wx=(weights * values).where(has),
+        _w=weights.where(has, 0.0),
+        _missing=(~has).astype(np.int64),
     )
+    summed = ["_wx", "_w"]
+    if kind == "intensive":
+        # the basis of every target, with a value or not, which the share
+        # of the mean is taken of
+        work["_basis"] = weights
+        summed.append("_basis")
     grouped = work.groupby(keys, sort=False, observed=True, dropna=False)
     if summation == "exact":
-        sums = grouped[["_wx", "_w"]].agg(
+        sums = grouped[summed].agg(
             lambda part: math.fsum(part.dropna()) if part.notna().any() else np.nan
         )
     else:
-        sums = grouped[["_wx", "_w"]].sum(min_count=1)
+        sums = grouped[summed].sum(min_count=1)
+    sums["_missing"] = grouped["_missing"].sum()
     sums = sums.reset_index()
     if kind == "extensive":
-        sums[value_col] = sums["_wx"]
-    else:
-        sums[value_col] = sums["_wx"] / sums["_w"].where(sums["_w"] != 0.0)
-    return sums[keys + [value_col]]
+        # a total of the targets with a value would be the total of
+        # another group
+        sums[value_col] = sums["_wx"].where(sums["_missing"] == 0)
+        return sums[keys + [value_col]]
+    sums[value_col] = sums["_wx"] / sums["_w"].where(sums["_w"] != 0.0)
+    total = sums["_basis"]
+    share = (sums["_w"] / total.where(total != 0.0)).where(sums["_missing"] != 0, 1.0)
+    sums[SHARE_COLUMN] = share.where(total != 0.0)
+    return sums[keys + [value_col, SHARE_COLUMN]]

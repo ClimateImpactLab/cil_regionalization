@@ -698,14 +698,21 @@ regroup(
 value a group and every other column, so that a country is the sum
 or the mean of its states in each window and sample member.
 
-"extensive" sums the values and takes no ``basis``. "intensive"
-takes the mean weighted by each target's basis, the frame
-`target_basis` gives, over the targets with a value. A group with no
-value is NaN, and so is an intensive group whose targets with a
-value have a basis of zero. ``summation`` is "fast" or "exact", as
-for the statistics. Raises if ``by`` is not among ``id_fields``, if
-``basis`` is given for "extensive" or left out for "intensive", if
-a row's target has no basis, or if ``reduced`` holds statistics.
+"extensive" sums the values and takes no ``basis``. A group in which
+a target has no value is NaN in that window and member, since a sum
+over fewer targets is not the group's total, and that NaN is its
+record. "intensive" takes the mean weighted by each target's basis,
+the frame `target_basis` gives, over the targets with a value, and
+writes 'weight_share', the share of the group's basis the mean rests
+on. It is exactly 1 where every target has a value, 0 where none
+has, and NaN where the group's basis is zero, and
+`pooled_statistics` carries the smallest of a statistic's members
+into it. A group with no value is NaN, and so is an intensive group
+whose targets with a value have a basis of zero. ``summation`` is
+"fast" or "exact", as for the statistics. Raises if ``by`` is not
+among ``id_fields``, if ``basis`` is given for "extensive" or left
+out for "intensive", if a row's target has no basis, or if
+``reduced`` holds statistics.
 
 ### `target_basis`
 
