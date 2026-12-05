@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A pipeline run's `weight_share` is the smallest share of the members behind each statistic, in its window and kept levels, where it was the smallest any pooled leaf gave the target over all its years, so shares change when a run is made again and only rise, a statistic no member is behind has none, and the manifest's partial targets are taken from those shares.
+- Leaves hold `weight_share` beside the value, in leaf format version 3, and the block plan counts it as one more column.
+  Leaves written in leaf format version 2 are refused and have to be written again with stage `aggregate`.
+- `combine` takes a `weight_share` column as a share rather than as part of the key, and a combined row carries the smallest of its frames' shares.
+- `regroup` reads the `weight_share` a reduced frame carries rather than grouping by it, and an extensive regroup takes an optional `basis`, with which its share is the basis behind its total and without which it is the smallest of its targets' shares.
 - `regroup` gives NaN for an extensive group in a window and member where one of its targets has no value, so a country made from a reduced frame that holds a NaN changes when made again.
 - New: an intensive `regroup` writes `weight_share`, the share of each group's basis its mean rests on, exactly 1 for a complete group.
 - `window_means`, `pooled_statistics` and `summarize_samples` take a `weight_share` column as a share rather than as part of the group key, and give each value the smallest share of what it was taken over, so statistics taken of a frame that holds the column change when taken again.

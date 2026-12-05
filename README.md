@@ -176,11 +176,14 @@ in every row, which has no ratio. A row of a target whose denominator
 sums to zero in that row alone is left out and the target is not.
 `apply_weights` logs how many of each it found, naming the denominator.
 
-A pipeline run writes `weight_share` on every row of its statistics,
-the smallest share any pooled leaf gave the target. Its manifest lists
-under `target_coverage` the targets left out of every pooled leaf, by
-reason, and the partial ones with their shares. The leaves manifest
-records the same for each leaf.
+A pipeline run writes `weight_share` on every row of its statistics, the
+smallest share of the members behind that statistic, in its window and
+its kept levels, as `pooled_statistics` takes it. A statistic no member
+is behind has none. Its manifest lists under `target_coverage` the
+targets left out of every pooled leaf, by reason, and the targets a
+statistic rests on part of, each with the smallest share of its
+statistics, or none where no statistic has a member. The leaves manifest
+records each leaf's own, the smallest share over all its rows.
 
 `window_means`, `pooled_statistics` and `summarize_samples` do not group
 by a `weight_share` column. A window mean carries the smallest share of
@@ -530,11 +533,17 @@ not the country's total, and its statistics take the members where it
 has one. `"intensive"` takes the mean weighted by each state's basis,
 which `target_basis(artifact, "croparea")` gives from the weights the
 states were aggregated with, the crop area or the population of each,
-over the states with a value. It writes `weight_share`, the share of the
-country's basis that mean rests on, exactly 1 for a country whose states
-all have a value, and `pooled_statistics` carries the smallest of its
-members' into each statistic. The regroup is exact when every impact
-region lies in one country, as they do.
+over the states with a value. Its `weight_share` is the share of the
+country's basis that mean rests on, each state bringing its basis times
+the share the reduced frame carries for it, exactly 1 for a country
+whose states all have a value and rest on all of themselves. An
+extensive regroup takes a basis too, optionally, and gives the same
+share where the frame carries one. Without a basis it takes the smallest
+of its states' shares, which is conservative, since one small state at a
+low share brings down a country nearly all of whose basis is whole.
+`pooled_statistics` carries the smallest of a country's members' into
+each statistic. The regroup is exact when every impact region lies in
+one country, as they do.
 
 ## Combining runs
 
@@ -783,18 +792,18 @@ directory. It is off by default because the leaves of a product take
 far more disk than its statistics.
 
 A leaf file is plain parquet. Its columns are `target_ordinal`, the id
-fields, the leaf's own dimensions and the value. Its rows are sorted
-by target and cut into row groups of 128 targets, the same targets in
-the same group of every leaf, with an empty group where a leaf has
-none of them. So the rows of a range of targets can be read from
-every leaf without reading the rest. `leaves/targets.<digest>.parquet`
-gives the target of each ordinal. The ids keep the type the weights
-artifact gives them, strings or integers of their width, as the GADM
-2.0 artifacts give `ID_1` and `ID_2` as int64, and the statistics carry
-them in that type on every route. The digest is over the field names,
-their types and the ids, so an integer 1 and a string "1" are different
-targets. How a string is stored, as `string` or `large_string`, is not
-part of it.
+fields, the leaf's own dimensions, the value and `weight_share`, which
+is no dimension. Its rows are sorted by target and cut into row groups
+of 128 targets, the same targets in the same group of every leaf, with
+an empty group where a leaf has none of them. So the rows of a range of
+targets can be read from every leaf without reading the rest.
+`leaves/targets.<digest>.parquet` gives the target of each ordinal. The
+ids keep the type the weights artifact gives them, strings or integers
+of their width, as the GADM 2.0 artifacts give `ID_1` and `ID_2` as
+int64, and the statistics carry them in that type on every route. The
+digest is over the field names, their types and the ids, so an integer 1
+and a string "1" are different targets. How a string is stored, as
+`string` or `large_string`, is not part of it.
 
 The footer of a leaf file says what made it, as JSON under the key
 `cil_regionalization.leaf`: the weight, the kind, the versions, the

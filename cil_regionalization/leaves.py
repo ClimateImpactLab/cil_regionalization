@@ -26,9 +26,13 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from cil_regionalization.apply import SHARE_COLUMN
+
 # 2: the target ids keep their type, a string or an integer of its width,
 # where version 1 took strings alone
-FORMAT_VERSION = 2
+# 3: a leaf holds each row's weight_share after its value, where version
+# 2 held none
+FORMAT_VERSION = 3
 TARGETS_PER_GROUP = 128
 ORDINAL_COLUMN = "target_ordinal"
 LEAF_KEY = b"cil_regionalization.leaf"
@@ -395,14 +399,16 @@ def write_leaf(
     """Write one aggregated leaf and return what was written, for the
     leaves manifest.
 
-    ``frame`` is what `apply_weights` returned. The file has an int32
-    `ORDINAL_COLUMN` first, then the columns of ``frame`` in their
-    order. Row group g holds ordinals ``g * targets_per_group`` up to
-    the next multiple and is empty where the leaf has none of them.
-    ``identity`` goes into the footer with the layout. The file is
-    written under a temporary name and renamed, so a file under ``path``
-    is always whole. Raises if the value column is not float64, or a
-    row names a target the table does not have.
+    ``frame`` is what `apply_weights` returned, its 'weight_share' with
+    it, which is a column of the leaf and not one of its dimensions. The
+    file has an int32 `ORDINAL_COLUMN` first, then the columns of
+    ``frame`` in their order. Row group g holds ordinals
+    ``g * targets_per_group`` up to the next multiple and is empty where
+    the leaf has none of them. ``identity`` goes into the footer with
+    the layout. The file is written under a temporary name and renamed,
+    so a file under ``path`` is always whole. Raises if the value column
+    or the share is missing or not float64, or a row names a target the
+    table does not have.
     """
     path = Path(path)
     if ORDINAL_COLUMN in frame.columns:
@@ -410,11 +416,17 @@ def write_leaf(
             f"the leaf already has a column named {ORDINAL_COLUMN!r}, which "
             f"a leaf file uses for the target's ordinal"
         )
-    if frame[value_col].dtype != np.float64:
+    if SHARE_COLUMN not in frame.columns:
         raise ValueError(
-            f"value column {value_col!r} is {frame[value_col].dtype}; an "
-            f"aggregated leaf holds float64"
+            f"the leaf has no column {SHARE_COLUMN!r}, which an aggregated "
+            f"leaf holds beside its value"
         )
+    for name in (value_col, SHARE_COLUMN):
+        if frame[name].dtype != np.float64:
+            raise ValueError(
+                f"column {name!r} is {frame[name].dtype}; an aggregated leaf "
+                f"holds float64"
+            )
     ordinals = targets.ordinals(frame)
     if len(ordinals) > 1 and (ordinals[1:] < ordinals[:-1]).any():
         # stable, so the rows of one target keep their order
@@ -422,7 +434,9 @@ def write_leaf(
         frame, ordinals = frame.iloc[order], ordinals[order]
 
     dimensions = [
-        c for c in frame.columns if c not in targets.id_fields and c != value_col
+        c
+        for c in frame.columns
+        if c not in targets.id_fields and c not in (value_col, SHARE_COLUMN)
     ]
     arrays = [pa.array(ordinals, type=pa.int32())]
     pandas_dtypes = ["int32"]
@@ -436,7 +450,7 @@ def write_leaf(
                 [row[field] for row in targets.ids],
                 type=_arrow_id_type(targets.id_types[field]),
             ).take(taken)
-        elif name == value_col:
+        elif name in (value_col, SHARE_COLUMN):
             array = pa.array(column.to_numpy(), type=pa.float64())
         else:
             array = _dimension_array(name, column)

@@ -139,8 +139,6 @@ class TestRegroup:
         options = dict(id_fields=ID, value_col="value", summation="fast")
         with pytest.raises(ValueError, match="has to name some of the id fields"):
             regroup(_reduced(), by=["window"], kind="extensive", **options)
-        with pytest.raises(ValueError, match="takes none"):
-            regroup(_reduced(), by=["ISO"], kind="extensive", basis=BASIS, **options)
         with pytest.raises(ValueError, match="weighted by each target's basis"):
             regroup(_reduced(), by=["ISO"], kind="intensive", **options)
 
@@ -315,6 +313,122 @@ class TestTheShareOfAnIntensiveGroup:
         )
         shares = stats.groupby("ISO")[SHARE_COLUMN].unique()
         assert shares["A"].tolist() == [0.25] and shares["B"].tolist() == [1.0]
+
+
+class TestAnIncomingShare:
+    """A reduced frame of the pipeline carries each target's
+    'weight_share'. State 1 of A, a quarter of A's basis, rests on half
+    of itself in batch b0 under CCSM4, and every other row on all."""
+
+    KEYS = ["ISO", "window", "batch", "gcm"]
+    AT = ("A", "2080-2099", "b0", "CCSM4")
+
+    @classmethod
+    def _shared(cls) -> pd.DataFrame:
+        frame = _reduced()
+        at = (
+            (frame["ISO"] == "A")
+            & (frame["ID_1"] == 1)
+            & (frame["batch"] == "b0")
+            & (frame["gcm"] == "CCSM4")
+        )
+        return frame.assign(**{SHARE_COLUMN: np.where(at, 0.5, 1.0)})
+
+    @staticmethod
+    def _of(frame, kind, basis=None, summation="exact"):
+        return regroup(
+            frame,
+            id_fields=ID,
+            by=["ISO"],
+            kind=kind,
+            value_col="value",
+            summation=summation,
+            basis=basis,
+        )
+
+    @pytest.mark.parametrize(
+        ("kind", "basis"),
+        [("intensive", BASIS), ("extensive", BASIS), ("extensive", None)],
+        ids=["intensive", "extensive with a basis", "extensive"],
+    )
+    def test_it_is_no_key_and_moves_no_value(self, kind, basis):
+        """It went red with A split into a group of each share."""
+        got = self._of(self._shared(), kind, basis)
+        plain = self._of(_reduced(), kind, BASIS if kind == "intensive" else None)
+        assert list(got.columns) == self.KEYS + ["value", SHARE_COLUMN]
+        pd.testing.assert_frame_equal(
+            got[self.KEYS + ["value"]], plain[self.KEYS + ["value"]], check_exact=True
+        )
+
+    @pytest.mark.parametrize("kind", ["intensive", "extensive"])
+    def test_with_a_basis_it_is_the_basis_behind_the_value(self, kind):
+        """State 1 brings half its basis of 1 and state 2 all of its 3."""
+        got = self._of(self._shared(), kind, BASIS).set_index(self.KEYS)
+        assert got.loc[self.AT, SHARE_COLUMN] == (1.0 * 0.5 + 3.0 * 1.0) / 4.0
+        assert (got.drop(index=[self.AT])[SHARE_COLUMN] == 1.0).all()
+
+    def test_an_extensive_one_without_a_basis_takes_the_smallest(self):
+        got = self._of(self._shared(), "extensive").set_index(self.KEYS)
+        assert got.loc[self.AT, SHARE_COLUMN] == 0.5
+        assert (got.drop(index=[self.AT])[SHARE_COLUMN] == 1.0).all()
+
+    def test_a_small_target_at_a_low_share_moves_a_group_by_its_basis_alone(self):
+        """C holds a target at a tenth of itself and a thousandth of C's
+        basis. With the basis C rests on nearly all of itself, and
+        without one on a tenth, which is conservative."""
+        frame = pd.DataFrame(
+            {
+                "ISO": "C",
+                "ID_1": [1, 2],
+                "window": "2080-2099",
+                "value": [5.0, 7.0],
+                SHARE_COLUMN: [1.0, 0.1],
+            }
+        )
+        basis = pd.DataFrame({"ISO": "C", "ID_1": [1, 2], "basis": [999.0, 1.0]})
+        with_basis = self._of(frame, "extensive", basis)[SHARE_COLUMN].item()
+        assert with_basis == math.fsum([999.0 * 1.0, 1.0 * 0.1]) / 1000.0
+        assert self._of(frame, "extensive")[SHARE_COLUMN].item() == 0.1
+
+    def test_a_state_with_no_value_brings_none_of_its_basis(self):
+        """State 2 has no value where state 1 rests on half itself, so
+        A has no total there."""
+        frame = self._shared()
+        frame.loc[
+            (frame["ISO"] == "A")
+            & (frame["ID_1"] == 2)
+            & (frame["batch"] == "b0")
+            & (frame["gcm"] == "CCSM4"),
+            "value",
+        ] = np.nan
+        with_basis = self._of(frame, "extensive", BASIS).set_index(self.KEYS)
+        assert np.isnan(with_basis.loc[self.AT, "value"])
+        assert with_basis.loc[self.AT, SHARE_COLUMN] == 1.0 * 0.5 / 4.0
+        without = self._of(frame, "extensive").set_index(self.KEYS)
+        assert without.loc[self.AT, SHARE_COLUMN] == 0.0
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    def test_an_extensive_one_with_a_basis_and_no_share_writes_none(self, summation):
+        """Its NaN says a group is short of a target. It went red with
+        the basis refused."""
+        got = self._of(_reduced(), "extensive", BASIS, summation)
+        plain = self._of(_reduced(), "extensive", None, summation)
+        pd.testing.assert_frame_equal(got, plain, check_exact=True)
+        assert SHARE_COLUMN not in got.columns
+
+    def test_pooled_after_it_a_country_carries_its_smallest_member(self):
+        out = self._of(self._shared(), "intensive", BASIS)
+        stats = pooled_statistics(
+            out,
+            sample_dims=["batch", "gcm"],
+            value_col="value",
+            quantiles=[0.5],
+            quantile_method="inverted_cdf",
+            summation="exact",
+        )
+        shares = stats.groupby("ISO")[SHARE_COLUMN].unique()
+        assert shares["A"].tolist() == [(1.0 * 0.5 + 3.0 * 1.0) / 4.0]
+        assert shares["B"].tolist() == [1.0]
 
 
 class TestTargetBasis:

@@ -44,7 +44,7 @@ from cil_regionalization.pipelines.montecarlo import (
     _resolved,
     _verify_leaves,
     _windows,
-    _with_shares,
+    _target_coverage,
     _write_parquet,
 )
 from cil_regionalization.reduce import (
@@ -371,10 +371,10 @@ def _classify(runs: list[_Run], left: list[dict[str, set]]) -> tuple[dict, list[
 
 def _member_coverage(runs, members):
     """For each member, the targets its combination leaves out and those
-    each run counts as zero, and the smallest share any run gives each
-    partial target, with each member's leaf entries."""
+    each run counts as zero, with each member's leaf entries. Its shares
+    are on its rows, and `combine` takes the smallest of them."""
     listed = [{tuple(e["leaf"]): e for e in run.document["leaves"]} for run in runs]
-    entries, out, zero, partial = [], [], [], []
+    entries, out, zero = [], [], []
     cache: dict = {}
     for member in members:
         own = [listed[i][member] for i in range(len(runs))]
@@ -387,14 +387,7 @@ def _member_coverage(runs, members):
         left, zeros = cache[key]
         out.append(left)
         zero.append(zeros)
-        shares: dict[tuple, float] = {}
-        for e in own:
-            for ids, share in e["target_coverage"]["partial"]:
-                ids = tuple(ids)
-                shares[ids] = min(share, shares.get(ids, share))
-        dropped = left[NO_WEIGHT] | left[LEFT_OUT_OF_AN_INPUT]
-        partial.append({k: v for k, v in shares.items() if k not in dropped})
-    return entries, out, zero, partial
+    return entries, out, zero
 
 
 def _plan(cfg: CombinePipelineConfig):
@@ -405,7 +398,7 @@ def _plan(cfg: CombinePipelineConfig):
     first = runs[0]
     levels = first.document["aggregation"]["levels"]
     members, dropped = _members(cfg, runs)
-    entries, left, zero, partial = _member_coverage(runs, members)
+    entries, left, zero = _member_coverage(runs, members)
 
     targets = leaf_format.TargetTable.read(
         first.path.parent / first.document["targets"]["file"]
@@ -538,9 +531,8 @@ def _plan(cfg: CombinePipelineConfig):
                 reason: [list(k) for k in sorted(ids - every_left[reason])]
                 for reason, ids in member_left.items()
             },
-            "partial": [[list(k), share] for k, share in sorted(shares.items())],
         }
-        for member_left, shares in zip(left, partial)
+        for member_left in left
     ]
     zero_record = [set().union(*(z[i] for z in zero)) for i in range(len(runs))]
     return {
@@ -694,7 +686,7 @@ def run_combine(
             wanted = pd.Series(["a"]).dtype
         stats[id_field] = stats[id_field].astype(wanted)
     common, members = planned["coverage"]
-    stats, targets = _with_shares(stats, list(request.id_fields), common, members)
+    targets = _target_coverage(stats, list(request.id_fields), common, members)
     stats = _ordered(stats, cfg, planned)
 
     out = Path(cfg.output.dir)

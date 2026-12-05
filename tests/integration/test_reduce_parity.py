@@ -85,7 +85,9 @@ def _leaf_frame(
     Values tie across leaves, some are missing unless ``missing`` is
     False, and T5 is zero. ``special`` "all_nan" takes every value of T6
     from 2080, and "weightless" those of the models that carry weight,
-    so the only values left are m2's, at weight zero."""
+    so the only values left are m2's, at weight zero. Each row carries
+    its share as `apply_weights` gives it, 0 with no value, and T1 in
+    2051 under d1 and T6 from 2080 under m1 rest on part of themselves."""
     seed = list(MODELS).index(model) * 2 + DRAWS.index(draw)
     rng = np.random.default_rng(seed)
     rows = []
@@ -119,8 +121,15 @@ def _leaf_frame(
                     value = np.nan
                 if special == "infinite" and gid == "T1" and year == 2080 and seed == 0:
                     value = np.inf
-                rows.append((gid, band, year, value))
-    return pd.DataFrame(rows, columns=["gid", "band", "year", "value"])
+                share = 1.0
+                if gid == "T1" and year == 2051 and draw == "d1":
+                    share = 0.5
+                if gid == "T6" and year >= 2080 and model == "m1":
+                    share = 0.75
+                if np.isnan(value):
+                    share = 0.0
+                rows.append((gid, band, year, value, share))
+    return pd.DataFrame(rows, columns=["gid", "band", "year", "value", "weight_share"])
 
 
 def build_request(
@@ -141,13 +150,14 @@ def build_request(
     """Write the leaves under ``root`` and return the request for them,
     with the frame of every leaf joined by hand and labelled.
     ``frames`` gives the leaves by model and draw. Without it they are
-    those of `_leaf_frame`."""
+    those of `_leaf_frame`. A frame given without a share takes the one
+    `apply_weights` would give it, 1 with a value and 0 without."""
     if methods is None:
         methods = ("lower_step" if weighted else "linear", "fast")
     targets = TargetTable.from_frame(pd.DataFrame({"gid": TARGETS}), ["gid"])
     targets.write(root)
     footer = {
-        "format_version": 2,
+        "format_version": 3,
         "targets_per_group": 2,
         "n_targets": len(targets),
         "target_digest": targets.digest,
@@ -160,6 +170,10 @@ def build_request(
             for model, draw in itertools.product(MODELS, DRAWS)
         }
     for (model, draw), frame in frames.items():
+        if "weight_share" not in frame.columns:
+            frame = frame.assign(
+                weight_share=np.where(frame["value"].notna(), 1.0, 0.0)
+            )
         file = f"{model}/{draw}/leaf.aggregated.parquet"
         written = write_leaf(
             frame,
@@ -221,7 +235,14 @@ def _sorted(frame: pd.DataFrame, request: ReduceRequest) -> pd.DataFrame:
         c
         for c in request.columns
         if c
-        not in (request.value_col, "n_members", "n_sample", "n_models", "n_bin_members")
+        not in (
+            request.value_col,
+            "n_members",
+            "n_sample",
+            "n_models",
+            "n_bin_members",
+            "weight_share",
+        )
     ]
     return frame.sort_values(keys, kind="stable").reset_index(drop=True)
 
@@ -291,7 +312,9 @@ def _pooled_by_hand(
         for label, lo, hi in windows:
             pieces.append(leaf[leaf["year"].between(lo, hi)].assign(window=label))
     tagged = pd.concat(pieces, ignore_index=True)
-    tagged = tagged[["gid", "band", "window", "model", "draw", "year", "value"]]
+    tagged = tagged[
+        ["gid", "band", "window", "model", "draw", "year", "value", "weight_share"]
+    ]
     if weighted:
         tagged["model_weight"] = tagged["model"].map(MODELS)
     stats = pooled_statistics(
@@ -329,7 +352,7 @@ def _per_year_by_hand(
     them. The year is one more identity column."""
     ((_, lo, hi),) = EVERY_YEAR
     kept = joined[joined["year"].between(lo, hi)]
-    kept = kept[["gid", "band", "model", "draw", "year", "value"]]
+    kept = kept[["gid", "band", "model", "draw", "year", "value", "weight_share"]]
     if weighted:
         kept = kept.assign(model_weight=kept["model"].map(MODELS))
     stats = pooled_statistics(
@@ -843,6 +866,7 @@ class TestPooledYears:
             "n_members",
             "n_sample",
             "n_models",
+            "weight_share",
         ]
         assert "n_sample" not in means.columns
 
@@ -1007,7 +1031,7 @@ class TestBinMembers:
             time_reduction="pooled" if pooled else "window_mean",
             bin_members=True,
         )
-        assert request.columns[-1] == "n_bin_members"
+        assert request.columns[-2:] == ["n_bin_members", "weight_share"]
         plain, _ = build_request(
             tmp_path / "plain",
             weighted=weighted,
@@ -1033,6 +1057,7 @@ class TestBinMembers:
             ],
             dtype=np.int64,
         )
+        expected = expected[request.columns]
         for backend in (_backend(), _one_group_a_block(request)):
             stats, _ = backend.run(request)
             _assert_matches(
@@ -1217,9 +1242,9 @@ class TestBlocks:
         assert choose_blocks([0, 0, 0], 1.0, 7 * wide, wide) == []
 
     def test_a_row_is_planned_wider_for_each_dimension_of_the_leaf(self, tmp_path):
-        """The leaves here have one dimension of their own, the band. A
-        leaf with more of them takes fewer rows a block for the same
-        budget."""
+        """The leaves here have one dimension of their own, the band, and
+        the share, which is planned at a dimension's allowance. A leaf
+        with more of them takes fewer rows a block for the same budget."""
         from cil_regionalization.reduce.pandas_blocks import (
             BYTES_PER_DIMENSION,
             BYTES_PER_ROW,
@@ -1228,17 +1253,22 @@ class TestBlocks:
         )
 
         request, _ = build_request(tmp_path, weighted=False, n_members=False)
-        assert request.dimensions == ["band"]
-        assert bytes_per_row(request) == BYTES_PER_ROW + BYTES_PER_DIMENSION
+        assert request.dimensions == ["band"] and request.has_share
+        assert bytes_per_row(request) == BYTES_PER_ROW + 2 * BYTES_PER_DIMENSION
         bare = dataclasses.replace(
             request, schema=tuple(c for c in request.schema if c["name"] != "band")
         )
-        assert bytes_per_row(bare) == BYTES_PER_ROW
+        assert bytes_per_row(bare) == BYTES_PER_ROW + BYTES_PER_DIMENSION
+        unshared = dataclasses.replace(
+            bare,
+            schema=tuple(c for c in bare.schema if c["name"] != "weight_share"),
+        )
+        assert bytes_per_row(unshared) == BYTES_PER_ROW
         wider = dataclasses.replace(
             request,
             schema=request.schema + ({"name": "tier"}, {"name": "rank"}),
         )
-        assert bytes_per_row(wider) == BYTES_PER_ROW + 3 * BYTES_PER_DIMENSION
+        assert bytes_per_row(wider) == BYTES_PER_ROW + 4 * BYTES_PER_DIMENSION
 
         # a budget that fits every group of the leaves as they are
         budget = (

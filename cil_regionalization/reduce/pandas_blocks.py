@@ -51,6 +51,7 @@ from cil_regionalization.reduce.base import (
 from cil_regionalization.resident import peak_resident_bytes as _peak_resident_bytes
 from cil_regionalization.threads import pin_reader_threads, reader_threads
 from cil_regionalization.resident import readings as _readings
+from cil_regionalization.apply import SHARE_COLUMN
 from cil_regionalization.stats import (
     GroupError,
     UnweightedModelWeightsWarning,
@@ -125,8 +126,10 @@ def _not_judged_here() -> str | None:
 def bytes_per_row(request: ReduceRequest) -> int:
     """The bytes a block is planned to take for each row it keeps,
     `BYTES_PER_ROW` and `BYTES_PER_DIMENSION` more for each dimension
-    of the leaf."""
-    return BYTES_PER_ROW + BYTES_PER_DIMENSION * len(request.dimensions)
+    of the leaf and for its share, which is planned at a dimension's
+    allowance."""
+    columns = len(request.dimensions) + int(request.has_share)
+    return BYTES_PER_ROW + BYTES_PER_DIMENSION * columns
 
 
 def kept_share(request: ReduceRequest) -> float:
@@ -291,12 +294,16 @@ class PandasBlocks(ReduceBackend):
                 f"{plan['n_workers']} workers, "
                 f"{plan['per_worker_gb']:.3g} GB a worker"
             )
+            allowed = (["each dimension of a leaf"] if request.dimensions else []) + (
+                ["its share"] if request.has_share else []
+            )
             sized = (
                 f"  sized at {plan['row_bytes']} bytes a row, "
                 + (
-                    f"{BYTES_PER_ROW} and {BYTES_PER_DIMENSION} for each "
-                    f"dimension of a leaf, "
-                    if request.dimensions
+                    f"{BYTES_PER_ROW} and {BYTES_PER_DIMENSION} for "
+                    + " and for ".join(allowed)
+                    + ", "
+                    if allowed
                     else ""
                 )
                 + f"with "
@@ -737,6 +744,17 @@ def _peak_gb() -> float:
     return float("nan") if peak is None else peak / 1e9
 
 
+def _group(frame: pd.DataFrame, time_col: str, value_col: str) -> list[str]:
+    """The columns that say which group of a leaf a row is in: all but
+    the time, the value and the share."""
+    return [c for c in frame.columns if c not in (time_col, value_col, SHARE_COLUMN)]
+
+
+def _share(frame: pd.DataFrame) -> list[str]:
+    """The share's column, last, if ``frame`` holds it."""
+    return [SHARE_COLUMN] if SHARE_COLUMN in frame.columns else []
+
+
 def _leaf_rows(
     request: ReduceRequest, leaf, frame: pd.DataFrame
 ) -> pd.DataFrame | None:
@@ -799,8 +817,8 @@ def _leaf_years(
     if not pieces:
         return None
     kept = pieces[0] if len(pieces) == 1 else pd.concat(pieces, ignore_index=True)
-    group = [c for c in frame.columns if c not in (time_col, value_col)]
-    return kept[group + ["window", time_col, value_col]]
+    group = _group(frame, time_col, value_col)
+    return kept[group + ["window", time_col, value_col] + _share(frame)]
 
 
 # the column of a member row that says which bin member its leaf is
@@ -827,8 +845,10 @@ def _leaf_span(
     inside = frame[request.time_col].between(start, end).to_numpy()
     if not inside.any():
         return None
-    group = [c for c in frame.columns if c not in (request.time_col, request.value_col)]
-    return frame.loc[inside, group + [request.time_col, request.value_col]]
+    group = _group(frame, request.time_col, request.value_col)
+    return frame.loc[
+        inside, group + [request.time_col, request.value_col] + _share(frame)
+    ]
 
 
 def _with_counts(
@@ -853,6 +873,7 @@ def _with_counts(
             "n_members",
             "n_sample",
             "n_models",
+            SHARE_COLUMN,
         )
     ]
     grouped = _plain_labels(pd.concat(members, ignore_index=True)).groupby(
@@ -881,7 +902,7 @@ def _check_whole_spans(request: ReduceRequest, leaf, frame: pd.DataFrame) -> Non
     would be over fewer years than the window says."""
     times = frame[request.time_col]
     has_value = frame[request.value_col].notna().to_numpy()
-    group = [c for c in frame.columns if c not in (request.time_col, request.value_col)]
+    group = _group(frame, request.time_col, request.value_col)
     for _, start, end in leaf.windows:
         valid = times.between(start, end).to_numpy() & has_value
         n_years = int(end) - int(start) + 1
@@ -935,7 +956,7 @@ def _combined_member(
             inside |= times.between(start, end).to_numpy()
         kept = inside & ~np.isin(frame[leaf_format.ORDINAL_COLUMN].to_numpy(), dropped)
         frames.append(frame[kept].reset_index(drop=True))
-    keys = [c for c in read if c != request.value_col]
+    keys = [c for c in read if c not in (request.value_col, SHARE_COLUMN)]
     present = pd.concat([f[keys] for f in frames], ignore_index=True).drop_duplicates()
     if present.empty:
         return None, failed_opens
@@ -961,8 +982,12 @@ def _combined_member(
                 f"another quantity, so the runs have to hold the same rows "
                 f"inside the windows."
             )
-        # an extensive run with no weight in a target holds none of it
-        filled = lacking.assign(**{request.value_col: 0.0})[read]
+        # An extensive run with no weight in a target holds none of it.
+        # Its share is no share, so the combination takes the others'.
+        filled = lacking.assign(**{request.value_col: 0.0})
+        if SHARE_COLUMN in read:
+            filled[SHARE_COLUMN] = np.nan
+        filled = filled[read]
         frames[i] = pd.concat([frames[i], filled], ignore_index=True)
     combined = combine_frames(
         frames,
@@ -1054,7 +1079,7 @@ def _pool_block(block: tuple[int, int]) -> dict:
                 [
                     c
                     for c in reduced.columns
-                    if c not in (request.time_col, request.value_col)
+                    if c not in (request.time_col, request.value_col, SHARE_COLUMN)
                 ],
             ]
             # a window mean is one row a member already

@@ -16,6 +16,8 @@ def _request(rows_per_group):
         leaves=[],
         time_reduction="window_mean",
         dimensions=(),
+        # as every leaf of the current format
+        has_share=True,
         footer={"targets_per_group": 128},
         rows_per_group=rows_per_group,
         n_workers=1,
