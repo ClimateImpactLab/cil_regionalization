@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- New: a config with `[regroup]` takes a run's countries from its states' leaves, year by year, so a country's ratio is the sum of its numerators over the sum of its denominators.
+- A ratio's leaves keep its numerator and denominator after `weight_share`, and its rows whose denominator sums to zero, in leaf format version 4.
+  Leaves written in leaf format version 3 are refused and have to be written again with stage `aggregate`.
+- New: `apply_weights` gives a ratio's numerator and denominator for each row in `AppliedResult.parts`.
 - The README is a front page, `docs/guide/` explains each step for readers new to it, and each rule the README held is in the docstring the reference shows or in the guide.
 - A leaf with no row for a year of one of its windows is refused by name, at stage `all`, at stage `reduce` before a block is read and in a combination, where its window was taken over the years it held.
   A run over leaves that stop inside a window has to narrow the window or write the leaves again.

@@ -38,6 +38,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from cil_regionalization import leaves as leaf_format
 from cil_regionalization import resident
@@ -47,15 +49,17 @@ from cil_regionalization.reduce.base import (
     PandasReduceOptions,
     ReduceBackend,
     ReduceRequest,
+    RegroupSpec,
 )
 from cil_regionalization.resident import peak_resident_bytes as _peak_resident_bytes
 from cil_regionalization.threads import pin_reader_threads, reader_threads
 from cil_regionalization.resident import readings as _readings
-from cil_regionalization.apply import SHARE_COLUMN
+from cil_regionalization.apply import DENOMINATOR_COLUMN, NUMERATOR_COLUMN, SHARE_COLUMN
 from cil_regionalization.stats import (
     GroupError,
     UnweightedModelWeightsWarning,
     _behind,
+    _exact_group_sums,
     _float_values,
     _window_label,
     pooled_statistics,
@@ -138,7 +142,12 @@ def kept_share(request: ReduceRequest) -> float:
     at one time value once for each of its windows, counted by its own
     windows and time values, since two leaves may differ in both.
     Otherwise a leaf keeps its rows inside its windows, and a row inside
-    two windows counts twice."""
+    two windows counts twice.
+
+    The leaves' year profile counts every row of a file. That includes a
+    ratio leaf's rows whose denominator sums to zero, which the reduce
+    drops, and under a regroup each target's rows, which it groups into
+    fewer. So the plan over-reserves for them and never under-reserves."""
     kept = total = 0.0
     for leaf in request.leaves:
         if request.time_reduction != "window_mean":
@@ -199,6 +208,31 @@ def fixed_blocks(rows_per_group, groups_per_block: int) -> list[tuple[int, int]]
     ]
 
 
+def block_starts(request: ReduceRequest) -> np.ndarray | None:
+    """Under a regroup, the row groups a block may start at. They are
+    those whose first target is the first of its group, since a block
+    holds every row of the groups in it. None without a regroup."""
+    if request.regroup is None:
+        return None
+    per_group = request.footer["targets_per_group"]
+    firsts = np.arange(len(request.rows_per_group)) * per_group
+    return np.flatnonzero(request.regroup.lead_array[firsts] == firsts)
+
+
+def _whole_groups(blocks, starts: np.ndarray, n_groups: int) -> list[tuple[int, int]]:
+    """``blocks`` with each one's end moved on to the next row group a
+    block may start at, and those it then covers dropped."""
+    bounds = np.append(starts, n_groups)
+    out, end = [], 0
+    for first, stop in blocks:
+        first = max(first, end)
+        if first >= stop:
+            continue
+        end = int(bounds[np.searchsorted(bounds, stop)])
+        out.append((first, end))
+    return out
+
+
 class _TooSmall(ValueError):
     def __init__(self, largest_group: float) -> None:
         super().__init__(largest_group)
@@ -226,6 +260,7 @@ class PandasBlocks(ReduceBackend):
         share = kept_share(request)
         row_bytes = bytes_per_row(request)
         kept = np.asarray(request.rows_per_group, dtype=np.float64) * share
+        starts = block_starts(request)
         declared = self.options.targets_per_block
         if declared is not None:
             per_group = request.footer["targets_per_group"]
@@ -236,6 +271,8 @@ class PandasBlocks(ReduceBackend):
                     f"{per_group} targets each"
                 )
             blocks = fixed_blocks(request.rows_per_group, declared // per_group)
+            if starts is not None:
+                blocks = _whole_groups(blocks, starts, len(kept))
             return {
                 "by": "declared",
                 "blocks": blocks,
@@ -250,14 +287,31 @@ class PandasBlocks(ReduceBackend):
             }
         per_worker = self.options.memory_gb * 1e9 / n_workers
         try:
-            blocks = choose_blocks(request.rows_per_group, share, per_worker, row_bytes)
+            if starts is None:
+                blocks = choose_blocks(
+                    request.rows_per_group, share, per_worker, row_bytes
+                )
+            else:
+                # the row groups between two starts go into a block whole
+                bounds = np.append(starts, len(kept)).tolist()
+                units = np.add.reduceat(
+                    np.asarray(request.rows_per_group, dtype=np.float64), starts
+                )
+                blocks = [
+                    (bounds[a], bounds[b])
+                    for a, b in choose_blocks(units, share, per_worker, row_bytes)
+                ]
         except _TooSmall as error:
             needed = error.largest_group * n_workers / 1e9
+            smallest = (
+                f"one row group of {request.footer['targets_per_group']} targets"
+                if starts is None
+                else "the smallest block that splits no group of targets"
+            )
             raise ValueError(
                 f"[reduce.pandas] memory_gb = {self.options.memory_gb:g} gives "
                 f"each of {n_workers} workers {per_worker / 1e9:.3g} GB, and "
-                f"one row group of {request.footer['targets_per_group']} "
-                f"targets needs {error.largest_group / 1e9:.3g} GB. The "
+                f"{smallest} needs {error.largest_group / 1e9:.3g} GB. The "
                 f"smallest budget that runs with {n_workers} workers is "
                 f"{needed:.3g} GB."
             ) from None
@@ -387,6 +441,12 @@ class PandasBlocks(ReduceBackend):
             "max_worker_peak_gb": max(r["peak_gb"] for r in results),
             "rows_pooled": sum(r["rows"] for r in results),
         }
+        if request.regroup is not None:
+            # (leaf, lead) of each group whose every row in a leaf had a
+            # denominator summing to zero, for the regroup's own record
+            report["zero_denominator"] = sorted(
+                pair for r in results for pair in r.get("zero_denominator", ())
+            )
         return stats[request.columns], report
 
 
@@ -926,6 +986,117 @@ def _check_whole_spans(request: ReduceRequest, leaf, frame: pd.DataFrame) -> Non
         )
 
 
+def _regrouped(
+    frame: pd.DataFrame,
+    spec: RegroupSpec,
+    *,
+    value_col: str,
+    summation: str,
+    drop=(),
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """One leaf's rows with its targets grouped as ``spec`` says, year by
+    year, and the leads of the groups whose every row has a denominator
+    summing to zero.
+
+    A ratio's group is the sum of its numerators over the sum of its
+    denominators, and a total's the sum of its values. A group has no
+    value in a row where fewer of its targets have one than ``spec``
+    counts on. A target with no row that year, or lacking one side of its
+    ratio, has none. A row whose denominator sums to zero is left out, as
+    `apply_weights` leaves it out. The groups whose leads are in
+    ``drop`` are left out. With a basis in ``spec``, the share is the
+    basis behind the value over the group's whole basis. Without one it
+    is the smallest share of its targets, one without a value counting
+    0."""
+    ordinal_col = leaf_format.ORDINAL_COLUMN
+    ordinals = frame[ordinal_col].to_numpy()
+    lead = spec.lead_array[ordinals]
+    if len(drop):
+        keep = ~np.isin(lead, np.asarray(drop, dtype=np.int64))
+        if not keep.all():
+            frame = frame.loc[keep].reset_index(drop=True)
+            ordinals, lead = ordinals[keep], lead[keep]
+    parts = (value_col, SHARE_COLUMN, NUMERATOR_COLUMN, DENOMINATOR_COLUMN)
+    keys = [c for c in frame.columns if c != ordinal_col and c not in parts]
+    ratio = spec.kind == "ratio"
+    if ratio:
+        num = _float_values(frame[NUMERATOR_COLUMN])
+        den = _float_values(frame[DENOMINATOR_COLUMN])
+        has = ~np.isnan(num) & ~np.isnan(den)
+        summed = {
+            "_num": np.where(has, num, np.nan),
+            "_den": np.where(has, den, np.nan),
+        }
+    else:
+        values = _float_values(frame[value_col])
+        has = ~np.isnan(values)
+        summed = {"_x": values}
+    share = _float_values(frame[SHARE_COLUMN])
+    if spec.basis is not None:
+        summed["_behind"] = np.where(
+            has, spec.basis_array[ordinals] * np.nan_to_num(share, nan=0.0), 0.0
+        )
+    work = frame[keys].copy()
+    work.insert(0, ordinal_col, lead.astype(frame[ordinal_col].dtype))
+    grouped = work.groupby(
+        [ordinal_col] + keys, sort=False, observed=True, dropna=False
+    )
+    gid = grouped.ngroup().to_numpy()
+    out = grouped.size().reset_index().drop(columns=0)
+    n = len(out)
+    if summation == "exact":
+        sums = {k: _exact_group_sums(v, gid, n)[0] for k, v in summed.items()}
+    else:
+        sums = (
+            pd.DataFrame(summed)
+            .groupby(gid, sort=True)
+            .sum(min_count=1)
+            .to_dict("series")
+        )
+        sums = {k: v.to_numpy() for k, v in sums.items()}
+    with_value = np.bincount(gid, weights=has, minlength=n)
+    group_lead = out[ordinal_col].to_numpy()
+    whole = with_value == spec.expected_array[group_lead]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if ratio:
+            zero = whole & (sums["_den"] == 0.0)
+            out[value_col] = np.where(
+                whole & ~zero, sums["_num"] / sums["_den"], np.nan
+            )
+        else:
+            zero = np.zeros(n, dtype=bool)
+            out[value_col] = np.where(whole, sums["_x"], np.nan)
+        if spec.basis is not None:
+            short = np.bincount(gid, weights=~has | (share != 1.0), minlength=n)
+            total = spec.group_basis[group_lead]
+            # a target counted as zero that holds basis leaves it short
+            complete = whole & (short == 0) & (spec.uncounted_basis[group_lead] == 0)
+            out[SHARE_COLUMN] = np.where(
+                total == 0.0,
+                np.nan,
+                np.where(complete, 1.0, sums["_behind"] / total),
+            )
+        else:
+            own = np.where(has, np.nan_to_num(share, nan=0.0), 0.0)
+            smallest = pd.Series(own).groupby(gid, sort=True).min().to_numpy()
+            out[SHARE_COLUMN] = np.where(whole, smallest, 0.0)
+    gone = pd.Series(zero).groupby(group_lead, sort=True).all()
+    if zero.any():
+        out = out.loc[~zero].reset_index(drop=True)
+    return out, gone.index.to_numpy()[gone.to_numpy()]
+
+
+def _without_zero_denominators(table: pa.Table) -> pa.Table:
+    """A ratio leaf's rows less those whose denominator sums to zero, and
+    without the denominator. They are the rows the leaf held before it
+    kept both sums, which have no ratio. It works on the table read, so
+    no frame ever holds the denominator."""
+    keep = pc.fill_null(pc.not_equal(table[DENOMINATOR_COLUMN], 0.0), True)
+    if not pc.all(keep).as_py():
+        table = table.filter(keep)
+    return table.select([n for n in table.column_names if n != DENOMINATOR_COLUMN])
+
+
 def _combined_member(
     request: ReduceRequest, leaf, first: int, stop: int, read: list[str]
 ) -> tuple[pd.DataFrame | None, int]:
@@ -949,6 +1120,8 @@ def _combined_member(
             columns=read,
         )
         failed_opens += failed
+        if request.has_parts:
+            table = _without_zero_denominators(table)
         frame = table.to_pandas()
         times = frame[request.time_col]
         inside = np.zeros(len(frame), dtype=bool)
@@ -956,6 +1129,8 @@ def _combined_member(
             inside |= times.between(start, end).to_numpy()
         kept = inside & ~np.isin(frame[leaf_format.ORDINAL_COLUMN].to_numpy(), dropped)
         frames.append(frame[kept].reset_index(drop=True))
+    # a ratio's denominator is read only to drop its zero rows
+    read = [c for c in read if c != DENOMINATOR_COLUMN]
     keys = [c for c in read if c not in (request.value_col, SHARE_COLUMN)]
     present = pd.concat([f[keys] for f in frames], ignore_index=True).drop_duplicates()
     if present.empty:
@@ -1020,12 +1195,19 @@ def _pool_block(block: tuple[int, int]) -> dict:
     request: ReduceRequest = _STATE["request"]
     first, stop = block
     root = Path(request.leaves_root)
+    regroup = request.regroup
     read = [leaf_format.ORDINAL_COLUMN] + [
         c["name"]
         for c in request.schema
-        if c["name"] not in request.id_fields
-        and c["name"] != leaf_format.ORDINAL_COLUMN
+        if c["name"] not in request.leaf_id_fields
+        and c["name"] not in (leaf_format.ORDINAL_COLUMN, NUMERATOR_COLUMN)
+        and c["name"] != DENOMINATOR_COLUMN
     ]
+    if request.has_parts:
+        # a regroup sums both sides, and a reduce needs the denominator
+        # only to drop the rows where it sums to zero
+        read += [NUMERATOR_COLUMN] if regroup is not None else []
+        read.append(DENOMINATOR_COLUMN)
     level_values = [
         list(dict.fromkeys(leaf.levels[i] for leaf in request.leaves))
         for i in range(len(request.level_names))
@@ -1037,7 +1219,8 @@ def _pool_block(block: tuple[int, int]) -> dict:
     count_members = (pooled and request.include_n_members) or count_bins
     bins = list(dict.fromkeys(leaf.bin_member for leaf in request.leaves))
     frames, members, failed_opens = [], [], 0
-    for leaf in request.leaves:
+    zero_denominator = []
+    for index, leaf in enumerate(request.leaves):
         if leaf.parts is None:
             table, failed = leaf_format.read_groups(
                 root / leaf.file,
@@ -1047,10 +1230,25 @@ def _pool_block(block: tuple[int, int]) -> dict:
                 columns=read,
             )
             failed_opens += failed
+            if request.has_parts and regroup is None:
+                table = _without_zero_denominators(table)
             if table.num_rows == 0:
                 # nothing to turn into a frame
                 continue
             frame = table.to_pandas()
+            if regroup is not None:
+                frame, gone = _regrouped(
+                    frame,
+                    regroup,
+                    value_col=request.value_col,
+                    summation=request.summation,
+                    drop=leaf.drop,
+                )
+                # a block holds every row of its groups, so a group none
+                # of whose rows is left here has none in the leaf
+                zero_denominator += [(index, int(lead)) for lead in gone]
+                if frame.empty:
+                    continue
         else:
             frame, failed = _combined_member(request, leaf, first, stop, read)
             failed_opens += failed
@@ -1124,6 +1322,7 @@ def _pool_block(block: tuple[int, int]) -> dict:
             "rows": 0,
             "failed_opens": failed_opens,
             "peak_gb": round(_peak_gb(), 2),
+            "zero_denominator": zero_denominator,
         }
     combined = pd.concat(frames, ignore_index=True)
     del frames
@@ -1164,4 +1363,5 @@ def _pool_block(block: tuple[int, int]) -> dict:
         "failed_opens": failed_opens,
         "peak_gb": round(_peak_gb(), 2),
         "pid": os.getpid(),
+        "zero_denominator": zero_denominator,
     }

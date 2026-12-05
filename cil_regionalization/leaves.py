@@ -26,13 +26,18 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from cil_regionalization.apply import SHARE_COLUMN
+from cil_regionalization.apply import DENOMINATOR_COLUMN, NUMERATOR_COLUMN, SHARE_COLUMN
 
 # 2: the target ids keep their type, a string or an integer of its width,
 # where version 1 took strings alone
 # 3: a leaf holds each row's weight_share after its value, where version
 # 2 held none
-FORMAT_VERSION = 3
+# 4: a ratio's leaf holds its numerator and denominator after the share,
+# and its rows whose denominator sums to zero
+FORMAT_VERSION = 4
+# the columns of a leaf that are values and not dimensions, besides its
+# own value
+VALUE_COLUMNS = (SHARE_COLUMN, NUMERATOR_COLUMN, DENOMINATOR_COLUMN)
 TARGETS_PER_GROUP = 128
 ORDINAL_COLUMN = "target_ordinal"
 LEAF_KEY = b"cil_regionalization.leaf"
@@ -400,7 +405,9 @@ def write_leaf(
     leaves manifest.
 
     ``frame`` is what `apply_weights` returned, its 'weight_share' with
-    it, which is a column of the leaf and not one of its dimensions. The
+    it, which is a column of the leaf and not one of its dimensions. A
+    ratio's leaf is its ``parts``, so it holds its 'numerator' and
+    'denominator' too, and its rows whose denominator sums to zero. The
     file has an int32 `ORDINAL_COLUMN` first, then the columns of
     ``frame`` in their order. Row group g holds ordinals
     ``g * targets_per_group`` up to the next multiple and is empty where
@@ -408,7 +415,8 @@ def write_leaf(
     the layout. The file is written under a temporary name and renamed,
     so a file under ``path`` is always whole. Raises if the value column
     or the share is missing or not float64, or a row names a target the
-    table does not have.
+    table does not have. Raises too if one part of a ratio is there
+    without the other.
     """
     path = Path(path)
     if ORDINAL_COLUMN in frame.columns:
@@ -421,7 +429,13 @@ def write_leaf(
             f"the leaf has no column {SHARE_COLUMN!r}, which an aggregated "
             f"leaf holds beside its value"
         )
-    for name in (value_col, SHARE_COLUMN):
+    parts = [c for c in (NUMERATOR_COLUMN, DENOMINATOR_COLUMN) if c in frame.columns]
+    if len(parts) == 1:
+        raise ValueError(
+            f"the leaf has {parts[0]!r} alone, and a ratio's leaf holds the "
+            f"numerator and the denominator together"
+        )
+    for name in (value_col, SHARE_COLUMN, *parts):
         if frame[name].dtype != np.float64:
             raise ValueError(
                 f"column {name!r} is {frame[name].dtype}; an aggregated leaf "
@@ -436,7 +450,7 @@ def write_leaf(
     dimensions = [
         c
         for c in frame.columns
-        if c not in targets.id_fields and c not in (value_col, SHARE_COLUMN)
+        if c not in targets.id_fields and c not in (value_col, *VALUE_COLUMNS)
     ]
     arrays = [pa.array(ordinals, type=pa.int32())]
     pandas_dtypes = ["int32"]
@@ -450,7 +464,7 @@ def write_leaf(
                 [row[field] for row in targets.ids],
                 type=_arrow_id_type(targets.id_types[field]),
             ).take(taken)
-        elif name in (value_col, SHARE_COLUMN):
+        elif name == value_col or name in VALUE_COLUMNS:
             array = pa.array(column.to_numpy(), type=pa.float64())
         else:
             array = _dimension_array(name, column)
@@ -485,7 +499,11 @@ def write_leaf(
             compression="snappy",
             # the value is stored plain; a dictionary of floats that are
             # nearly all distinct only adds to the file
-            use_dictionary=[name for name in names if name != value_col],
+            use_dictionary=[
+                name
+                for name in names
+                if name not in (value_col, NUMERATOR_COLUMN, DENOMINATOR_COLUMN)
+            ],
         ) as writer:
             for start, n in zip(bounds[:-1].tolist(), rows):
                 # Its own length as the row group size. Left to the

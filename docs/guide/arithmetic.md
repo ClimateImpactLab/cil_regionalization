@@ -7,15 +7,25 @@ any statistic is taken.
 
 ## Countries from states
 
-[`regroup`](../reference.md#regroup) takes the window means of each
-draw, which a pipeline writes with `output.write_reduced = true`, and
-groups its targets into coarser ones. Statistics are pooled after.
+A country's total is the sum of its states' totals. Its ratio, such as
+damages over GDP, is the sum of its states' numerators over the sum of
+their denominators. So a country's ratio is not a mean of its states'
+ratios.
 
-A total such as damages is summed over the states. A country with a
-state that has no value in some draw has no total in that draw, since a
-sum over fewer states is a different country. An average such as a
-death rate is weighted by each state's population or crop area. Its
-share says how much of the country's basis its states cover.
+A [`[regroup]`](../reference.md#the-regroup-config) config takes a
+country from its states' leaves, year by year and before the window
+means. It reads nothing from the tree. A ratio has to be grouped year
+by year. Its window mean over a country cannot be rebuilt from its
+states' window means. A country has no value in a year where one of its
+states has none, or lacks one side of its ratio. A sum over fewer states
+is a different country.
+
+[`regroup`](../reference.md#regroup) groups the window means of each
+draw instead, which a pipeline writes with
+`output.write_reduced = true`. It sums totals and weights averages, such
+as a death rate, by each state's population or crop area. It cannot take
+a ratio. Statistics are pooled after either way, and a country's share
+says how much of its basis its states cover.
 
 ## Sums of runs
 

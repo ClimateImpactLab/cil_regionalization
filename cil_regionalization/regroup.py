@@ -60,7 +60,9 @@ def regroup(
     is NaN in that window and member, since a sum over fewer targets is
     not the group's total. "intensive" takes the mean weighted by each
     target's basis, the frame `target_basis` gives, over the targets with
-    a value, and is NaN where none has one or their basis is zero.
+    a value, and is NaN where none has one or their basis is zero. A
+    ratio is grouped from a run's leaves by a ``[regroup]`` config, year
+    by year, since its window means do not add.
 
     'weight_share' says how much of a group's basis its value rests on.
     With a basis it is the sum over the targets with a value of each

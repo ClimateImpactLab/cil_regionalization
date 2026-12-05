@@ -2251,7 +2251,7 @@ class TestLeafFiles:
                 )
             assert pq.read_metadata(path).num_row_groups == 2
             assert read_leaf_footer(path) == {
-                "format_version": 3,
+                "format_version": 4,
                 "targets_per_group": 1,
                 "n_targets": 2,
                 "target_digest": manifest["targets"]["digest"],
@@ -2296,7 +2296,7 @@ class TestLeafFiles:
         ]
         assert manifest["complete"] is True
         assert manifest["stem"] == "statistics"
-        assert manifest["format_version"] == 3
+        assert manifest["format_version"] == 4
         assert manifest["targets_per_group"] == 1
         assert manifest["rows_per_group"] == [24, 24]
         assert manifest["schema"] == [
@@ -2325,6 +2325,7 @@ class TestLeafFiles:
                 "sources": [str(tree / kumquat / zeppelin / "damages.parquet")],
                 "rows_in": 8,
                 "rows_out": 8,
+                "rows_zero_denominator": 0,
                 "coverage": entry["coverage"],
                 "target_coverage": {
                     "left_out": {"no weight": [], "no data": []},
@@ -3435,7 +3436,7 @@ class TestReduce:
         leaves = json.loads(
             (out / "leaves" / "statistics.leaves.manifest.json").read_text()
         )
-        assert leaves["format_version"] == 3
+        assert leaves["format_version"] == 4
 
     def test_two_workers_give_the_same_bits(self, weights_dir, tmp_path):
         raw, whole, out = self._aggregated(weights_dir, tmp_path, weighted=True)

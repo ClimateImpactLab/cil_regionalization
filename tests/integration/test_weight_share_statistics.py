@@ -578,22 +578,25 @@ class TestTheRecordOfShares:
 
 
 class TestLeavesOfAnotherFormat:
-    def test_leaves_of_format_2_are_refused_by_the_reduce(
-        self, tmp_path, weights_dir, monkeypatch
+    @pytest.mark.parametrize("version", [2, 3])
+    def test_leaves_of_an_older_format_are_refused_by_the_reduce(
+        self, tmp_path, weights_dir, monkeypatch, version
     ):
-        """They hold no share. It went red with the reduce reading them."""
+        """Format 2 holds no share and a ratio's format 3 neither sum. It
+        went red with the reduce reading them, at format 3 when that was
+        the format."""
         tree, out = tmp_path / "tree", tmp_path / "out"
         _build_tree(tree, _LEVELS)
         raw = _pipeline_cfg(weights_dir, tree, out, levels=_LEVELS).model_dump()
         raw["output"]["write_leaves"] = True
         with monkeypatch.context() as patch:
-            patch.setattr(leaf_format, "FORMAT_VERSION", 2)
+            patch.setattr(leaf_format, "FORMAT_VERSION", version)
             run_pipeline(
                 MonteCarloPipelineConfig.model_validate(raw), stage="aggregate"
             )
         raw["output"].update(stem="again", leaves_stem="statistics")
         raw["reduce"] = {"pandas": {"memory_gb": 1.0, "n_workers": 1}}
         with pytest.raises(
-            ValueError, match="layout version 2.*Write the leaves again"
+            ValueError, match=f"layout version {version}.*Write the leaves again"
         ):
             run_pipeline(MonteCarloPipelineConfig.model_validate(raw), stage="reduce")

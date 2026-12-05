@@ -663,7 +663,10 @@ class PipelineOutputConfig(_Strict):
     A leaf is a parquet file at
     ``leaves/<level values>/<name>.aggregated.parquet``, with
     ``target_ordinal``, the id fields, its own dimensions, the value and
-    ``weight_share``. Its rows are sorted by target and cut into row
+    ``weight_share``. A ratio's leaf holds its ``numerator`` and
+    ``denominator`` after the share, with its rows whose denominator
+    sums to zero, so a ``[regroup]`` config can sum them. Its rows are
+    sorted by target and cut into row
     groups of the same targets in every leaf, so a range of targets is
     read from every leaf without the rest. ``leaves/targets.<hash>.parquet``
     gives the ids of each ordinal in their own type, so an integer 1 and
@@ -2109,6 +2112,7 @@ def _finish_leaves(
                 + ([str(leaf.subtract_path)] if leaf.subtract_path else []),
                 "rows_in": outcome["rows_in"],
                 "rows_out": outcome["rows_out"],
+                "rows_zero_denominator": outcome["rows_zero_denominator"],
                 "coverage": outcome["coverage"],
                 "target_coverage": outcome["target_coverage"],
                 "mass_balance_rel_error": outcome["mass_balance_rel_error"],
@@ -2140,6 +2144,13 @@ def _finish_leaves(
             "package_versions": collect_package_versions(),
         },
     )
+
+
+def leaf_file_rows(entry: dict) -> int:
+    """The rows a leaf file holds, by its leaves manifest entry. They
+    are the rows that came out of its aggregation, ``rows_out``, and a
+    ratio's rows whose denominator sums to zero, which its leaf keeps."""
+    return entry["rows_out"] + entry["rows_zero_denominator"]
 
 
 def _load_leaves_document(path: Path) -> tuple[dict, str]:
@@ -2324,7 +2335,7 @@ def _reduce_request(
                 file=entry["file"],
                 levels=leaf.values,
                 windows=windows,
-                rows=entry["rows_out"],
+                rows=leaf_file_rows(entry),
                 profile=profile,
                 model_weight=(
                     model_weights.weight_of(leaf.values[weight_level])
@@ -2348,7 +2359,7 @@ def _reduce_request(
 
     # the manifest has the rows of a group summed over all its leaves
     kept = sum(leaf.rows for leaf in leaves)
-    every = sum(entry["rows_out"] for entry in document["leaves"])
+    every = sum(leaf_file_rows(entry) for entry in document["leaves"])
     scale = kept / every if every else 0.0
     if warming is None:
         labels = list(dict.fromkeys(label for label, _, _ in common))
@@ -3176,6 +3187,7 @@ def _process_leaf(task: tuple) -> dict:
             str(i): bounded.get(i, 0) for i, st in job["steps"] if st.op == "min"
         } or None
 
+        leaf_frame = None
         if artifact is None:
             # passthrough: the leaf's own regions are the product rows,
             # and there is no coverage or mass accounting because no
@@ -3204,10 +3216,16 @@ def _process_leaf(task: tuple) -> dict:
             # The share stays on every row, so the window means and the
             # statistics take theirs from the rows they are taken over.
             out_frame = applied.frame
+            # a ratio's leaf keeps both sums, for a coarser ratio to be
+            # summed from
+            if applied.parts is not None:
+                leaf_frame = applied.parts
             targets = _leaf_targets(applied.targets)
             coverage = applied.coverage.counts
             balance = applied.mass_balance
             rel_error = balance.rel_error if balance is not None else None
+        if leaf_frame is None:
+            leaf_frame = out_frame
         written = None
         if leaf.output_path is not None and artifact is None:
             # the labels follow the leaf's own columns in the file
@@ -3215,7 +3233,7 @@ def _process_leaf(task: tuple) -> dict:
             _labelled(out_frame, labels).to_parquet(leaf.output_path, index=False)
         elif leaf.output_path is not None:
             written = leaf_format.write_leaf(
-                out_frame,
+                leaf_frame,
                 leaf.output_path,
                 targets=_worker_targets(artifact, job["leaf_file"]),
                 value_col=data_cfg.value_col,
@@ -3237,6 +3255,7 @@ def _process_leaf(task: tuple) -> dict:
                 "path": str(leaf.path),
                 "rows_in": int(len(frame)),
                 "rows_out": int(len(out_frame)),
+                "rows_zero_denominator": int(len(leaf_frame) - len(out_frame)),
                 "rows_reduced": None,
                 "coverage": coverage,
                 "target_coverage": targets,
@@ -3297,6 +3316,7 @@ def _process_leaf(task: tuple) -> dict:
             "path": str(leaf.path),
             "rows_in": int(len(frame)),
             "rows_out": int(len(out_frame)),
+            "rows_zero_denominator": int(len(leaf_frame) - len(out_frame)),
             "rows_reduced": int(len(reduced)),
             "coverage": coverage,
             "target_coverage": targets,
@@ -3365,11 +3385,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    from cil_regionalization.pipelines import combine
+    from cil_regionalization.pipelines import combine, regroup
 
     if Path(args.config).exists() and combine.is_combine_config(args.config):
         # a combination of runs has its own config and only reduces
         return combine.main(args)
+    if Path(args.config).exists() and regroup.is_regroup_config(args.config):
+        # so has a regroup of one run's targets
+        return regroup.main(args)
     cfg = load_pipeline_config(args.config)
     if args.dry_run:
         plan = run_pipeline(cfg, dry_run=True, stage=args.stage)

@@ -61,6 +61,10 @@ logger = logging.getLogger(__name__)
 # The column `apply_weights` writes on every row, the share of the
 # target's weight basis behind the value.
 SHARE_COLUMN = "weight_share"
+# The two sums a ratio's result keeps beside it, so a coarser ratio can be
+# summed from them.
+NUMERATOR_COLUMN = "numerator"
+DENOMINATOR_COLUMN = "denominator"
 # why a target the weights know is not in the output
 NO_WEIGHT = "no weight"
 NO_DATA = "no data"
@@ -480,7 +484,10 @@ class AppliedResult:
     dimension of the input data. ``mass_balance`` is None for intensive
     aggregations, whose weighted means are not conserved quantities.
     ``mass_balance_denominator`` is set only for ratio aggregations.
-    ``targets`` is what `apply_weights` found of the targets.
+    ``targets`` is what `apply_weights` found of the targets. ``parts``
+    is set only for a ratio. It is ``frame`` with each row's numerator and
+    denominator beside it, and with the rows whose denominator sums to
+    zero, where the ratio is NaN, since they have both sides.
     """
 
     frame: pd.DataFrame
@@ -490,6 +497,7 @@ class AppliedResult:
     mass_balance: MassBalanceReport | None
     mass_balance_denominator: MassBalanceReport | None = None
     targets: "TargetReport | None" = None
+    parts: pd.DataFrame | None = None
 
 
 @dataclass(frozen=True)
@@ -617,6 +625,13 @@ def apply_weights(
             f"writes on every row of its output"
         )
     dim_cols = [c for c in data.columns if c not in source_keys + value_cols]
+    if kind == "ratio":
+        named = [c for c in dim_cols if c in (NUMERATOR_COLUMN, DENOMINATOR_COLUMN)]
+        if named:
+            raise ValueError(
+                f"data has a column named {named[0]!r}, which a ratio's result "
+                f"writes its sums in"
+            )
     dup_key = source_keys + dim_cols
     # Each key column is hashed once: the source codes serve both the
     # duplicate check and the set of source units present in the data.
@@ -704,7 +719,11 @@ def apply_weights(
     )
     out = sums[out_keys + [value_col, SHARE_COLUMN]]
     found = _ids(out, id_fields)
+    parts = None
     if kind == "ratio":
+        parts = sums[out_keys + [value_col, SHARE_COLUMN, "_num", "_den"]].rename(
+            columns={"_num": NUMERATOR_COLUMN, "_den": DENOMINATOR_COLUMN}
+        )
         # zero over zero or a number over zero is no ratio, and a NaN row
         # would read as missing data
         out = out.loc[(sums["_den"] != 0.0).to_numpy()]
@@ -780,6 +799,7 @@ def apply_weights(
         mass_balance=balance,
         mass_balance_denominator=balance_den,
         targets=targets,
+        parts=parts,
     )
 
 

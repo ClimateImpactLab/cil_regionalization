@@ -14,6 +14,7 @@ their order, is in the [guide](guide/index.md).
 - [The weights config](#the-weights-config)
 - [The pipeline config](#the-pipeline-config)
 - [The combine config](#the-combine-config)
+- [The regroup config](#the-regroup-config)
 
 ## Published weights
 
@@ -710,7 +711,9 @@ or the mean of its states in each window and sample member.
 is NaN in that window and member, since a sum over fewer targets is
 not the group's total. "intensive" takes the mean weighted by each
 target's basis, the frame `target_basis` gives, over the targets with
-a value, and is NaN where none has one or their basis is zero.
+a value, and is NaN where none has one or their basis is zero. A
+ratio is grouped from a run's leaves by a ``[regroup]`` config, year
+by year, since its window means do not add.
 
 'weight_share' says how much of a group's basis its value rests on.
 With a basis it is the sum over the targets with a value of each
@@ -1572,7 +1575,10 @@ windows can take its own stem and reduce the leaves of another.
 A leaf is a parquet file at
 ``leaves/<level values>/<name>.aggregated.parquet``, with
 ``target_ordinal``, the id fields, its own dimensions, the value and
-``weight_share``. Its rows are sorted by target and cut into row
+``weight_share``. A ratio's leaf holds its ``numerator`` and
+``denominator`` after the share, with its rows whose denominator
+sums to zero, so a ``[regroup]`` config can sum them. Its rows are
+sorted by target and cut into row
 groups of the same targets in every leaf, so a range of targets is
 read from every leaf without the rest. ``leaves/targets.<hash>.parquet``
 gives the ids of each ordinal in their own type, so an integer 1 and
@@ -1907,7 +1913,259 @@ windows can take its own stem and reduce the leaves of another.
 A leaf is a parquet file at
 ``leaves/<level values>/<name>.aggregated.parquet``, with
 ``target_ordinal``, the id fields, its own dimensions, the value and
-``weight_share``. Its rows are sorted by target and cut into row
+``weight_share``. A ratio's leaf holds its ``numerator`` and
+``denominator`` after the share, with its rows whose denominator
+sums to zero, so a ``[regroup]`` config can sum them. Its rows are
+sorted by target and cut into row
+groups of the same targets in every leaf, so a range of targets is
+read from every leaf without the rest. ``leaves/targets.<hash>.parquet``
+gives the ids of each ordinal in their own type, so an integer 1 and
+a string "1" are different targets. A leaf's own dimension has to be
+an integer, a float, a boolean or a plain string. Its footer names
+what made it, and paths are recorded and never compared. The leaves
+manifest is written with ``"complete": false`` before the first leaf
+and again when every leaf has succeeded. A run that would write a
+leaf another stem's manifest lists is refused, and ``write_reduced``
+is refused under stage ``reduce``.
+
+| key | type | default |
+| --- | --- | --- |
+| `dir` | str, not empty | required |
+| `write_leaves` | bool | false |
+| `leaves_stem` | str | not set |
+| `stem` | str | "statistics" |
+| `write_reduced` | bool | false |
+
+### `[reduce]`
+
+Can be left out.
+
+| key | type | default |
+| --- | --- | --- |
+| `kind` | "pandas" | "pandas" |
+
+### `[reduce.pandas]`
+
+Can be left out.
+
+Options of the pandas backend. ``memory_gb`` is the memory all
+its workers may hold together, which the blocks are sized from, and
+``targets_per_block`` declares their size instead. One of the two is
+needed and neither has a default. ``n_workers`` defaults to
+``run.n_workers``.
+
+Blocks are sized from a planned number of bytes for each row kept,
+and ``--dry-run`` prints them. The first block is measured, and the
+manifest records the plan and the measurement under
+``reduce.block_size``. On Linux a first block large enough to judge
+that takes more than a quarter over its plan stops the run, with
+nothing written. On macOS it is recorded and not judged. A declared
+``targets_per_block`` is a whole number of the leaves' row groups,
+warns, and is recorded and not judged. A budget too small for one
+row group is found after the leaves are written, and a reduce then
+takes them with a larger one. The statistics have the same bits
+whatever the number of workers.
+
+| key | type | default |
+| --- | --- | --- |
+| `memory_gb` | float, above 0 | not set |
+| `targets_per_block` | int, at least 1 | not set |
+| `n_workers` | int, at least 1 | not set |
+
+### `[run]`
+
+Can be left out.
+
+``n_workers`` processes aggregate the leaves in waves, each wave on
+new workers, since a worker's resident memory grows with the leaves
+it has taken. A worker that dies stops the run, naming the leaves in
+flight and saying how the workers ended.
+
+| key | type | default |
+| --- | --- | --- |
+| `n_workers` | int, at least 1 | 1 |
+
+## The regroup config
+
+`cilreg pipeline <config.toml>` reads it when it has a `[regroup]` table.
+
+The config of a regroup of a run's targets. ``[stats]`` decides
+the statistics of the groups, whatever the run's own were.
+
+A ratio run's group is the sum of its targets' numerators over the
+sum of their denominators, and an extensive run's the sum of their
+values. Both are taken year by year, before the window means. An
+intensive run is refused, and `regroup` takes its groups from its
+window means. A group has no value in a year where one of its targets
+has no row or lacks a side of its ratio. A target the run leaves out
+for no weight counts as zero. A leaf that leaves out one of a group's
+targets for another reason leaves the group out as "member left
+out", a group's targets being its members. A group whose denominator
+sums to zero in every row of a
+leaf is left out of it as "zero denominator".
+
+With ``[weights]``, the weights the run was aggregated with, a
+group's share is the basis behind its value over its whole basis. A
+target counted as zero still has its basis in that whole, as a run
+aggregated to the groups counts it. Without ``[weights]``, the share
+is the smallest of its targets', which can only be lower. Other weights, by their hash, or another weight name are
+refused. ``[stats.warming_levels]`` is refused in this version, a
+limitation and not a rule. A regroup writes its statistics and their
+manifest and nothing else, and the manifest records the run by the
+hash of its leaves manifest.
+
+### `[regroup]`
+
+Required.
+
+``leaves_manifest`` names the run by the leaves manifest its
+aggregation wrote, never by a statistics file. ``by`` names the id
+fields of a group. They are a leading run of the leaves' own id
+fields, and fewer of them. So the targets of a group are next to
+each other, as the states of a country are.
+
+| key | type | default |
+| --- | --- | --- |
+| `leaves_manifest` | str, not empty | required |
+| `by` | list[str], not empty | required |
+
+### `[weights]`
+
+Can be left out.
+
+Where the weights artifact lives and which weight to apply.
+
+| key | type | default |
+| --- | --- | --- |
+| `dir` | str, not empty | required |
+| `stem` | str | "weights" |
+| `weight` | str, not empty | required |
+
+### `[stats]`
+
+Required.
+
+Statistics stage.
+
+``time_reduction`` has no default. "window_mean" averages each
+member's years in a window first. "pooled" takes every year of a
+member inside a window as a member of the sample, so a model weight
+applies to each year and ``summation`` acts on the pooled mean
+alone. A year inside two windows is pooled in both, and the counts
+add ``n_sample``, the member-years behind a statistic. "per_year"
+keeps each year from the first to the last of ``years``, which takes
+the place of ``windows``, and the file has a ``year`` column in place
+of ``window``. A year a member lacks there leaves it out of that
+year's statistics. Pooled years and years kept always reduce from
+the leaf files, so they need ``output.write_leaves`` and a
+``[reduce.pandas]`` budget before a leaf is read, and refuse
+``output.write_reduced`` and a run without ``[weights]``.
+
+Under stage ``all`` with "window_mean" each leaf is reduced to its
+window means as it is aggregated, so other ``windows`` take a new
+run, or a run of the reduce stage over leaves that were kept. A
+reduce may change any key here. Under "fast" the last bits of a
+mean follow the order the workers finish in. ``model_weight_names``
+declares the table row of each model whose name is not its row's,
+and the manifest keeps the rows used as ``model_weights_record``,
+beside ``time_reduction``, ``quantile_method``, ``summation`` and
+what the ``plain_median`` column means.
+
+| key | type | default |
+| --- | --- | --- |
+| `sample_dims` | list[str], not empty | required |
+| `time_col` | str, not empty | required |
+| `windows` | list[tuple[float, float]] | [] |
+| `quantiles` | list[float] | [] |
+| `include_mean` | bool | true |
+| `include_n_members` | bool | false |
+| `quantile_method` | "linear" or "lower_step" or "inverted_cdf" | required |
+| `summation` | "fast" or "exact" | required |
+| `time_reduction` | "window_mean" or "pooled" or "per_year" | required |
+| `years` | tuple[int, int] | not set |
+| `model_weights` | str | not set |
+| `model_weight_level` | str | not set |
+| `model_weight_names` | dict[str, str] | {} |
+| `model_dims` | list[str] | not set |
+
+### `[stats.warming_levels]`
+
+Can be left out.
+
+Warming levels in place of calendar windows.
+
+``gmst`` is the temperature table and ``member`` its columns that
+name a series, each of them also a tree level. Nothing that decides
+a level has a default. ``reference_period`` and ``offset`` go
+together, since the offset is the warming up to that period.
+``smoothing`` says in words how the series in the table was
+smoothed, and "unknown" is an answer. ``join`` names the members
+that join, "declared" for every member the tree declares, or a table
+of member columns to the values that join. A member of the tree
+that does not join is pooled at no level, and the record lists it.
+
+A leaf is pooled under the level its member has in a period, and
+left out of the periods where it has none. The statistics gain a
+``warming_level`` column beside ``window``, and their counts add
+``n_bin_members``, the series of the table behind a statistic. A
+level nobody reaches in a period has no row, and the manifest gives
+it a zero. Statistics come from the leaf files under every stage.
+"per_year" is refused, and so are ``stats.windows`` and
+``stats.model_weights``, since members at a level count equally. A
+member of the tree with no row in the table is refused before any
+leaf is read, and so is a leaf without a year of an impact span, as
+a row or as a value. The manifest holds the whole record under
+``warming_levels``.
+
+| key | type | default |
+| --- | --- | --- |
+| `gmst` | str, not empty | required |
+| `member` | list[str], not empty | required |
+| `time_col` | str | "year" |
+| `value_col` | str | "temp" |
+| `sep` | str | "," |
+| `reference_period` | tuple[int, int] | required |
+| `offset` | float | required |
+| `levels` | list[float], not empty | required |
+| `half_width` | float, above 0 | required |
+| `smoothing` | str, not empty | required |
+| `join` | "declared" or dict[str, list[str]] | required |
+
+### `[[stats.warming_levels.periods]]`
+
+A list of tables, each with these keys.
+
+A calendar period of a warming level product. ``gmst_span`` is
+the years the temperature is averaged over to pick a member's
+level, and ``impact_span`` the years of the impacts. Both include
+their first and last year.
+
+| key | type | default |
+| --- | --- | --- |
+| `gmst_span` | tuple[int, int] | required |
+| `impact_span` | tuple[int, int] | required |
+
+### `[output]`
+
+Required.
+
+Where the results are written. ``stem`` names the statistics and
+manifest files, so several runs can share one directory.
+``write_reduced`` also writes the pooled window means, one row a
+target, window and sample member, which `regroup` works on.
+``write_leaves`` keeps every aggregated leaf with its years under
+``leaves/``. It is off unless asked for, because the leaves take far
+more disk than the statistics. ``leaves_stem`` names the leaves
+manifest, and is ``stem`` unless set, so a product with other
+windows can take its own stem and reduce the leaves of another.
+
+A leaf is a parquet file at
+``leaves/<level values>/<name>.aggregated.parquet``, with
+``target_ordinal``, the id fields, its own dimensions, the value and
+``weight_share``. A ratio's leaf holds its ``numerator`` and
+``denominator`` after the share, with its rows whose denominator
+sums to zero, so a ``[regroup]`` config can sum them. Its rows are
+sorted by target and cut into row
 groups of the same targets in every leaf, so a range of targets is
 read from every leaf without the rest. ``leaves/targets.<hash>.parquet``
 gives the ids of each ordinal in their own type, so an integer 1 and

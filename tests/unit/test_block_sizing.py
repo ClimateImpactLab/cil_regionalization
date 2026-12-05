@@ -7,20 +7,41 @@ from types import SimpleNamespace
 
 import pytest
 
-from cil_regionalization.reduce.base import PandasReduceOptions
+from cil_regionalization.apply import SHARE_COLUMN
+from cil_regionalization.leaves import ORDINAL_COLUMN
+from cil_regionalization.reduce.base import (
+    LeafRequest,
+    PandasReduceOptions,
+    ReduceRequest,
+    RegroupSpec,
+)
 from cil_regionalization.reduce.pandas_blocks import PandasBlocks, fixed_blocks
 
 
-def _request(rows_per_group):
-    return SimpleNamespace(
-        leaves=[],
+def _request(rows_per_group, *, leaves=(), regroup=None, targets_per_group=128):
+    """A real request, so a plan that reads another of its fields finds
+    it. Its leaves are of the current format with no dimension of their
+    own, and none is listed unless given."""
+    return ReduceRequest(
+        leaves_root="",
+        leaves=leaves,
+        footer={"targets_per_group": targets_per_group},
+        targets_file="",
+        rows_per_group=tuple(rows_per_group),
+        schema=tuple(
+            {"name": name} for name in (ORDINAL_COLUMN, "year", "value", SHARE_COLUMN)
+        ),
+        id_fields=(),
+        level_names=(),
+        time_col="year",
+        value_col="value",
+        window_labels=(),
+        sample_dims=(),
+        quantiles=(),
+        quantile_method="linear",
+        summation="fast",
         time_reduction="window_mean",
-        dimensions=(),
-        # as every leaf of the current format
-        has_share=True,
-        footer={"targets_per_group": 128},
-        rows_per_group=rows_per_group,
-        n_workers=1,
+        regroup=regroup,
     )
 
 
@@ -46,6 +67,53 @@ class TestDeclaredBlocks:
     def test_a_budget_or_a_declared_size_is_needed(self):
         with pytest.raises(ValueError, match="or declare the size of a block"):
             PandasBlocks(PandasReduceOptions())._plan(_request([10]))
+
+
+class TestRegroupBlocks:
+    """Under a regroup a block holds every row of the groups in it. With
+    two targets a row group, group 2 to 4 spans row groups 1 and 2, so
+    no block starts at row group 2."""
+
+    REGROUP = RegroupSpec(
+        kind="extensive",
+        id_fields=("iso", "adm1"),
+        lead=(0, 0, 2, 2, 2, 5),
+        counted=(True,) * 6,
+    )
+
+    def _request(self, rows_per_group):
+        """One leaf keeping every row, so a row kept is 280 bytes."""
+        leaf = LeafRequest(
+            file="leaf.parquet",
+            levels=("a",),
+            windows=(("2050", 2050, 2050),),
+            rows=sum(rows_per_group),
+            profile={"values": [2050], "rows": [sum(rows_per_group)]},
+        )
+        return _request(
+            rows_per_group, leaves=(leaf,), regroup=self.REGROUP, targets_per_group=2
+        )
+
+    def test_a_declared_block_runs_on_to_the_end_of_its_last_group(self):
+        """It went red with the blocks (0, 1), (1, 2) and (2, 3)."""
+        plan = PandasBlocks(PandasReduceOptions(targets_per_block=2))._plan(
+            self._request([10, 10, 10])
+        )
+        assert plan["blocks"] == [(0, 1), (1, 3)]
+
+    def test_a_block_sized_from_memory_never_splits_a_group(self):
+        """A budget of two row groups. It went red with (0, 2) and
+        (2, 3)."""
+        plan = PandasBlocks(
+            PandasReduceOptions(memory_gb=2 * 10 * 280 / 1e9, n_workers=1)
+        )._plan(self._request([10, 10, 10]))
+        assert plan["blocks"] == [(0, 1), (1, 3)]
+
+    def test_a_budget_under_the_row_groups_of_one_group_is_refused(self):
+        with pytest.raises(ValueError, match="splits no group of targets needs"):
+            PandasBlocks(
+                PandasReduceOptions(memory_gb=10 * 280 / 1e9, n_workers=1)
+            )._plan(self._request([10, 10, 10]))
 
 
 class TestGrowth:
