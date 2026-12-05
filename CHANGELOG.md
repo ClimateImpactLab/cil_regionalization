@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The README is a front page, `docs/guide/` explains each step for readers new to it, and each rule the README held is in the docstring the reference shows or in the guide.
 - A leaf with no row for a year of one of its windows is refused by name, at stage `all`, at stage `reduce` before a block is read and in a combination, where its window was taken over the years it held.
   A run over leaves that stop inside a window has to narrow the window or write the leaves again.
 - A pipeline run's `weight_share` is the smallest share of the members behind each statistic, in its window and kept levels, where it was the smallest any pooled leaf gave the target over all its years, so shares change when a run is made again and only rise, a statistic no member is behind has none, and the manifest's partial targets are taken from those shares.

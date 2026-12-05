@@ -74,7 +74,8 @@ def regroup(
     An extensive regroup writes the column only where ``reduced``
     carries one, since its NaN already says a group is short of a
     target. `pooled_statistics` carries the smallest of a statistic's
-    members into it.
+    members into it. A regroup is exact only where every impact region
+    lies in one group, as each lies in one country.
 
     ``summation`` is "fast" or "exact", as for the statistics. Raises if
     ``by`` is not among ``id_fields``, if ``basis`` is left out for

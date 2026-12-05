@@ -392,7 +392,8 @@ def render() -> str:
         "Written by `docs/make_reference.py` from the package itself. Do not\n"
         "edit it by hand. The names below are what `import cil_regionalization\n"
         "as cilreg` gives. Anything else in the package is internal and may\n"
-        "change.\n\n"
+        "change. What each step does to a quantity, and why the steps run in\n"
+        "their order, is in the [guide](guide/index.md).\n\n"
         + "".join(
             f"- [{group}](#{group.lower().replace(' ', '-')})\n" for group in GROUPS
         )

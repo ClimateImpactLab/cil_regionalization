@@ -74,8 +74,9 @@ _LEAVES_KEYS = ("aggregation_digest", "targets", "leaves", "schema", "profiles")
 
 
 class CombineInput(_Strict):
-    """A run to combine, by the leaves manifest its aggregation wrote.
-    ``name`` is how the records and refusals call it."""
+    """A run to combine, by the leaves manifest its aggregation wrote,
+    never by a statistics file. ``name`` is how the records and refusals
+    call it."""
 
     name: str = Field(min_length=1)
     leaves_manifest: str = Field(min_length=1)
@@ -119,7 +120,18 @@ class CombinePipelineConfig(_Strict):
     statistics of the combined members, whatever the runs' own were.
     ``[stats.warming_levels]`` is refused in this version, a limitation
     and not a rule, since members windowed by their warming levels have
-    no tested path through a combination."""
+    no tested path through a combination.
+
+    The runs have to share their tree levels, their target table and
+    their leaf columns. A member is the leaves of the runs with the same
+    level values, and pairing them so is assumed and not checked, which
+    the manifest says in words. A target an extensive run leaves out for
+    "no weight" counts as zero in it, and one a run leaves out for
+    another reason is left out as "left out of an input". A run that
+    lacks a row another has inside a window is refused. A combination
+    writes its statistics and their manifest and nothing else, and the
+    manifest records each input by the hash of its leaves manifest, with
+    its sign and its kind. `combine` is the same arithmetic on frames."""
 
     combine: CombineTable
     stats: StatsConfig

@@ -30,7 +30,19 @@ class PandasReduceOptions(_Strict):
     its workers may hold together, which the blocks are sized from, and
     ``targets_per_block`` declares their size instead. One of the two is
     needed and neither has a default. ``n_workers`` defaults to
-    ``run.n_workers``."""
+    ``run.n_workers``.
+
+    Blocks are sized from a planned number of bytes for each row kept,
+    and ``--dry-run`` prints them. The first block is measured, and the
+    manifest records the plan and the measurement under
+    ``reduce.block_size``. On Linux a first block large enough to judge
+    that takes more than a quarter over its plan stops the run, with
+    nothing written. On macOS it is recorded and not judged. A declared
+    ``targets_per_block`` is a whole number of the leaves' row groups,
+    warns, and is recorded and not judged. A budget too small for one
+    row group is found after the leaves are written, and a reduce then
+    takes them with a larger one. The statistics have the same bits
+    whatever the number of workers."""
 
     memory_gb: Optional[float] = Field(default=None, gt=0)
     # A whole number of the leaves' row groups. For an expert who has

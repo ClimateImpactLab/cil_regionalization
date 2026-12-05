@@ -275,8 +275,10 @@ def fetch_weights(
     id or DOI, the registry is not read, ``name`` only labels the cache
     entry, and ``parquet`` and ``manifest`` name the record's files.
     ``refresh`` downloads again even when a verified cached copy exists.
-    Raises if ``name`` is in no registry, if a cached copy fails its
-    check, or if a download fails either checksum.
+    The cache is ``cil_regionalization`` under ``$XDG_CACHE_HOME`` or
+    ``~/.cache``, unless ``cache_dir`` or ``CIL_REGIONALIZATION_CACHE``
+    names another. Raises if ``name`` is in no registry, if a cached
+    copy fails its check, or if a download fails either checksum.
     """
     if record is not None:
         entry = RegistryEntry(
