@@ -75,14 +75,16 @@ LABELS = {q: f"q{int(round(q * 100)):02d}" for q in QUANTILES}
 # rule decides it, not the order the weights were summed in. With 0.3
 # and 0.2 one in a few hundred quantiles fell on such a tie.
 GCM_WEIGHTS = {"m0": 0.5, "m1": 0.375, "surrogate_m0_06": 0.125}
-# the leaf of b1/r85/m1 lacks these years
+# the leaf of b1/r85/m1 lacks these years, or has no value in them
 GAP = [2050, 2051, 2052, 2090]
 
 
-def _build_tree(root: Path, *, gaps: bool) -> None:
+def _build_tree(root: Path, *, gaps: str | None) -> None:
     """One leaf a batch, scenario and model, every year from 2040 to
     2099. Values of five magnitudes, and in the band "young" values
-    rounded to tenths, so that some members tie."""
+    rounded to tenths, so that some members tie. With ``gaps`` the leaf
+    of b1/r85/m1 has no row for the years of `GAP`, under "rows", or
+    holds them with no value, under "values"."""
     rng = np.random.default_rng(11)
     for combo in itertools.product(*LEVELS.values()):
         rows = []
@@ -94,8 +96,12 @@ def _build_tree(root: Path, *, gaps: bool) -> None:
                         value = round(value, 1)
                     rows.append((unit, band, year, value))
         frame = pd.DataFrame(rows, columns=["unit_id", "band", "year", "value"])
-        if gaps and combo == ("b1", "r85", "m1"):
-            frame = frame[~frame["year"].isin(GAP)]
+        if gaps is not None and combo == ("b1", "r85", "m1"):
+            gap = frame["year"].isin(GAP)
+            if gaps == "rows":
+                frame = frame[~gap]
+            else:
+                frame = frame.assign(value=frame["value"].where(~gap))
         leaf_dir = root.joinpath(*combo)
         leaf_dir.mkdir(parents=True, exist_ok=True)
         frame.to_parquet(leaf_dir / "damages.parquet", index=False)
@@ -107,7 +113,7 @@ def _raw(
     *,
     methods,
     weighted=False,
-    gaps=True,
+    gaps="rows",
     quantiles=QUANTILES,
     memory_gb=0.002,
     **stats,
@@ -327,13 +333,16 @@ METHODS = [
 @pytest.mark.parametrize("methods, weighted", METHODS)
 def test_pooled_years_are_xarrays_statistics(weights_dir, tmp_path, methods, weighted):
     """Three windows, the second over half of the first, and a leaf
-    that lacks four years."""
+    with no value in four years. A leaf with no row for a year of a
+    window is refused, and one whose rows hold no value is pooled
+    over the years it has a value in."""
     windows = [(2040, 2059), (2050, 2069), (2080, 2099)]
     raw, out = _raw(
         weights_dir,
         tmp_path,
         methods=methods,
         weighted=weighted,
+        gaps="values",
         time_reduction="pooled",
         windows=[list(w) for w in windows],
     )
@@ -441,7 +450,7 @@ def test_warming_levels_pooled_are_xarrays_statistics(weights_dir, tmp_path, met
         weights_dir,
         tmp_path,
         methods=methods,
-        gaps=False,
+        gaps=None,
         time_reduction="pooled",
         # the windows keep about half the rows, so the budget is smaller
         memory_gb=0.0012,

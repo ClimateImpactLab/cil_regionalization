@@ -2197,8 +2197,9 @@ def _reduce_request(
     every leaf has the spans of `_windows` unless it is given. With
     ``warming`` it is not used, and a leaf has the periods in which its
     member is at a level, each under a label that names the period and
-    the level. Raises if a declared leaf is not in the manifest, or a
-    window of a leaf has no row in it.
+    the level. Raises if a declared leaf is not in the manifest, if a
+    window of a leaf has no row in it, or, but for a run that keeps each
+    year, if a leaf has no row for a year of one of its windows.
     """
     time_col = cfg.stats.time_col
     columns = [c["name"] for c in document["schema"]]
@@ -2260,15 +2261,9 @@ def _reduce_request(
                     f"leaf {'/'.join(leaf.values)} (it spans "
                     f"{min(profile['values'])} to {max(profile['values'])})"
                 )
-            if warming is None:
-                continue
-            lacking = sorted(set(range(lo, hi + 1)) - set(profile["values"]))
-            if lacking:
-                raise ValueError(
-                    f"leaf {'/'.join(leaf.values)} has no row for "
-                    f"{len(lacking)} of the {hi - lo + 1} years {lo} to {hi} "
-                    f"(first: {lacking[:5]}). A mean over fewer years than "
-                    f"the span is refused."
+            if cfg.stats.time_reduction != "per_year":
+                _refuse_short_window(
+                    f"leaf {'/'.join(leaf.values)}", profile["values"], lo, hi
                 )
         leaves.append(
             LeafRequest(
@@ -2341,6 +2336,22 @@ def _reduce_request(
         n_workers=cfg.run.n_workers,
     )
     return request, reasons
+
+
+def _refuse_short_window(where: str, years, lo: float, hi: float) -> None:
+    """Raise if ``years``, those the rows of a leaf hold, lack a whole year
+    of the window from ``lo`` to ``hi``, since a window over fewer years
+    than its span is another quantity. A year whose row holds no value
+    is covered."""
+    have = set(years)
+    span = range(math.ceil(lo), math.floor(hi) + 1)
+    lacking = [year for year in span if year not in have]
+    if lacking:
+        raise ValueError(
+            f"{where} has no row for {len(lacking)} of the {len(span)} years "
+            f"{lo:g} to {hi:g} (first: {lacking[:5]}). A window over fewer "
+            f"years than its span is refused."
+        )
 
 
 def _windows(cfg: MonteCarloPipelineConfig) -> list[tuple[float, float]]:
@@ -3013,8 +3024,9 @@ def _subtract_leaf(
 def _process_leaf(task: tuple) -> dict:
     """The accounting of one leaf, with the weights applied unless the
     run is a passthrough, and its window means under "frame" unless
-    the job stops before them. It never raises, and an error comes back
-    as text under "error". A leaf file written here keeps every year,
+    the job stops before them. A leaf with no row for a year of a window
+    has no window means. It never raises, and an error comes back as
+    text under "error". A leaf file written here keeps every year,
     and only the frame handed back is reduced. The level values go on
     the reduced rows and never on the frame the weights are applied to.
     An aggregated leaf file has them in its footer and its path, and a
@@ -3184,6 +3196,10 @@ def _process_leaf(task: tuple) -> dict:
                 "leaf_file": written,
                 "frame": None,
             }
+
+        years = out_frame[stats_cfg.time_col].unique().tolist()
+        for lo, hi in stats_cfg.windows:
+            _refuse_short_window(f"leaf {'/'.join(leaf.values)}", years, lo, hi)
 
         # The labels are constant over a leaf. On the frame they would be
         # grouping keys of every row, in the weights and again in the
