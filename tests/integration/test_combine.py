@@ -345,17 +345,20 @@ class TestTargets:
         assert coverage["left_out"]["no weight"] == {"count": 1, "ids": [["T2"]]}
 
     def test_a_window_year_one_input_lacks_is_refused(self, weights_dir, tmp_path):
-        """b has no 2051 in k0/z0. A window mean over fewer years is
-        another quantity, so nothing is written."""
+        """b has no 2051 of u2 in k0/z0, so T2, which u2 alone feeds, lacks
+        the year there while the leaf holds it through T1. A window mean
+        over fewer years is another quantity, so nothing is written."""
 
         def no_2051(combo, frame):
-            return frame[frame["year"] != 2051] if combo == ("k0", "z0") else frame
+            if combo != ("k0", "z0"):
+                return frame
+            return frame[(frame["year"] != 2051) | (frame["unit_id"] != "u2")]
 
         a = _leaves(tmp_path, "a", weights_dir)
         b = _leaves(tmp_path, "b", weights_dir, edit=no_2051)
         with pytest.raises(
             ValueError,
-            match=r"input 'b' has no row for target \{'target_id': 'T1'\} in 2051 "
+            match=r"input 'b' has no row for target \{'target_id': 'T2'\} in 2051 "
             r"in member k0/z0",
         ):
             _combine(_combine_raw(tmp_path, [("a", a), ("b", b)]))

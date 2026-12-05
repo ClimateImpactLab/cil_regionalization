@@ -3774,20 +3774,21 @@ class TestReduce:
         self, weights_dir, tmp_path, recwarn
     ):
         """They are deleted before the reduce, which then gives what a
-        full run with those windows gave."""
+        full run with those windows gave. The windows are years the
+        leaves hold, since one they lack a year of is refused."""
         import shutil
 
         raw, _, out = self._aggregated(weights_dir, tmp_path)
         fresh = json.loads(json.dumps(raw))
-        fresh["stats"]["windows"] = [[2050, 2050], [2051, 2081]]
+        fresh["stats"]["windows"] = [[2050, 2050], [2081, 2081]]
         fresh["output"].update(dir=str(tmp_path / "fresh"), write_leaves=False)
         expected = run_pipeline(MonteCarloPipelineConfig.model_validate(fresh)).stats
 
         shutil.rmtree(tmp_path / "tree")
         shutil.rmtree(weights_dir)
-        got = self._reduce(raw, stats={"windows": [[2050, 2050], [2051, 2081]]})
+        got = self._reduce(raw, stats={"windows": [[2050, 2050], [2081, 2081]]})
         _same_frames(got.stats, expected)
-        assert sorted(got.stats["window"].unique()) == ["2050", "2051-2081"]
+        assert sorted(got.stats["window"].unique()) == ["2050", "2081"]
         notes = json.loads((out / "again.manifest.json").read_text())["notes"]
         assert len(notes) == 1 and "weights artifact is not at" in notes[0]
         assert any("weights artifact is not at" in str(w.message) for w in recwarn)
@@ -3885,8 +3886,10 @@ class TestReduce:
         }
 
         def windows_of(values):
+            # a year each leaf holds, since a span it lacks a year of is
+            # refused
             first = 2050 if values[1] == "z0" else 2051
-            return [("warm", first, first + 30)]
+            return [("warm", first, first)]
 
         request, reasons = montecarlo._reduce_request(
             cfg, plan, document, None, windows_of=windows_of
@@ -3894,8 +3897,8 @@ class TestReduce:
         assert reasons == ["the windows differ between leaves"]
         assert request.include_n_members is True
         assert request.window_labels == ("2050-2051", "2080-2081", "warm")
-        assert request.leaves[0].windows == (("warm", 2050, 2080),)
-        assert request.leaves[1].windows == (("warm", 2051, 2081),)
+        assert request.leaves[0].windows == (("warm", 2050, 2050),)
+        assert request.leaves[1].windows == (("warm", 2051, 2051),)
 
     def test_a_copy_of_the_weights_elsewhere_is_a_note_and_not_a_refusal(
         self, weights_dir, tmp_path
@@ -5720,7 +5723,7 @@ class TestWarmingLevels:
         with pytest.raises(
             ValueError,
             match=rf"leaf b1/r45/m0 has no row for 1 of the 3 years 2040 to 2042 "
-            rf"\(first: \[{year}\]\). A mean over fewer years than the span is "
+            rf"\(first: \[{year}\]\). A window over fewer years than its span is "
             rf"refused",
         ):
             run_pipeline(cfg, stage="reduce")

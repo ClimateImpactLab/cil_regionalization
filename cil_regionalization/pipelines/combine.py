@@ -41,6 +41,7 @@ from cil_regionalization.pipelines.montecarlo import (
     _log_memory,
     _model_dims,
     _read_toml,
+    _refuse_short_window,
     _resolved,
     _verify_leaves,
     _windows,
@@ -439,6 +440,13 @@ def _plan(cfg: CombinePipelineConfig):
                     raise ValueError(
                         f"window ({lo}, {hi}) selects no rows in input "
                         f"{run.name!r}, member {'/'.join(member)}"
+                    )
+                if cfg.stats.time_reduction != "per_year":
+                    _refuse_short_window(
+                        f"input {run.name!r}, member {'/'.join(member)}",
+                        profile["values"],
+                        lo,
+                        hi,
                     )
         drop = set().union(*member_left.values()) - common_drop
         leaves.append(

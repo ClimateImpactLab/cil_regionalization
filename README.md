@@ -993,12 +993,19 @@ refused, and so is a run without `[weights]`. A config that still has
 Per year, a year a member lacks is left out of that year's statistics,
 and `n_members` shows the smaller sample. Nothing is refused for it.
 
+Under `"window_mean"` and `"pooled"`, a leaf with no row for a year of
+one of its windows is refused by name, at stage `all`, at stage
+`reduce` before a block is read and in a combination, since its window
+would be over fewer years than its span says. A year whose row holds
+no value is covered, and its absence from the mean shows in
+`weight_share`.
+
 What pooling changes:
 
-- The mean is over member-years. When every member has every year of
-  the window it is the mean of the window means, up to rounding. A
-  member that lacks years has fewer rows in the sample and so counts
-  for less than a member with all of them.
+- The mean is over member-years. When every member has a value in
+  every year of the window it is the mean of the window means, up to
+  rounding. A member with no value in some years has fewer rows in the
+  sample and so counts for less than a member with all of them.
 - A model weight applies to each member-year.
 - `quantile_method` and `summation` work as before. No window mean is
   taken, so `summation` acts on the pooled mean alone.
