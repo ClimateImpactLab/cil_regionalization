@@ -1,0 +1,506 @@
+"""The regroup stage takes a run's countries from its states' leaves,
+year by year, and gives what a run aggregated to the countries gives.
+
+States A1 and A2 make country A, B1, B2 and B3 country B, and C1
+country C. Each source unit lies inside one state and is one square
+degree, so a unit's weight is 1 and its basis its area. The values are
+whole numbers, so every sum is exact and the two routes agree to the
+bit. B1 holds two units, and u4 has no data, so B1 and B rest on part
+of their basis."""
+
+from __future__ import annotations
+
+import itertools
+import json
+from pathlib import Path
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import pytest
+from shapely.geometry import box
+
+from cil_regionalization import leaves
+from cil_regionalization.apply import WeightsArtifact
+from cil_regionalization.backends.local import LocalBackend
+from cil_regionalization.cli import main as cli_main
+from cil_regionalization.config import Config
+from cil_regionalization.io import write_result
+from cil_regionalization.pipelines.montecarlo import (
+    MonteCarloPipelineConfig,
+    run_pipeline,
+)
+from cil_regionalization.pipelines.regroup import (
+    RegroupPipelineConfig,
+    run_regroup,
+)
+from cil_regionalization.regions import RegionSet
+from cil_regionalization.regroup import regroup, target_basis
+from cil_regionalization.stats import pooled_statistics
+from cil_regionalization.weights import from_config_list
+
+SOURCE_VERSION = "units-v1"
+LEVELS = {"kumquat": ["k0", "k1"], "zeppelin": ["z0", "z1", "z2"]}
+YEARS = [2050, 2051, 2080, 2081]
+STATES = {
+    ("A", "A1"): box(0, 0, 4, 4),
+    ("A", "A2"): box(4, 0, 8, 4),
+    ("B", "B1"): box(0, 4, 4, 8),
+    ("B", "B2"): box(4, 4, 8, 8),
+    ("B", "B3"): box(8, 4, 12, 8),
+    ("C", "C1"): box(8, 0, 12, 4),
+}
+COUNTRIES = {"A": box(0, 0, 8, 4), "B": box(0, 4, 12, 8), "C": box(8, 0, 12, 4)}
+UNITS = {
+    "u1": box(1, 1, 2, 2),
+    "u2": box(5, 1, 6, 2),
+    "u3": box(1, 5, 2, 6),
+    "u4": box(2.5, 5, 3.5, 6),
+    "u5": box(5, 5, 6, 6),
+    "u6": box(9, 5, 10, 6),
+    "u7": box(9, 1, 10, 2),
+}
+
+
+def _weights(
+    root: Path,
+    name: str,
+    targets: dict,
+    id_fields: list[str],
+    normalization: str = "per_source",
+) -> Path:
+    frame = gpd.GeoDataFrame(
+        {
+            **{
+                field: [key[i] if isinstance(key, tuple) else key for key in targets]
+                for i, field in enumerate(id_fields)
+            },
+            "geometry": list(targets.values()),
+        },
+        crs="EPSG:4326",
+    )
+    units = gpd.GeoDataFrame(
+        {"unit_id": list(UNITS), "geometry": list(UNITS.values())}, crs="EPSG:4326"
+    )
+    tp, sp = root / f"{name}_targets.parquet", root / f"{name}_units.parquet"
+    frame.to_parquet(tp)
+    units.to_parquet(sp)
+    out = root / f"{name}_weights"
+    cfg = Config.model_validate(
+        {
+            "project": {"name": name},
+            "regions": {
+                "path": str(tp),
+                "id_fields": id_fields,
+                "version": f"{name}-v1",
+                "on_invalid_geometry": "repair",
+            },
+            "source": {
+                "path": str(sp),
+                "id_fields": ["unit_id"],
+                "version": SOURCE_VERSION,
+                "on_invalid_geometry": "repair",
+            },
+            "weights": [{"name": "area"}],
+            "backend": {"kind": "local", "coverage": "exact_fraction"},
+            "output": {"dir": str(out)},
+            "normalization": normalization,
+        }
+    )
+    result = LocalBackend().compute(
+        RegionSet.from_config(cfg.regions), None, from_config_list(cfg.weights), cfg
+    )
+    write_result(result, str(out), "parquet")
+    return out
+
+
+def _tree(root: Path, gdp=None, drop=(), with_gdp=True) -> Path:
+    """Whole numbers in every leaf, u4 left out. ``gdp`` gives a unit's
+    denominator in a leaf and year, and ``drop`` the (leaf, unit, year)
+    rows a leaf lacks. Without ``with_gdp`` the leaves hold no
+    denominator, which would be a dimension of a total."""
+    tree = root / "tree"
+    for i, combo in enumerate(itertools.product(*LEVELS.values())):
+        leaf_dir = tree.joinpath(*combo)
+        leaf_dir.mkdir(parents=True)
+        rows = []
+        for j, (unit, year) in enumerate(itertools.product(UNITS, YEARS)):
+            if unit == "u4" or (combo, unit, year) in drop:
+                continue
+            row = {"unit_id": unit, "year": year, "value": float(10 * i + j)}
+            if with_gdp:
+                row["gdp"] = float(
+                    gdp(combo, unit, year) if gdp else 3 + int(unit[1]) + i
+                )
+            rows.append(row)
+        pd.DataFrame(rows).to_parquet(leaf_dir / "damages.parquet", index=False)
+    return tree
+
+
+def _run_cfg(weights: Path, tree: Path, out: Path, kind: str) -> dict:
+    return {
+        "weights": {"dir": str(weights), "weight": "area"},
+        "tree": {
+            "root": str(tree),
+            "levels": list(LEVELS),
+            "filename": "damages.parquet",
+            "expect": LEVELS,
+        },
+        "data": {
+            "kind": kind,
+            "version": SOURCE_VERSION,
+            "value_col": "value",
+            **({"denominator_col": "gdp"} if kind == "ratio" else {}),
+        },
+        "stats": _stats(),
+        "output": {"dir": str(out), "write_leaves": True},
+        "reduce": {"pandas": {"memory_gb": 1.0, "n_workers": 1}},
+        # u4 has no data anywhere
+        "policies": {"on_absent_from_data": "skip"},
+    }
+
+
+def _stats(**extra) -> dict:
+    windows = (
+        {}
+        if extra.get("time_reduction") == "per_year"
+        else {"windows": [[2050, 2051], [2080, 2081]]}
+    )
+    return {
+        "sample_dims": list(LEVELS),
+        "model_dims": ["zeppelin"],
+        "time_col": "year",
+        "quantile_method": "linear",
+        "summation": "exact",
+        "time_reduction": "window_mean",
+        "quantiles": [0.05, 0.5, 0.95],
+        "include_n_members": True,
+        **windows,
+        **extra,
+    }
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    """The state and country weights, with two states a row group, so B
+    spans row groups 1 and 2."""
+    monkeypatch.setattr(leaves, "TARGETS_PER_GROUP", 2)
+    return {
+        "root": tmp_path,
+        "states": _weights(tmp_path, "states", STATES, ["iso", "adm1"]),
+        "countries": _weights(tmp_path, "countries", COUNTRIES, ["iso"]),
+    }
+
+
+def _aggregate(setup, kind, tree=None, name="states"):
+    root = setup["root"]
+    tree = tree or _tree(root, with_gdp=kind == "ratio")
+    out = root / f"{name}_{kind}"
+    cfg = _run_cfg(setup[name], tree, out, kind)
+    run_pipeline(MonteCarloPipelineConfig.model_validate(cfg))
+    return out, tree
+
+
+def _regroup_cfg(leaves_dir: Path, out: Path, **extra) -> dict:
+    cfg = {
+        "regroup": {
+            "leaves_manifest": str(
+                leaves_dir / "leaves" / "statistics.leaves.manifest.json"
+            ),
+            "by": ["iso"],
+        },
+        "stats": _stats(),
+        "output": {"dir": str(out)},
+        "reduce": {"pandas": {"memory_gb": 1.0, "n_workers": 1}},
+    }
+    for key, value in extra.items():
+        cfg[key] = value
+    return cfg
+
+
+def _regroup(cfg: dict):
+    return run_regroup(RegroupPipelineConfig.model_validate(cfg))
+
+
+def _direct(setup, kind, tree):
+    """The statistics a run aggregated to the countries gives."""
+    out, _ = _aggregate(setup, kind, tree=tree, name="countries")
+    return pd.read_parquet(out / "statistics.parquet")
+
+
+class TestAgainstACountryRun:
+    @pytest.mark.parametrize("kind", ["ratio", "extensive"])
+    def test_it_gives_what_a_run_aggregated_to_the_countries_gives(self, setup, kind):
+        """With the states' basis, every share as well. It went red with
+        no regroup stage."""
+        states, tree = _aggregate(setup, kind)
+        got = _regroup(
+            _regroup_cfg(
+                states,
+                setup["root"] / "regrouped",
+                weights={"dir": str(setup["states"]), "weight": "area"},
+            )
+        ).stats
+        want = _direct(setup, kind, tree)
+        pd.testing.assert_frame_equal(got, want, check_exact=True)
+        # B1 and so B rest on part of their basis
+        b = got[got["iso"] == "B"]["weight_share"].unique().tolist()
+        assert b == [0.75]
+
+    @pytest.mark.parametrize("kind", ["ratio", "extensive"])
+    def test_a_country_with_no_basis_is_measured_by_its_weights(self, setup, kind):
+        """As `apply_weights` measures a target fed by the area fallback
+        alone, which has none of the raster's basis. A is whole and B
+        rests on 3 of its 4 units by weight. It went red with NaN for
+        both."""
+        for name in ("states", "countries"):
+            path = setup[name] / "weights.parquet"
+            frame = pd.read_parquet(path)
+            frame.loc[frame["iso"].isin(["A", "B"]), "area_raw"] = 0.0
+            frame.to_parquet(path, index=False)
+        states, tree = _aggregate(setup, kind)
+        got = _regroup(
+            _regroup_cfg(
+                states,
+                setup["root"] / "regrouped",
+                weights={"dir": str(setup["states"]), "weight": "area"},
+            )
+        ).stats
+        want = _direct(setup, kind, tree)
+        pd.testing.assert_frame_equal(got, want, check_exact=True)
+        shares = got.groupby("iso")["weight_share"].unique()
+        assert shares.to_dict() == {"A": [1.0], "B": [0.75], "C": [1.0]}
+
+    def test_without_a_basis_a_share_is_the_smallest_of_its_states(self, setup):
+        states, _ = _aggregate(setup, "ratio")
+        got = _regroup(_regroup_cfg(states, setup["root"] / "regrouped")).stats
+        shares = got.groupby("iso")["weight_share"].unique()
+        assert shares.to_dict() == {"A": [1.0], "B": [0.5], "C": [1.0]}
+
+    def test_the_blocks_change_no_bit(self, setup):
+        """One row group a block, which B's two then make one block, and
+        every row group in one."""
+        states, _ = _aggregate(setup, "ratio")
+        frames = [
+            _regroup(
+                _regroup_cfg(
+                    states,
+                    setup["root"] / f"regrouped_{n}",
+                    reduce={"pandas": {"targets_per_block": n, "n_workers": 1}},
+                )
+            ).stats
+            for n in (2, 6)
+        ]
+        pd.testing.assert_frame_equal(frames[0], frames[1], check_exact=True)
+
+
+def test_a_total_is_what_regroup_gives_from_the_window_means(setup):
+    """`regroup` sums the states' window means and the stage sums their
+    years first. Whole numbers make both orders exact, so they agree to
+    the bit here, and to rounding in general."""
+    root = setup["root"]
+    out = root / "states_reduced"
+    cfg = _run_cfg(setup["states"], _tree(root, with_gdp=False), out, "extensive")
+    cfg["output"]["write_reduced"] = True
+    run_pipeline(MonteCarloPipelineConfig.model_validate(cfg))
+    stage = _regroup(
+        _regroup_cfg(
+            out,
+            root / "regrouped",
+            weights={"dir": str(setup["states"]), "weight": "area"},
+        )
+    ).stats
+    grouped = regroup(
+        pd.read_parquet(out / "statistics.reduced.parquet"),
+        id_fields=["iso", "adm1"],
+        by=["iso"],
+        kind="extensive",
+        value_col="value",
+        summation="exact",
+        basis=target_basis(WeightsArtifact.load(setup["states"]), "area"),
+    )
+    stats = _stats()
+    library = pooled_statistics(
+        grouped,
+        sample_dims=stats["sample_dims"],
+        quantiles=stats["quantiles"],
+        include_n_members=True,
+        model_dims=stats["model_dims"],
+        quantile_method=stats["quantile_method"],
+        summation=stats["summation"],
+    )
+    keys = ["iso", "window", "statistic"]
+    merged = stage.merge(library, on=keys, suffixes=("", "_library"))
+    assert len(merged) == len(stage) == len(library)
+    for column in ("value", "weight_share", "n_members"):
+        assert merged[column].tolist() == merged[f"{column}_library"].tolist()
+
+
+def test_the_cli_runs_a_regroup_config(setup, capsys):
+    states, _ = _aggregate(setup, "ratio")
+    root = setup["root"]
+    manifest = states / "leaves" / "statistics.leaves.manifest.json"
+    config = root / "regroup.toml"
+    config.write_text(
+        "[regroup]\n"
+        f'leaves_manifest = "{manifest.relative_to(root)}"\n'
+        'by = ["iso"]\n'
+        "[stats]\n"
+        'sample_dims = ["kumquat", "zeppelin"]\n'
+        'time_col = "year"\n'
+        'quantile_method = "linear"\n'
+        'summation = "fast"\n'
+        'time_reduction = "window_mean"\n'
+        "windows = [[2050, 2051], [2080, 2081]]\n"
+        "quantiles = [0.05, 0.95]\n"
+        "[output]\n"
+        'dir = "regrouped"\n'
+        "[reduce.pandas]\n"
+        "memory_gb = 1.0\n"
+    )
+    assert cli_main(["pipeline", str(config), "--dry-run"]) == 0
+    assert "regroup: ratio run of 6 leaves" in capsys.readouterr().out
+    assert not (root / "regrouped").exists()
+    assert cli_main(["pipeline", str(config)]) == 0
+    assert (root / "regrouped" / "statistics.parquet").exists()
+    with pytest.raises(SystemExit, match="aggregates nothing"):
+        cli_main(["pipeline", str(config), "--stage", "aggregate"])
+
+
+class TestGaps:
+    def test_a_state_lacking_its_denominator_leaves_its_country_none_that_year(
+        self, setup
+    ):
+        """u6, all of B3, has no denominator in 2051 in leaf k0/z0, so B
+        has no value that year in that leaf and four members behind its
+        2051 statistics, where a country run would sum B's other units."""
+        tree = _tree(
+            setup["root"],
+            gdp=lambda combo, unit, year: (
+                np.nan
+                if (combo, unit, year) == (("k0", "z0"), "u6", 2051)
+                else 3 + int(unit[1])
+            ),
+        )
+        states, _ = _aggregate(setup, "ratio", tree=tree)
+        got = _regroup(
+            _regroup_cfg(
+                states,
+                setup["root"] / "regrouped",
+                stats=_stats(time_reduction="per_year", years=[2050, 2051]),
+            )
+        ).stats
+        members = got.groupby(["iso", "year"])["n_members"].first().to_dict()
+        assert members[("B", 2051)] == 5 and members[("B", 2050)] == 6
+        assert members[("A", 2051)] == 6
+
+    def test_a_state_left_out_of_a_leaf_leaves_its_country_out_of_it(self, setup):
+        """u7, all of C1, has no row in leaf k1/z2, so C1 is left out of
+        it for no data and C has five members behind it."""
+        drop = {(("k1", "z2"), "u7", year) for year in YEARS}
+        states, _ = _aggregate(setup, "ratio", tree=_tree(setup["root"], drop=drop))
+        got = _regroup(_regroup_cfg(states, setup["root"] / "regrouped")).stats
+        members = got.groupby("iso")["n_members"].unique().to_dict()
+        assert members == {"A": [6], "B": [6], "C": [5]}
+
+    def test_a_state_left_out_of_every_leaf_leaves_its_country_out_on_record(
+        self, setup
+    ):
+        """u2, all of A2, has no row anywhere, so A2 is left out for no
+        data and A has no statistics, and the manifest says why. It went
+        red with A kept as a country of no value."""
+        drop = {
+            (combo, "u2", year)
+            for combo in itertools.product(*LEVELS.values())
+            for year in YEARS
+        }
+        states, _ = _aggregate(setup, "ratio", tree=_tree(setup["root"], drop=drop))
+        result = _regroup(_regroup_cfg(states, setup["root"] / "regrouped"))
+        assert set(result.stats["iso"]) == {"B", "C"}
+        manifest = json.loads(Path(result.paths["manifest"]).read_text())
+        assert manifest["target_coverage"]["left_out"]["member left out"] == {
+            "count": 1,
+            "ids": [["A"]],
+        }
+
+    def test_a_country_whose_denominator_sums_to_zero_is_left_out(self, setup):
+        """C1 has no GDP anywhere, as a country run would find of C."""
+        tree = _tree(
+            setup["root"],
+            gdp=lambda combo, unit, year: 0 if unit == "u7" else 3 + int(unit[1]),
+        )
+        states, _ = _aggregate(setup, "ratio", tree=tree)
+        result = _regroup(_regroup_cfg(states, setup["root"] / "regrouped"))
+        assert set(result.stats["iso"]) == {"A", "B"}
+        manifest = json.loads(Path(result.paths["manifest"]).read_text())
+        left = manifest["target_coverage"]["left_out"]
+        assert left["zero denominator"] == {"count": 1, "ids": [["C"]]}
+        direct = json.loads(
+            (
+                _aggregate(setup, "ratio", tree=tree, name="countries")[0]
+                / "statistics.manifest.json"
+            ).read_text()
+        )
+        assert (
+            direct["target_coverage"]["left_out"]["zero denominator"]
+            == (left["zero denominator"])
+        )
+
+
+class TestRefusals:
+    @pytest.fixture
+    def ratio_states(self, setup):
+        return _aggregate(setup, "ratio")[0]
+
+    @pytest.mark.parametrize("by", [["adm1"], ["iso", "adm1"]])
+    def test_by_has_to_be_fewer_leading_id_fields(self, setup, ratio_states, by):
+        cfg = _regroup_cfg(ratio_states, setup["root"] / "regrouped")
+        cfg["regroup"]["by"] = by
+        with pytest.raises(ValueError, match="leading run"):
+            _regroup(cfg)
+
+    def test_another_weights_artifact_is_refused(self, setup, ratio_states):
+        cfg = _regroup_cfg(
+            ratio_states,
+            setup["root"] / "regrouped",
+            weights={"dir": str(setup["countries"]), "weight": "area"},
+        )
+        with pytest.raises(ValueError, match="not the one the run"):
+            _regroup(cfg)
+
+    def test_an_intensive_run_is_refused(self, setup):
+        setup["means"] = _weights(
+            setup["root"], "means", STATES, ["iso", "adm1"], "per_destination"
+        )
+        states, _ = _aggregate(setup, "intensive", name="means")
+        with pytest.raises(ValueError, match="window means"):
+            _regroup(_regroup_cfg(states, setup["root"] / "regrouped"))
+
+    def test_a_statistics_manifest_is_refused(self, setup, ratio_states):
+        cfg = _regroup_cfg(ratio_states, setup["root"] / "regrouped")
+        cfg["regroup"]["leaves_manifest"] = str(
+            ratio_states / "statistics.manifest.json"
+        )
+        with pytest.raises(ValueError, match="not a leaves manifest"):
+            _regroup(cfg)
+
+    @pytest.mark.parametrize("key", ["write_leaves", "write_reduced"])
+    def test_it_writes_its_statistics_only(self, setup, ratio_states, key):
+        cfg = _regroup_cfg(ratio_states, setup["root"] / "regrouped")
+        cfg["output"][key] = True
+        with pytest.raises(ValueError, match="statistics and nothing else"):
+            RegroupPipelineConfig.model_validate(cfg)
+
+
+def test_the_dry_run_says_what_it_would_regroup(setup):
+    states, _ = _aggregate(setup, "ratio")
+    plan = run_regroup(
+        RegroupPipelineConfig.model_validate(
+            _regroup_cfg(states, setup["root"] / "regrouped")
+        ),
+        dry_run=True,
+    )
+    assert plan.lines[0] == (
+        "regroup: ratio run of 6 leaves, 6 targets into 3 groups by ['iso']"
+    )
+    assert not (setup["root"] / "regrouped").exists()

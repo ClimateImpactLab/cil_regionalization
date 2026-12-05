@@ -12,6 +12,7 @@ from cil_regionalization.reduce.base import (
     ReduceBackend,
     ReduceConfig,
     ReduceRequest,
+    RegroupSpec,
     get_backend,
 )
 
@@ -23,5 +24,6 @@ __all__ = [
     "ReduceBackend",
     "ReduceConfig",
     "ReduceRequest",
+    "RegroupSpec",
     "get_backend",
 ]

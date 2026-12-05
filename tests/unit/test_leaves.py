@@ -526,6 +526,41 @@ class TestSchema:
             _write(frame, tmp_path)
 
 
+class TestRatioParts:
+    """A ratio's leaf holds its numerator and denominator after its
+    share, as values and not dimensions."""
+
+    @staticmethod
+    def _ratio_leaf() -> pd.DataFrame:
+        frame = _leaf()
+        frame["numerator"] = frame["value"] * 2.0
+        frame["denominator"] = 2.0
+        return frame
+
+    def test_the_parts_are_float_values_after_the_share(self, tmp_path):
+        """It went red with the parts written as dimensions."""
+        path, written = _write(self._ratio_leaf(), tmp_path)
+        schema = pq.read_schema(path)
+        assert [(f.name, str(f.type)) for f in schema][-3:] == [
+            ("weight_share", "double"),
+            ("numerator", "double"),
+            ("denominator", "double"),
+        ]
+        assert set(written.profile) == {"year"}
+        group = pq.read_metadata(path).row_group(0)
+        by_name = {
+            group.column(i).path_in_schema: group.column(i)
+            for i in range(group.num_columns)
+        }
+        for name in ("numerator", "denominator"):
+            assert not any("DICTIONARY" in e for e in by_name[name].encodings)
+
+    @pytest.mark.parametrize("part", ["numerator", "denominator"])
+    def test_one_part_without_the_other_is_refused(self, tmp_path, part):
+        with pytest.raises(ValueError, match="numerator and the denominator"):
+            _write(self._ratio_leaf().drop(columns=part), tmp_path)
+
+
 class TestFooter:
     def test_it_holds_the_layout_and_what_it_was_given(self, tmp_path):
         identity = {
@@ -536,7 +571,7 @@ class TestFooter:
         path, _ = _write(_leaf(), tmp_path, identity=identity)
         assert read_leaf_footer(path) == {
             **identity,
-            "format_version": 3,
+            "format_version": 4,
             "targets_per_group": 2,
             "n_targets": 5,
             "target_digest": _targets().digest,
@@ -604,7 +639,7 @@ class TestReadGroups:
     @staticmethod
     def _expect(rows: int = 15, **changed) -> dict:
         return {
-            "format_version": 3,
+            "format_version": 4,
             "targets_per_group": 2,
             "n_targets": 5,
             "target_digest": _targets().digest,

@@ -47,6 +47,7 @@ from cil_regionalization.pipelines.montecarlo import (
     _windows,
     _target_coverage,
     _write_parquet,
+    leaf_file_rows,
 )
 from cil_regionalization.reduce import (
     CombinedRun,
@@ -283,9 +284,14 @@ def _check_runs(cfg: CombinePipelineConfig, runs: list[_Run]) -> None:
             f"input {runs[0].name!r} is {runs[0].kind} and {runs[1].name!r} "
             f"{runs[1].kind}. A difference is taken between two runs of one kind."
         )
-    levels = first.document["aggregation"]["levels"]
-    columns = [c["name"] for c in first.document["schema"]]
-    stats = cfg.stats
+    check_stats(cfg.stats, first.document)
+
+
+def check_stats(stats: StatsConfig, document: dict) -> None:
+    """Raise if ``[stats]`` names a time column the leaves of a leaves
+    manifest lack, or a level their tree does not have."""
+    levels = document["aggregation"]["levels"]
+    columns = [c["name"] for c in document["schema"]]
     if stats.time_col not in columns:
         raise ValueError(
             f"stats.time_col {stats.time_col!r} is not a column of the leaves "
@@ -467,7 +473,7 @@ def _plan(cfg: CombinePipelineConfig):
                 levels=member,
                 windows=windows,
                 # the rows the member's combination holds, as one run's
-                rows=own[0]["rows_out"],
+                rows=leaf_file_rows(own[0]),
                 profile=first.document["profiles"][own[0]["profile"]][time_col],
                 model_weight=(
                     model_weights.weight_of(member[weight_level])
@@ -478,7 +484,7 @@ def _plan(cfg: CombinePipelineConfig):
                     LeafPart(
                         run=i,
                         file=entry["file"],
-                        rows=entry["rows_out"],
+                        rows=leaf_file_rows(entry),
                         zero=ordinals(member_zero[i] - every_zero[i]),
                     )
                     for i, entry in enumerate(own)
@@ -497,8 +503,8 @@ def _plan(cfg: CombinePipelineConfig):
     # by the first run's rows of the members combined.
     chosen = set(members)
     listed = first.document["leaves"]
-    kept = sum(e["rows_out"] for e in listed if tuple(e["leaf"]) in chosen)
-    every = sum(e["rows_out"] for e in listed)
+    kept = sum(leaf_file_rows(e) for e in listed if tuple(e["leaf"]) in chosen)
+    every = sum(leaf_file_rows(e) for e in listed)
     rows_per_group = np.asarray(first.document["rows_per_group"], dtype=np.float64) * (
         kept / every if every else 0.0
     )

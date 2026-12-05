@@ -112,6 +112,86 @@ def _mc_data() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+class TestRatioParts:
+    """A ratio's result keeps each target's numerator and denominator
+    beside its ratio, every row of them, so a coarser ratio can be summed
+    from them later. One target over s1 and s2, each at weight 1."""
+
+    @staticmethod
+    def _apply(value, den, kind="ratio"):
+        frame = pd.DataFrame(
+            {"adm0": ["C", "C"], "unit_id": ["s1", "s2"], "popwt": [1.0, 1.0]}
+        )
+        data = pd.DataFrame({"unit_id": ["s1", "s2"], "value": value, "den": den})
+        return apply_weights(
+            _artifact(frame, id_fields=["adm0"], normalization="per_source"),
+            data if kind == "ratio" else data.drop(columns="den"),
+            kind=kind,
+            weight="pop",
+            data_version=SOURCE_VERSION,
+            value_col="value",
+            denominator_col="den" if kind == "ratio" else None,
+        )
+
+    def test_the_parts_hold_each_sum_beside_the_ratio(self):
+        """It went red with no parts."""
+        result = self._apply([1.0, 2.0], [10.0, 30.0])
+        parts = result.parts
+        assert list(parts.columns) == [
+            "adm0",
+            "value",
+            "weight_share",
+            "numerator",
+            "denominator",
+        ]
+        assert parts[["numerator", "denominator"]].values.tolist() == [[3.0, 40.0]]
+        pd.testing.assert_frame_equal(
+            parts.drop(columns=["numerator", "denominator"]),
+            result.frame,
+            check_exact=True,
+        )
+
+    def test_a_zero_denominator_keeps_its_sums_where_the_ratio_has_no_row(self):
+        """A state whose denominator sums to zero has both sides, so a
+        country summed from its states still counts it."""
+        result = self._apply([0.0, 0.0], [0.0, 0.0])
+        assert result.frame.empty
+        assert result.parts[["numerator", "denominator"]].values.tolist() == [
+            [0.0, 0.0]
+        ]
+        assert np.isnan(result.parts["value"].item())
+
+    def test_a_row_with_no_side_has_no_sums(self):
+        result = self._apply([np.nan, np.nan], [10.0, 30.0])
+        assert result.parts[["numerator", "denominator"]].isna().all(axis=None)
+
+    def test_another_kind_has_no_parts(self):
+        assert self._apply([1.0, 2.0], [10.0, 30.0], kind="extensive").parts is None
+
+    def test_a_dimension_named_like_a_part_is_refused(self):
+        frame = pd.DataFrame(
+            {"adm0": ["C", "C"], "unit_id": ["s1", "s2"], "popwt": [1.0, 1.0]}
+        )
+        data = pd.DataFrame(
+            {
+                "unit_id": ["s1", "s2"],
+                "value": [1.0, 2.0],
+                "den": [10.0, 30.0],
+                "numerator": ["a", "b"],
+            }
+        )
+        with pytest.raises(ValueError, match="'numerator'"):
+            apply_weights(
+                _artifact(frame, id_fields=["adm0"], normalization="per_source"),
+                data,
+                kind="ratio",
+                weight="pop",
+                data_version=SOURCE_VERSION,
+                value_col="value",
+                denominator_col="den",
+            )
+
+
 class TestRatioBothSides:
     """A ratio's numerator and denominator run over the same sources, those
     with both sides, whichever side a source lacks. One target over s1 and

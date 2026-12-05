@@ -1008,12 +1008,24 @@ def _exact_group_means(
     """Mean of each group's values that are not NaN, from an exactly
     rounded sum, so the order of the rows does not matter. ``gid`` has
     no negative ids. A group with no value gets NaN."""
+    sums, counts = _exact_group_sums(values, gid, n_groups)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return sums / counts
+
+
+def _exact_group_sums(
+    values: np.ndarray, gid: np.ndarray, n_groups: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The exactly rounded sum of each group's values that are not NaN,
+    and how many there are. ``gid`` has no negative ids. A group with no
+    value has a sum of NaN and a count of 0."""
     out = np.full(n_groups, np.nan)
+    counts = np.zeros(n_groups, dtype=np.int64)
     keep = ~np.isnan(values)
     if not keep.all():
         values, gid = values[keep], gid[keep]
     if len(values) == 0:
-        return out
+        return out, counts
     if (gid[1:] < gid[:-1]).any():
         order = np.argsort(gid, kind="stable")
         values, gid = values[order], gid[order]
@@ -1035,8 +1047,8 @@ def _exact_group_means(
             _fsum(values[a:b].tolist())
             for a, b in zip((ends - sizes).tolist(), ends.tolist())
         ]
-    out[present] = np.asarray(sums) / sizes
-    return out
+    out[present] = np.asarray(sums)
+    return out, counts
 
 
 def _float_values(values: pd.Series) -> np.ndarray:

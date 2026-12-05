@@ -11,8 +11,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Literal, Optional
 
+import numpy as np
 import pandas as pd
 from pydantic import Field, model_validator
 
@@ -111,9 +113,71 @@ class LeafRequest:
     bin_member: Optional[tuple[str, ...]] = None
     # A member several runs combine has a leaf of each in ``parts`` and
     # no ``file`` of its own. ``drop`` holds the target ordinals left out
-    # of this member's combination beyond those every member leaves out.
+    # of this member's combination beyond those every member leaves out,
+    # and under a regroup the ordinals of the groups left out of the leaf.
     parts: Optional[tuple[LeafPart, ...]] = None
     drop: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class RegroupSpec:
+    """How the reduce groups each leaf's targets year by year, before
+    its window means, as a country is taken from its states.
+
+    ``id_fields`` are the leaves' own, of which the request's are a
+    leading run. ``lead`` gives each target's ordinal the ordinal of the
+    first target of its group, which the group goes by. ``counted``
+    says of each target whether it holds rows, as all do but those left
+    out for no weight, which count as zero. ``basis`` gives each
+    target's basis by ordinal, or is None. ``kind`` is "ratio" or
+    "extensive"."""
+
+    kind: str
+    id_fields: tuple[str, ...]
+    lead: tuple[int, ...]
+    counted: tuple[bool, ...]
+    basis: Optional[tuple[float, ...]] = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("ratio", "extensive"):
+            raise ValueError(
+                f"a regroup sums a ratio's two sides or a total, and kind is "
+                f"{self.kind!r}"
+            )
+
+    @cached_property
+    def lead_array(self) -> np.ndarray:
+        return np.asarray(self.lead, dtype=np.int64)
+
+    @cached_property
+    def expected_array(self) -> np.ndarray:
+        """How many of each group's targets hold rows, at its lead."""
+        counted = np.asarray(self.counted, dtype=np.float64)
+        return np.bincount(
+            self.lead_array, weights=counted, minlength=len(self.lead)
+        ).astype(np.int64)
+
+    @cached_property
+    def basis_array(self) -> np.ndarray:
+        return np.asarray(self.basis, dtype=np.float64)
+
+    @cached_property
+    def group_basis(self) -> np.ndarray:
+        """Each group's whole basis at its lead, that of every target."""
+        return np.bincount(
+            self.lead_array, weights=self.basis_array, minlength=len(self.lead)
+        )
+
+    @cached_property
+    def uncounted_basis(self) -> np.ndarray:
+        """The basis of each group's targets counted as zero, at its
+        lead. A group is whole only where it is zero."""
+        uncounted = ~np.asarray(self.counted, dtype=bool)
+        return np.bincount(
+            self.lead_array,
+            weights=np.where(uncounted, self.basis_array, 0.0),
+            minlength=len(self.lead),
+        )
 
 
 @dataclass(frozen=True)
@@ -166,6 +230,9 @@ class ReduceRequest:
     # ordinals every member's combination leaves out
     combine: Optional[tuple[CombinedRun, ...]] = None
     combine_drop: tuple[int, ...] = ()
+    # the targets of each leaf grouped before the window means, the ids
+    # then being ``id_fields``, a leading run of the leaves' own
+    regroup: Optional[RegroupSpec] = None
 
     @property
     def methods(self) -> Methods:
@@ -184,19 +251,33 @@ class ReduceRequest:
         return any(c["name"] == SHARE_COLUMN for c in self.schema)
 
     @property
+    def has_parts(self) -> bool:
+        """Whether the leaves are a ratio's, with its numerator and
+        denominator. The reduce reads the denominator only to leave out
+        the rows where it sums to zero."""
+        from cil_regionalization.apply import DENOMINATOR_COLUMN
+
+        return any(c["name"] == DENOMINATOR_COLUMN for c in self.schema)
+
+    @property
+    def leaf_id_fields(self) -> tuple[str, ...]:
+        """The id fields the leaves hold, the request's own unless a
+        regroup groups them."""
+        return self.regroup.id_fields if self.regroup is not None else self.id_fields
+
+    @property
     def dimensions(self) -> list[str]:
         """The leaf's own columns besides the target ordinal, the ids,
-        the time, the value and the share. Those that are not sample
-        dimensions stay in the statistics."""
-        from cil_regionalization.apply import SHARE_COLUMN
-        from cil_regionalization.leaves import ORDINAL_COLUMN
+        the time, the value, the share and a ratio's two sums. Those that
+        are not sample dimensions stay in the statistics."""
+        from cil_regionalization.leaves import ORDINAL_COLUMN, VALUE_COLUMNS
 
         skipped = {
             ORDINAL_COLUMN,
             self.time_col,
             self.value_col,
-            SHARE_COLUMN,
-            *self.id_fields,
+            *VALUE_COLUMNS,
+            *self.leaf_id_fields,
         }
         return [c["name"] for c in self.schema if c["name"] not in skipped]
 
