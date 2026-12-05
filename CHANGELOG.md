@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- An extensive `regroup` measures a group none of whose targets has any basis by their weights, as `apply_weights` measures such a target, where its share was NaN, and `target_basis` gives each target's summed weights in a column 'weights'.
+  A basis frame made without `target_basis` needs a 'weights' column where an extensive group has no basis.
+- An intensive `regroup` refuses a group none of whose targets has any basis, where it gave NaN, since a target's share of the fallback basis is in neither the raw column nor the per-destination weights.
+  A run whose intensive regroup gave such a group NaN stops, and has to take that group from a run of the tree straight to its level.
 - New: a config with `[regroup]` takes a run's countries from its states' leaves, year by year, so a country's ratio is the sum of its numerators over the sum of its denominators.
 - A ratio's leaves keep its numerator and denominator after `weight_share`, and its rows whose denominator sums to zero, in leaf format version 4.
   Leaves written in leaf format version 3 are refused and have to be written again with stage `aggregate`.

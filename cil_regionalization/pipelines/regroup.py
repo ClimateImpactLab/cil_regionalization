@@ -62,7 +62,7 @@ from cil_regionalization.reduce import (
     RegroupSpec,
     get_backend,
 )
-from cil_regionalization.regroup import BASIS_COLUMN, target_basis
+from cil_regionalization.regroup import BASIS_COLUMN, WEIGHTS_COLUMN, target_basis
 from cil_regionalization.stats import _warn_if_unweighted_models, _window_label
 
 # why a regroup leaves a group out of a leaf, beside the run's own reasons
@@ -99,7 +99,9 @@ class RegroupPipelineConfig(_Strict):
     With ``[weights]``, the weights the run was aggregated with, a
     group's share is the basis behind its value over its whole basis. A
     target counted as zero still has its basis in that whole, as a run
-    aggregated to the groups counts it. Without ``[weights]``, the share
+    aggregated to the groups counts it. A group none of whose targets
+    has any basis is measured by their weights, as `apply_weights`
+    measures a target fed by the area fallback alone. Without ``[weights]``, the share
     is the smallest of its targets', which can only be lower. Other weights, by their hash, or another weight name are
     refused. ``[stats.warming_levels]`` is refused in this version, a
     limitation and not a rule. A regroup writes its statistics and their
@@ -200,9 +202,15 @@ def _leads(ids, k: int) -> np.ndarray:
     )
 
 
-def _basis(cfg: RegroupPipelineConfig, document: dict, targets) -> tuple:
+def _basis(
+    cfg: RegroupPipelineConfig, document: dict, targets, lead: np.ndarray
+) -> tuple:
     """Each target's basis by ordinal, from the weights the run was
-    aggregated with. Raises if ``[weights]`` names others."""
+    aggregated with. A group none of whose targets has any basis takes
+    their weights instead, the column 'weights' of `target_basis`, as
+    `apply_weights` measures a target fed by the area fallback alone, so
+    its share is that of a run aggregated to the groups. Raises if
+    ``[weights]`` names others."""
     aggregation = document["aggregation"]
     if cfg.weights.weight != aggregation["weight"]:
         raise ValueError(
@@ -216,19 +224,21 @@ def _basis(cfg: RegroupPipelineConfig, document: dict, targets) -> tuple:
             f"is not the one the run was aggregated with, by its hash"
         )
     frame = target_basis(artifact, cfg.weights.weight)
-    of = dict(
-        zip(
-            zip(*(frame[f].tolist() for f in targets.id_fields)),
-            frame[BASIS_COLUMN].tolist(),
-        )
-    )
+    ids_of = list(zip(*(frame[f].tolist() for f in targets.id_fields)))
+    of = dict(zip(ids_of, frame[BASIS_COLUMN].tolist()))
     absent = [ids for ids in targets.ids if ids not in of]
     if absent:
         raise ValueError(
             f"the weights artifact gives no basis for {len(absent)} of the "
             f"run's targets (first: {absent[0]})"
         )
-    return tuple(float(of[ids]) for ids in targets.ids), sha256
+    raw = np.array([float(of[ids]) for ids in targets.ids], dtype=np.float64)
+    without = np.bincount(lead, weights=raw, minlength=len(lead))[lead] == 0.0
+    if not without.any():
+        return tuple(raw.tolist()), sha256
+    weight = dict(zip(ids_of, frame[WEIGHTS_COLUMN].tolist()))
+    by_weight = np.array([float(weight[ids]) for ids in targets.ids], dtype=np.float64)
+    return tuple(np.where(without, by_weight, raw).tolist()), sha256
 
 
 def _plan(cfg: RegroupPipelineConfig) -> dict:
@@ -333,7 +343,9 @@ def _plan(cfg: RegroupPipelineConfig) -> dict:
         )
 
     basis, weights_sha256 = (
-        _basis(cfg, document, targets) if cfg.weights is not None else (None, None)
+        _basis(cfg, document, targets, lead)
+        if cfg.weights is not None
+        else (None, None)
     )
     if cfg.stats.time_reduction == "per_year":
         labels = [label for label, _, _ in windows]

@@ -131,9 +131,25 @@ def bytes_per_row(request: ReduceRequest) -> int:
     """The bytes a block is planned to take for each row it keeps,
     `BYTES_PER_ROW` and `BYTES_PER_DIMENSION` more for each dimension
     of the leaf and for its share, which is planned at a dimension's
-    allowance."""
-    columns = len(request.dimensions) + int(request.has_share)
+    allowance. A regroup also plans that allowance for each column it
+    holds for a row beyond what a plain reduce holds, which
+    `_regroup_columns` names."""
+    columns = (
+        len(request.dimensions) + int(request.has_share) + _regroup_columns(request)
+    )
     return BYTES_PER_ROW + BYTES_PER_DIMENSION * columns
+
+
+def _regroup_columns(request: ReduceRequest) -> int:
+    """The columns a regroup holds for each row it keeps beyond what a
+    plain reduce holds. A ratio's are its numerator and denominator as
+    read and the two sums `_regrouped` takes of them, and a total's the
+    sum of its value, and either holds the share behind its value. A
+    plain reduce reads a ratio's parts only while it leaves out the rows
+    with no denominator, and holds none of them after."""
+    if request.regroup is None:
+        return 0
+    return (4 if request.has_parts else 1) + 1
 
 
 def kept_share(request: ReduceRequest) -> float:
@@ -348,8 +364,14 @@ class PandasBlocks(ReduceBackend):
                 f"{plan['n_workers']} workers, "
                 f"{plan['per_worker_gb']:.3g} GB a worker"
             )
-            allowed = (["each dimension of a leaf"] if request.dimensions else []) + (
-                ["its share"] if request.has_share else []
+            allowed = (
+                (["each dimension of a leaf"] if request.dimensions else [])
+                + (["its share"] if request.has_share else [])
+                + (
+                    ["each column the regroup holds"]
+                    if request.regroup is not None
+                    else []
+                )
             )
             sized = (
                 f"  sized at {plan['row_bytes']} bytes a row, "

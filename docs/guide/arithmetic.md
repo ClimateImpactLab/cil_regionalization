@@ -27,6 +27,12 @@ as a death rate, by each state's population or crop area. It cannot take
 a ratio. Statistics are pooled after either way, and a country's share
 says how much of its basis its states cover.
 
+A country whose states have no population or crop area at all, as one
+fed by the area fallback alone, takes its share from their weights, as
+a run aggregated to countries does. An average over such a country is
+refused, since nothing says how large each state is, and a run
+aggregated straight to the countries can measure it.
+
 ## Sums of runs
 
 A [`[combine]`](../reference.md#the-combine-config) config adds or

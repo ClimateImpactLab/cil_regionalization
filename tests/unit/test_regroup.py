@@ -407,6 +407,38 @@ class TestAnIncomingShare:
         without = self._of(frame, "extensive").set_index(self.KEYS)
         assert without.loc[self.AT, SHARE_COLUMN] == 0.0
 
+    # A has no basis, as a country fed by the area fallback alone has
+    # none of the raster's. State 1 weighs 1 and state 2 weighs 3.
+    NO_BASIS = BASIS.assign(basis=[0.0, 0.0, 2.0], weights=[1.0, 3.0, 1.0])
+
+    def test_an_intensive_group_with_no_basis_is_refused(self):
+        """A target's share of the fallback basis is in neither its raw
+        column nor its per-destination weights, so nothing can weight
+        the mean. It went red with NaN."""
+        with pytest.raises(
+            ValueError,
+            match=r"intensive regroup cannot measure group \{'ISO': 'A'\}.*straight",
+        ):
+            self._of(self._shared(), "intensive", self.NO_BASIS)
+
+    @pytest.mark.parametrize("summation", ["fast", "exact"])
+    def test_an_extensive_group_with_no_basis_is_measured_by_its_weights(
+        self, summation
+    ):
+        """As `apply_weights` measures a target fed by the area fallback
+        alone. It went red with NaN."""
+        got = self._of(self._shared(), "extensive", self.NO_BASIS, summation)
+        got = got.set_index(self.KEYS)
+        assert got.loc[self.AT, SHARE_COLUMN] == (1.0 * 0.5 + 3.0 * 1.0) / 4.0
+        assert (got.drop(index=[self.AT])[SHARE_COLUMN] == 1.0).all()
+
+    def test_a_group_with_no_basis_and_no_weights_is_refused(self):
+        """A basis frame made without `target_basis` may lack them. It
+        went red with NaN."""
+        basis = BASIS.assign(basis=[0.0, 0.0, 2.0])
+        with pytest.raises(ValueError, match="'ISO': 'A'.*no 'weights' column"):
+            self._of(self._shared(), "extensive", basis)
+
     @pytest.mark.parametrize("summation", ["fast", "exact"])
     def test_an_extensive_one_with_a_basis_and_no_share_writes_none(self, summation):
         """Its NaN says a group is short of a target. It went red with
@@ -455,11 +487,26 @@ class TestTargetBasis:
             }
         )
         got = target_basis(self._artifact(frame), "croparea")
-        assert got.to_dict("records") == [
+        assert got[["ISO", "ID_1", "basis"]].to_dict("records") == [
             {"ISO": "A", "ID_1": 1, "basis": 5.0},
             {"ISO": "A", "ID_1": 2, "basis": 0.0},
             {"ISO": "B", "ID_1": 1, "basis": 4.0},
         ]
+
+    def test_it_gives_each_target_its_weights_summed(self):
+        """What a group with no basis is measured by. It went red with
+        no such column."""
+        frame = pd.DataFrame(
+            {
+                "ISO": ["A", "A", "A", "B"],
+                "ID_1": [1, 1, 2, 1],
+                "hierid": ["r1", "r2", "r3", "r4"],
+                "croparea_raw": [0.0, 0.0, np.nan, 4.0],
+                "cropareawt": [0.25, 0.5, np.nan, 1.0],
+            }
+        )
+        got = target_basis(self._artifact(frame), "croparea")
+        assert got["weights"].tolist() == [0.75, 0.0, 1.0]
 
     def test_an_artifact_without_the_raw_column_is_refused(self):
         frame = pd.DataFrame(

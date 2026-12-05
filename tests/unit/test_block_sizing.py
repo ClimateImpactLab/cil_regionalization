@@ -15,13 +15,23 @@ from cil_regionalization.reduce.base import (
     ReduceRequest,
     RegroupSpec,
 )
-from cil_regionalization.reduce.pandas_blocks import PandasBlocks, fixed_blocks
+from cil_regionalization.apply import DENOMINATOR_COLUMN, NUMERATOR_COLUMN
+from cil_regionalization.reduce.pandas_blocks import (
+    BYTES_PER_DIMENSION,
+    BYTES_PER_ROW,
+    PandasBlocks,
+    bytes_per_row,
+    fixed_blocks,
+)
 
 
-def _request(rows_per_group, *, leaves=(), regroup=None, targets_per_group=128):
+def _request(
+    rows_per_group, *, leaves=(), regroup=None, targets_per_group=128, parts=False
+):
     """A real request, so a plan that reads another of its fields finds
     it. Its leaves are of the current format with no dimension of their
-    own, and none is listed unless given."""
+    own, and none is listed unless given. With ``parts`` they are a
+    ratio's, with its numerator and denominator."""
     return ReduceRequest(
         leaves_root="",
         leaves=leaves,
@@ -29,7 +39,9 @@ def _request(rows_per_group, *, leaves=(), regroup=None, targets_per_group=128):
         targets_file="",
         rows_per_group=tuple(rows_per_group),
         schema=tuple(
-            {"name": name} for name in (ORDINAL_COLUMN, "year", "value", SHARE_COLUMN)
+            {"name": name}
+            for name in (ORDINAL_COLUMN, "year", "value", SHARE_COLUMN)
+            + ((NUMERATOR_COLUMN, DENOMINATOR_COLUMN) if parts else ())
         ),
         id_fields=(),
         level_names=(),
@@ -82,7 +94,7 @@ class TestRegroupBlocks:
     )
 
     def _request(self, rows_per_group):
-        """One leaf keeping every row, so a row kept is 280 bytes."""
+        """One leaf keeping every row, each planned at `bytes_per_row`."""
         leaf = LeafRequest(
             file="leaf.parquet",
             levels=("a",),
@@ -104,16 +116,50 @@ class TestRegroupBlocks:
     def test_a_block_sized_from_memory_never_splits_a_group(self):
         """A budget of two row groups. It went red with (0, 2) and
         (2, 3)."""
+        request = self._request([10, 10, 10])
         plan = PandasBlocks(
-            PandasReduceOptions(memory_gb=2 * 10 * 280 / 1e9, n_workers=1)
-        )._plan(self._request([10, 10, 10]))
+            PandasReduceOptions(
+                memory_gb=2 * 10 * bytes_per_row(request) / 1e9, n_workers=1
+            )
+        )._plan(request)
         assert plan["blocks"] == [(0, 1), (1, 3)]
 
     def test_a_budget_under_the_row_groups_of_one_group_is_refused(self):
+        request = self._request([10, 10, 10])
         with pytest.raises(ValueError, match="splits no group of targets needs"):
             PandasBlocks(
-                PandasReduceOptions(memory_gb=10 * 280 / 1e9, n_workers=1)
-            )._plan(self._request([10, 10, 10]))
+                PandasReduceOptions(
+                    memory_gb=10 * bytes_per_row(request) / 1e9, n_workers=1
+                )
+            )._plan(request)
+
+
+class TestRegroupRowBytes:
+    """A regroup holds for each row it keeps, beyond what a plain reduce
+    holds, a ratio's two parts as read, the sums it groups and the share
+    behind them, each planned at a dimension's allowance. They went red
+    with a regroup planned as a plain reduce."""
+
+    @staticmethod
+    def _spec(kind):
+        return RegroupSpec(
+            kind=kind, id_fields=("iso", "adm1"), lead=(0, 0), counted=(True, True)
+        )
+
+    def test_a_plain_reduce_is_planned_as_it_was(self):
+        """The same for a ratio's leaves, whose two parts it reads only
+        while it leaves out the rows with no denominator."""
+        for parts in (False, True):
+            got = bytes_per_row(_request([10], parts=parts))
+            assert got == BYTES_PER_ROW + BYTES_PER_DIMENSION
+
+    def test_a_ratio_regroup_plans_its_parts_their_sums_and_its_share(self):
+        got = bytes_per_row(_request([10], parts=True, regroup=self._spec("ratio")))
+        assert got == BYTES_PER_ROW + 6 * BYTES_PER_DIMENSION
+
+    def test_a_total_regroup_plans_its_sum_and_its_share(self):
+        got = bytes_per_row(_request([10], regroup=self._spec("extensive")))
+        assert got == BYTES_PER_ROW + 3 * BYTES_PER_DIMENSION
 
 
 class TestGrowth:

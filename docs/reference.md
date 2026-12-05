@@ -719,11 +719,17 @@ by year, since its window means do not add.
 With a basis it is the sum over the targets with a value of each
 one's basis times its own share, the column ``reduced`` carries or
 else 1, over the group's whole basis. It is exactly 1 where every
-target has a value and rests on all of itself, and NaN where the
-group's basis is zero. An extensive regroup without a basis takes
-the smallest of its targets' shares instead, a target with no value
-counting 0, which is conservative, since one small target at a low
-share then brings down a group nearly all of whose basis is whole.
+target has a value and rests on all of itself. An extensive group
+none of whose targets has any basis is measured by their weights,
+the column 'weights' of `target_basis`, as `apply_weights` measures
+a target fed by the area fallback alone. An intensive regroup
+refuses such a group, since a target's share of the fallback basis
+is in neither the raw column nor the per-destination weights, and a
+run of the tree straight to the level of the groups can measure it.
+An extensive regroup without a basis takes the smallest of its
+targets' shares instead, a target with no value counting 0, which is
+conservative, since one small target at a low share then brings down
+a group nearly all of whose basis is whole.
 An extensive regroup writes the column only where ``reduced``
 carries one, since its NaN already says a group is short of a
 target. `pooled_statistics` carries the smallest of a statistic's
@@ -732,8 +738,9 @@ lies in one group, as each lies in one country.
 
 ``summation`` is "fast" or "exact", as for the statistics. Raises if
 ``by`` is not among ``id_fields``, if ``basis`` is left out for
-"intensive", if a row's target has no basis, or if ``reduced`` holds
-statistics.
+"intensive", if a row's target has no basis, if a group has no basis
+and the regroup is intensive or ``basis`` has no weights for it, or
+if ``reduced`` holds statistics.
 
 ### `target_basis`
 
@@ -743,8 +750,10 @@ target_basis(artifact: WeightsArtifact, weight: str) -> pd.DataFrame
 
 Each target's weight basis, the sum of the raw column of
 ``weight`` over its rows, its population or its crop area, as the id
-fields and a column 'basis'. A row with no basis counts as none.
-Raises if the artifact has no raw column for the weight.
+fields and a column 'basis', and the sum of its weights in a column
+'weights', which an extensive group none of whose targets has any
+basis is measured by. A row with no basis or no weight counts as
+none. Raises if the weights have no raw column of ``weight``.
 
 ### `combine`
 
@@ -2007,7 +2016,9 @@ leaf is left out of it as "zero denominator".
 With ``[weights]``, the weights the run was aggregated with, a
 group's share is the basis behind its value over its whole basis. A
 target counted as zero still has its basis in that whole, as a run
-aggregated to the groups counts it. Without ``[weights]``, the share
+aggregated to the groups counts it. A group none of whose targets
+has any basis is measured by their weights, as `apply_weights`
+measures a target fed by the area fallback alone. Without ``[weights]``, the share
 is the smallest of its targets', which can only be lower. Other weights, by their hash, or another weight name are
 refused. ``[stats.warming_levels]`` is refused in this version, a
 limitation and not a rule. A regroup writes its statistics and their

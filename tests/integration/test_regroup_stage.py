@@ -247,6 +247,30 @@ class TestAgainstACountryRun:
         b = got[got["iso"] == "B"]["weight_share"].unique().tolist()
         assert b == [0.75]
 
+    @pytest.mark.parametrize("kind", ["ratio", "extensive"])
+    def test_a_country_with_no_basis_is_measured_by_its_weights(self, setup, kind):
+        """As `apply_weights` measures a target fed by the area fallback
+        alone, which has none of the raster's basis. A is whole and B
+        rests on 3 of its 4 units by weight. It went red with NaN for
+        both."""
+        for name in ("states", "countries"):
+            path = setup[name] / "weights.parquet"
+            frame = pd.read_parquet(path)
+            frame.loc[frame["iso"].isin(["A", "B"]), "area_raw"] = 0.0
+            frame.to_parquet(path, index=False)
+        states, tree = _aggregate(setup, kind)
+        got = _regroup(
+            _regroup_cfg(
+                states,
+                setup["root"] / "regrouped",
+                weights={"dir": str(setup["states"]), "weight": "area"},
+            )
+        ).stats
+        want = _direct(setup, kind, tree)
+        pd.testing.assert_frame_equal(got, want, check_exact=True)
+        shares = got.groupby("iso")["weight_share"].unique()
+        assert shares.to_dict() == {"A": [1.0], "B": [0.75], "C": [1.0]}
+
     def test_without_a_basis_a_share_is_the_smallest_of_its_states(self, setup):
         states, _ = _aggregate(setup, "ratio")
         got = _regroup(_regroup_cfg(states, setup["root"] / "regrouped")).stats
