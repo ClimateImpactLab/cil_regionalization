@@ -28,7 +28,8 @@ _SHOWN = 10
 
 class JoinReduce(_Strict):
     """A reduction of a join's table over the columns ``over``, which are
-    gone from it after, by ``by``. Only "max" is built."""
+    gone from it after, by ``by``. Only "max" is built. A NaN among the
+    rows reduced leaves their value NaN."""
 
     over: list[str] = Field(min_length=1)
     by: Literal["max"]
@@ -37,11 +38,24 @@ class JoinReduce(_Strict):
 class JoinConfig(_Strict):
     """One table joined onto each leaf's rows as the column ``name``.
     ``keys`` maps each key column of the table to a dimension of the
-    run, and ``fixed`` holds a key column of the table at one value.
-    ``at`` has no default and only "source" is built, where a row is a
-    source region in a year. A run row with no table row, or with a NaN
-    value, is refused under ``on_missing = "error"`` and becomes NaN
-    under "nan"."""
+    run, which is a leaf column, a tree level or the column of an
+    earlier join. Joins compose, so a table of region to country adds a
+    column that only a later join keys on. ``fixed`` holds a key column
+    of the table at one value. ``at`` has no default. At "file" a join
+    is made on each file before the histclim difference and is gone
+    after it. At "source" it is made on the difference before the
+    weights, where a row is a source region in a year. "target" is not
+    built yet.
+
+    A run row with no table row, or with a NaN value, is refused under
+    ``on_missing = "error"`` and becomes NaN under "nan". Without weights
+    the regions are known only in the leaves, so each leaf refuses its
+    own. Before any leaf is read a table is refused if it holds
+    statistics, if a key repeats, if a value a use computes with is not
+    a number, if a key column holds another kind of value than its
+    dimension, or if a key column matches none of the run's values.
+    ``path`` is a local file. The manifest records each table by its
+    hash, with the values that match nothing and the rows it lacked."""
 
     name: str = Field(min_length=1)
     path: str = Field(min_length=1)

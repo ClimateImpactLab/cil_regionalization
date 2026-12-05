@@ -546,7 +546,9 @@ def apply_weights(
     duplicated on (source keys + dimensions) would double count and raise.
 
     ``data_version`` states the geometry version the data was built
-    against and is compared to the artifact's recorded source version.
+    against, and one that is not the source version of the weights is
+    refused before anything is computed. So is a ``kind`` that does not
+    match the normalization of the weights.
     ``group_col`` optionally names a data column to run the mass balance
     per group (typically the country) as well as globally.
     ``restrict_to_sources`` limits the weight frame to an explicit source
@@ -561,7 +563,9 @@ def apply_weights(
     target with no basis at all, fed by the area fallback alone, is
     measured by its weights. ``AppliedResult.targets`` lists the targets
     the weights have that are not in the output, with the reason, and
-    the partial ones. A sum over no value is NaN, not zero. A ratio's
+    the partial ones. "no weight" is a target none of whose pieces has a
+    weight, and "no data" one whose weighted source units are none of
+    them in the data. A sum over no value is NaN, not zero. A ratio's
     numerator and denominator are summed over the same sources, those
     with both, so a source missing either side is left out of both and
     shows in ``weight_share``. A row whose denominator sums to zero has

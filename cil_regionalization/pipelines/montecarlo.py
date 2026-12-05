@@ -201,7 +201,10 @@ class TreeConfig(_Strict):
     value for each level, and ``"*"`` stands for every value of its
     level. ``subtract_filename`` names a sibling file whose values are
     taken off the leaf's, row for row. A declared leaf that is not on
-    disk fails the run before any work.
+    disk fails the run before any work. A reduce may take fewer leaves
+    than were aggregated, with a narrower ``expect`` or a longer
+    ``exclude``, and its statistics then hold ``n_members`` whatever the
+    config asks.
     """
 
     root: str = Field(min_length=1)
@@ -252,7 +255,9 @@ class DataConfig(_Strict):
     region dimension. The reader turns it into the source key column of
     the weights artifact, or into ``region_col`` in a run without
     weights. Every other dimension passes through as a parquet column
-    would.
+    would. A leaf or histclim file that holds statistics is refused by
+    its name, and a NetCDF file's dimensions and coordinates count as
+    its columns.
     """
 
     # Inferring the format from the extension invites a mismatch between
@@ -327,6 +332,19 @@ class WarmingLevelsConfig(_Strict):
     that join, "declared" for every member the tree declares, or a table
     of member columns to the values that join. A member of the tree
     that does not join is pooled at no level, and the record lists it.
+
+    A leaf is pooled under the level its member has in a period, and
+    left out of the periods where it has none. The statistics gain a
+    ``warming_level`` column beside ``window``, and their counts add
+    ``n_bin_members``, the series of the table behind a statistic. A
+    level nobody reaches in a period has no row, and the manifest gives
+    it a zero. Statistics come from the leaf files under every stage.
+    "per_year" is refused, and so are ``stats.windows`` and
+    ``stats.model_weights``, since members at a level count equally. A
+    member of the tree with no row in the table is refused before any
+    leaf is read, and so is a leaf without a year of an impact span, as
+    a row or as a value. The manifest holds the whole record under
+    ``warming_levels``.
     """
 
     gmst: str = Field(min_length=1)
@@ -395,9 +413,29 @@ class WarmingLevelsConfig(_Strict):
 class StatsConfig(_Strict):
     """Statistics stage.
 
+    ``time_reduction`` has no default. "window_mean" averages each
+    member's years in a window first. "pooled" takes every year of a
+    member inside a window as a member of the sample, so a model weight
+    applies to each year and ``summation`` acts on the pooled mean
+    alone. A year inside two windows is pooled in both, and the counts
+    add ``n_sample``, the member-years behind a statistic. "per_year"
+    keeps each year from the first to the last of ``years``, which takes
+    the place of ``windows``, and the file has a ``year`` column in place
+    of ``window``. A year a member lacks there leaves it out of that
+    year's statistics. Pooled years and years kept always reduce from
+    the leaf files, so they need ``output.write_leaves`` and a
+    ``[reduce.pandas]`` budget before a leaf is read, and refuse
+    ``output.write_reduced`` and a run without ``[weights]``.
+
     Under stage ``all`` with "window_mean" each leaf is reduced to its
     window means as it is aggregated, so other ``windows`` take a new
-    run, or a run of the reduce stage over leaves that were kept.
+    run, or a run of the reduce stage over leaves that were kept. A
+    reduce may change any key here. Under "fast" the last bits of a
+    mean follow the order the workers finish in. ``model_weight_names``
+    declares the table row of each model whose name is not its row's,
+    and the manifest keeps the rows used as ``model_weights_record``,
+    beside ``time_reduction``, ``quantile_method``, ``summation`` and
+    what the ``plain_median`` column means.
     """
 
     sample_dims: list[str] = Field(min_length=1)
@@ -620,7 +658,22 @@ class PipelineOutputConfig(_Strict):
     ``leaves/``. It is off unless asked for, because the leaves take far
     more disk than the statistics. ``leaves_stem`` names the leaves
     manifest, and is ``stem`` unless set, so a product with other
-    windows can take its own stem and reduce the leaves of another."""
+    windows can take its own stem and reduce the leaves of another.
+
+    A leaf is a parquet file at
+    ``leaves/<level values>/<name>.aggregated.parquet``, with
+    ``target_ordinal``, the id fields, its own dimensions, the value and
+    ``weight_share``. Its rows are sorted by target and cut into row
+    groups of the same targets in every leaf, so a range of targets is
+    read from every leaf without the rest. ``leaves/targets.<hash>.parquet``
+    gives the ids of each ordinal in their own type, so an integer 1 and
+    a string "1" are different targets. A leaf's own dimension has to be
+    an integer, a float, a boolean or a plain string. Its footer names
+    what made it, and paths are recorded and never compared. The leaves
+    manifest is written with ``"complete": false`` before the first leaf
+    and again when every leaf has succeeded. A run that would write a
+    leaf another stem's manifest lists is refused, and ``write_reduced``
+    is refused under stage ``reduce``."""
 
     dir: str = Field(min_length=1)
     write_leaves: bool = False
@@ -641,7 +694,8 @@ class RunConfig(_Strict):
 class MonteCarloPipelineConfig(_Strict):
     """The config of a pipeline run. Without ``weights`` the run is a
     passthrough, with statistics per source region and no spatial
-    aggregation."""
+    aggregation. A config that needs an extra the environment lacks is
+    refused before the tree is walked, by the dry run as well."""
 
     weights: Optional[WeightsRef] = None
     tree: TreeConfig

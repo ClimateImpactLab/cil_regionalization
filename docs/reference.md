@@ -3,7 +3,8 @@
 Written by `docs/make_reference.py` from the package itself. Do not
 edit it by hand. The names below are what `import cil_regionalization
 as cilreg` gives. Anything else in the package is internal and may
-change.
+change. What each step does to a quantity, and why the steps run in
+their order, is in the [guide](guide/index.md).
 
 - [Published weights](#published-weights)
 - [Statistics over the members](#statistics-over-the-members)
@@ -39,8 +40,10 @@ ready for `apply_weights`, verified and cached.
 id or DOI, the registry is not read, ``name`` only labels the cache
 entry, and ``parquet`` and ``manifest`` name the record's files.
 ``refresh`` downloads again even when a verified cached copy exists.
-Raises if ``name`` is in no registry, if a cached copy fails its
-check, or if a download fails either checksum.
+The cache is ``cil_regionalization`` under ``$XDG_CACHE_HOME`` or
+``~/.cache``, unless ``cache_dir`` or ``CIL_REGIONALIZATION_CACHE``
+names another. Raises if ``name`` is in no registry, if a cached
+copy fails its check, or if a download fails either checksum.
 
 ### `list_cached`
 
@@ -197,7 +200,9 @@ so drop them beforehand if they should not appear in the output. Rows
 duplicated on (source keys + dimensions) would double count and raise.
 
 ``data_version`` states the geometry version the data was built
-against and is compared to the artifact's recorded source version.
+against, and one that is not the source version of the weights is
+refused before anything is computed. So is a ``kind`` that does not
+match the normalization of the weights.
 ``group_col`` optionally names a data column to run the mass balance
 per group (typically the country) as well as globally.
 ``restrict_to_sources`` limits the weight frame to an explicit source
@@ -212,7 +217,9 @@ a unit with no crop area takes nothing from a target's share, and a
 target with no basis at all, fed by the area fallback alone, is
 measured by its weights. ``AppliedResult.targets`` lists the targets
 the weights have that are not in the output, with the reason, and
-the partial ones. A sum over no value is NaN, not zero. A ratio's
+the partial ones. "no weight" is a target none of whose pieces has a
+weight, and "no data" one whose weighted source units are none of
+them in the data. A sum over no value is NaN, not zero. A ratio's
 numerator and denominator are summed over the same sources, those
 with both, so a source missing either side is left out of both and
 shows in ``weight_share``. A row whose denominator sums to zero has
@@ -548,7 +555,8 @@ of the members behind it, those 'n_members' counts, since a
 statistic is only as good as its weakest draw. A mean of the shares
 would hide a member that rests on little of its target, and the
 smallest lets a reader drop any cell below a threshold. A pipeline
-run's statistics carry their shares by this rule, on every route.
+run's statistics take their shares by this rule, on every route. A
+statistic no member is behind has no share.
 
 ### `mixture_quantile`
 
@@ -588,8 +596,8 @@ the bytes the rows were parsed from. ``table_names`` declares the
 row of each member whose name is not that of its row, member name to
 table name, and is checked where a member takes its row. The
 published SMME tables need it until they carry the members' names.
-Raises if a name is in the table twice, or if two members are
-declared to one row.
+Nothing reads a name to decide what it means. Raises if a name is in
+the table twice, or if two members are declared to one row.
 
 ### `fetch_model_weights`
 
@@ -674,7 +682,8 @@ The manifest entry of a run, given the member of each leaf
 that was pooled. Its 'members' holds each member with its table
 row, its weight and its number of leaves, and 'unmatched_rows'
 the weight of every row no member took, so the two together
-cover the whole table. 'table_names' are the rows declared, and
+cover the whole table, beside the file's path and hash.
+'table_names' are the rows declared, and
 'table_names_unused' those declared for a member the run does
 not have. Raises as `check` does.
 
@@ -715,7 +724,8 @@ share then brings down a group nearly all of whose basis is whole.
 An extensive regroup writes the column only where ``reduced``
 carries one, since its NaN already says a group is short of a
 target. `pooled_statistics` carries the smallest of a statistic's
-members into it.
+members into it. A regroup is exact only where every impact region
+lies in one group, as each lies in one country.
 
 ``summation`` is "fast" or "exact", as for the statistics. Raises if
 ``by`` is not among ``id_fields``, if ``basis`` is left out for
@@ -1370,7 +1380,8 @@ Can be left out.
 
 The config of a pipeline run. Without ``weights`` the run is a
 passthrough, with statistics per source region and no spatial
-aggregation.
+aggregation. A config that needs an extra the environment lacks is
+refused before the tree is walked, by the dry run as well.
 
 ### `[weights]`
 
@@ -1398,7 +1409,10 @@ combination of them, each at ``root/<v1>/.../<vN>/filename``.
 value for each level, and ``"*"`` stands for every value of its
 level. ``subtract_filename`` names a sibling file whose values are
 taken off the leaf's, row for row. A declared leaf that is not on
-disk fails the run before any work.
+disk fails the run before any work. A reduce may take fewer leaves
+than were aggregated, with a narrower ``expect`` or a longer
+``exclude``, and its statistics then hold ``n_members`` whatever the
+config asks.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1421,7 +1435,9 @@ For ``netcdf`` leaves, which need the ``[netcdf]`` extra,
 region dimension. The reader turns it into the source key column of
 the weights artifact, or into ``region_col`` in a run without
 weights. Every other dimension passes through as a parquet column
-would.
+would. A leaf or histclim file that holds statistics is refused by
+its name, and a NetCDF file's dimensions and coordinates count as
+its columns.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1441,9 +1457,29 @@ Required.
 
 Statistics stage.
 
+``time_reduction`` has no default. "window_mean" averages each
+member's years in a window first. "pooled" takes every year of a
+member inside a window as a member of the sample, so a model weight
+applies to each year and ``summation`` acts on the pooled mean
+alone. A year inside two windows is pooled in both, and the counts
+add ``n_sample``, the member-years behind a statistic. "per_year"
+keeps each year from the first to the last of ``years``, which takes
+the place of ``windows``, and the file has a ``year`` column in place
+of ``window``. A year a member lacks there leaves it out of that
+year's statistics. Pooled years and years kept always reduce from
+the leaf files, so they need ``output.write_leaves`` and a
+``[reduce.pandas]`` budget before a leaf is read, and refuse
+``output.write_reduced`` and a run without ``[weights]``.
+
 Under stage ``all`` with "window_mean" each leaf is reduced to its
 window means as it is aggregated, so other ``windows`` take a new
-run, or a run of the reduce stage over leaves that were kept.
+run, or a run of the reduce stage over leaves that were kept. A
+reduce may change any key here. Under "fast" the last bits of a
+mean follow the order the workers finish in. ``model_weight_names``
+declares the table row of each model whose name is not its row's,
+and the manifest keeps the rows used as ``model_weights_record``,
+beside ``time_reduction``, ``quantile_method``, ``summation`` and
+what the ``plain_median`` column means.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1477,6 +1513,19 @@ smoothed, and "unknown" is an answer. ``join`` names the members
 that join, "declared" for every member the tree declares, or a table
 of member columns to the values that join. A member of the tree
 that does not join is pooled at no level, and the record lists it.
+
+A leaf is pooled under the level its member has in a period, and
+left out of the periods where it has none. The statistics gain a
+``warming_level`` column beside ``window``, and their counts add
+``n_bin_members``, the series of the table behind a statistic. A
+level nobody reaches in a period has no row, and the manifest gives
+it a zero. Statistics come from the leaf files under every stage.
+"per_year" is refused, and so are ``stats.windows`` and
+``stats.model_weights``, since members at a level count equally. A
+member of the tree with no row in the table is refused before any
+leaf is read, and so is a leaf without a year of an impact span, as
+a row or as a value. The manifest holds the whole record under
+``warming_levels``.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1519,6 +1568,21 @@ target, window and sample member, which `regroup` works on.
 more disk than the statistics. ``leaves_stem`` names the leaves
 manifest, and is ``stem`` unless set, so a product with other
 windows can take its own stem and reduce the leaves of another.
+
+A leaf is a parquet file at
+``leaves/<level values>/<name>.aggregated.parquet``, with
+``target_ordinal``, the id fields, its own dimensions, the value and
+``weight_share``. Its rows are sorted by target and cut into row
+groups of the same targets in every leaf, so a range of targets is
+read from every leaf without the rest. ``leaves/targets.<hash>.parquet``
+gives the ids of each ordinal in their own type, so an integer 1 and
+a string "1" are different targets. A leaf's own dimension has to be
+an integer, a float, a boolean or a plain string. Its footer names
+what made it, and paths are recorded and never compared. The leaves
+manifest is written with ``"complete": false`` before the first leaf
+and again when every leaf has succeeded. A run that would write a
+leaf another stem's manifest lists is refused, and ``write_reduced``
+is refused under stage ``reduce``.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1582,6 +1646,18 @@ its workers may hold together, which the blocks are sized from, and
 needed and neither has a default. ``n_workers`` defaults to
 ``run.n_workers``.
 
+Blocks are sized from a planned number of bytes for each row kept,
+and ``--dry-run`` prints them. The first block is measured, and the
+manifest records the plan and the measurement under
+``reduce.block_size``. On Linux a first block large enough to judge
+that takes more than a quarter over its plan stops the run, with
+nothing written. On macOS it is recorded and not judged. A declared
+``targets_per_block`` is a whole number of the leaves' row groups,
+warns, and is recorded and not judged. A budget too small for one
+row group is found after the leaves are written, and a reduce then
+takes them with a larger one. The statistics have the same bits
+whatever the number of workers.
+
 | key | type | default |
 | --- | --- | --- |
 | `memory_gb` | float, above 0 | not set |
@@ -1594,11 +1670,24 @@ A list of tables, each with these keys.
 
 One table joined onto each leaf's rows as the column ``name``.
 ``keys`` maps each key column of the table to a dimension of the
-run, and ``fixed`` holds a key column of the table at one value.
-``at`` has no default and only "source" is built, where a row is a
-source region in a year. A run row with no table row, or with a NaN
-value, is refused under ``on_missing = "error"`` and becomes NaN
-under "nan".
+run, which is a leaf column, a tree level or the column of an
+earlier join. Joins compose, so a table of region to country adds a
+column that only a later join keys on. ``fixed`` holds a key column
+of the table at one value. ``at`` has no default. At "file" a join
+is made on each file before the histclim difference and is gone
+after it. At "source" it is made on the difference before the
+weights, where a row is a source region in a year. "target" is not
+built yet.
+
+A run row with no table row, or with a NaN value, is refused under
+``on_missing = "error"`` and becomes NaN under "nan". Without weights
+the regions are known only in the leaves, so each leaf refuses its
+own. Before any leaf is read a table is refused if it holds
+statistics, if a key repeats, if a value a use computes with is not
+a number, if a key column holds another kind of value than its
+dimension, or if a key column matches none of the run's values.
+``path`` is a local file. The manifest records each table by its
+hash, with the values that match nothing and the rows it lacked.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1616,7 +1705,8 @@ under "nan".
 Can be left out.
 
 A reduction of a join's table over the columns ``over``, which are
-gone from it after, by ``by``. Only "max" is built.
+gone from it after, by ``by``. Only "max" is built. A NaN among the
+rows reduced leaves their value NaN.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1628,10 +1718,17 @@ gone from it after, by ``by``. Only "max" is built.
 A list of tables, each with these keys.
 
 One step of the per-cell transform, on the value column. ``op`` and
-``at`` have no default. "exp" takes no operand, "add", "multiply" and
-"min" take a joined column ``by`` or a ``constant``, "divide" takes
-``by``, and "recentre" takes the ``window`` of years whose mean it
-subtracts.
+``at`` have no default, and steps run in the order listed. At "file"
+a step acts on a leaf and on its histclim sibling apart, before the
+difference. At "source" it acts on the difference, before the
+weights. "exp" takes no operand. "add", "multiply" and "min" take a
+joined column ``by`` or a ``constant``. "divide" takes ``by`` and runs
+only at "source" in a run without weights, since a run with weights
+divides totals with ``kind = "ratio"``. "recentre" subtracts the mean
+over its ``window`` of years, which every group of a leaf has to hold
+in full. A step that names an operand its op does not take is
+refused, and a step reads only a join made at its own point. The
+manifest records the steps and the cells each "min" bounded.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1651,6 +1748,17 @@ statistics of the combined members, whatever the runs' own were.
 and not a rule, since members windowed by their warming levels have
 no tested path through a combination.
 
+The runs have to share their tree levels, their target table and
+their leaf columns. A member is the leaves of the runs with the same
+level values, and pairing them so is assumed and not checked, which
+the manifest says in words. A target an extensive run leaves out for
+"no weight" counts as zero in it, and one a run leaves out for
+another reason is left out as "left out of an input". A run that
+lacks a row another has inside a window is refused. A combination
+writes its statistics and their manifest and nothing else, and the
+manifest records each input by the hash of its leaves manifest, with
+its sign and its kind. `combine` is the same arithmetic on frames.
+
 ### `[combine]`
 
 Required.
@@ -1669,8 +1777,9 @@ members every run has and records the others.
 
 A list of tables, each with these keys.
 
-A run to combine, by the leaves manifest its aggregation wrote.
-``name`` is how the records and refusals call it.
+A run to combine, by the leaves manifest its aggregation wrote,
+never by a statistics file. ``name`` is how the records and refusals
+call it.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1683,9 +1792,29 @@ Required.
 
 Statistics stage.
 
+``time_reduction`` has no default. "window_mean" averages each
+member's years in a window first. "pooled" takes every year of a
+member inside a window as a member of the sample, so a model weight
+applies to each year and ``summation`` acts on the pooled mean
+alone. A year inside two windows is pooled in both, and the counts
+add ``n_sample``, the member-years behind a statistic. "per_year"
+keeps each year from the first to the last of ``years``, which takes
+the place of ``windows``, and the file has a ``year`` column in place
+of ``window``. A year a member lacks there leaves it out of that
+year's statistics. Pooled years and years kept always reduce from
+the leaf files, so they need ``output.write_leaves`` and a
+``[reduce.pandas]`` budget before a leaf is read, and refuse
+``output.write_reduced`` and a run without ``[weights]``.
+
 Under stage ``all`` with "window_mean" each leaf is reduced to its
 window means as it is aggregated, so other ``windows`` take a new
-run, or a run of the reduce stage over leaves that were kept.
+run, or a run of the reduce stage over leaves that were kept. A
+reduce may change any key here. Under "fast" the last bits of a
+mean follow the order the workers finish in. ``model_weight_names``
+declares the table row of each model whose name is not its row's,
+and the manifest keeps the rows used as ``model_weights_record``,
+beside ``time_reduction``, ``quantile_method``, ``summation`` and
+what the ``plain_median`` column means.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1719,6 +1848,19 @@ smoothed, and "unknown" is an answer. ``join`` names the members
 that join, "declared" for every member the tree declares, or a table
 of member columns to the values that join. A member of the tree
 that does not join is pooled at no level, and the record lists it.
+
+A leaf is pooled under the level its member has in a period, and
+left out of the periods where it has none. The statistics gain a
+``warming_level`` column beside ``window``, and their counts add
+``n_bin_members``, the series of the table behind a statistic. A
+level nobody reaches in a period has no row, and the manifest gives
+it a zero. Statistics come from the leaf files under every stage.
+"per_year" is refused, and so are ``stats.windows`` and
+``stats.model_weights``, since members at a level count equally. A
+member of the tree with no row in the table is refused before any
+leaf is read, and so is a leaf without a year of an impact span, as
+a row or as a value. The manifest holds the whole record under
+``warming_levels``.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1762,6 +1904,21 @@ more disk than the statistics. ``leaves_stem`` names the leaves
 manifest, and is ``stem`` unless set, so a product with other
 windows can take its own stem and reduce the leaves of another.
 
+A leaf is a parquet file at
+``leaves/<level values>/<name>.aggregated.parquet``, with
+``target_ordinal``, the id fields, its own dimensions, the value and
+``weight_share``. Its rows are sorted by target and cut into row
+groups of the same targets in every leaf, so a range of targets is
+read from every leaf without the rest. ``leaves/targets.<hash>.parquet``
+gives the ids of each ordinal in their own type, so an integer 1 and
+a string "1" are different targets. A leaf's own dimension has to be
+an integer, a float, a boolean or a plain string. Its footer names
+what made it, and paths are recorded and never compared. The leaves
+manifest is written with ``"complete": false`` before the first leaf
+and again when every leaf has succeeded. A run that would write a
+leaf another stem's manifest lists is refused, and ``write_reduced``
+is refused under stage ``reduce``.
+
 | key | type | default |
 | --- | --- | --- |
 | `dir` | str, not empty | required |
@@ -1787,6 +1944,18 @@ its workers may hold together, which the blocks are sized from, and
 ``targets_per_block`` declares their size instead. One of the two is
 needed and neither has a default. ``n_workers`` defaults to
 ``run.n_workers``.
+
+Blocks are sized from a planned number of bytes for each row kept,
+and ``--dry-run`` prints them. The first block is measured, and the
+manifest records the plan and the measurement under
+``reduce.block_size``. On Linux a first block large enough to judge
+that takes more than a quarter over its plan stops the run, with
+nothing written. On macOS it is recorded and not judged. A declared
+``targets_per_block`` is a whole number of the leaves' row groups,
+warns, and is recorded and not judged. A budget too small for one
+row group is found after the leaves are written, and a reduce then
+takes them with a larger one. The statistics have the same bits
+whatever the number of workers.
 
 | key | type | default |
 | --- | --- | --- |

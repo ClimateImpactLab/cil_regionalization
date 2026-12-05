@@ -144,7 +144,8 @@ class ModelWeights:
         that was pooled. Its 'members' holds each member with its table
         row, its weight and its number of leaves, and 'unmatched_rows'
         the weight of every row no member took, so the two together
-        cover the whole table. 'table_names' are the rows declared, and
+        cover the whole table, beside the file's path and hash.
+        'table_names' are the rows declared, and
         'table_names_unused' those declared for a member the run does
         not have. Raises as `check` does."""
         counts = Counter(members)
@@ -187,8 +188,8 @@ def read_model_weights(
     row of each member whose name is not that of its row, member name to
     table name, and is checked where a member takes its row. The
     published SMME tables need it until they carry the members' names.
-    Raises if a name is in the table twice, or if two members are
-    declared to one row."""
+    Nothing reads a name to decide what it means. Raises if a name is in
+    the table twice, or if two members are declared to one row."""
     raw = Path(path).read_bytes()
     table = pd.read_csv(io.BytesIO(raw), sep=sep)
     if not {"model", "weight"}.issubset(table.columns):

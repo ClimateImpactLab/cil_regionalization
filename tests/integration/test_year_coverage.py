@@ -156,8 +156,8 @@ class TestWhatIsCovered:
     def test_a_year_whose_row_holds_no_value_is_covered(
         self, tmp_path, weights_dir, route
     ):
-        """Its row is there, so the leaf has every year. The year is out
-        of the mean as a year with no value is, and the share says so."""
+        """Its row is there, so the leaf has every year. The year drops out
+        of that draw's mean, and nothing records it."""
         raw = _raw(
             weights_dir, _tree(tmp_path / "tree", _no_value_in_2081), tmp_path / "out"
         )

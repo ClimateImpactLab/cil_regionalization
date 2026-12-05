@@ -1425,7 +1425,8 @@ def pooled_statistics(
     statistic is only as good as its weakest draw. A mean of the shares
     would hide a member that rests on little of its target, and the
     smallest lets a reader drop any cell below a threshold. A pipeline
-    run's statistics carry their shares by this rule, on every route.
+    run's statistics take their shares by this rule, on every route. A
+    statistic no member is behind has no share.
     """
     check_quantile_method(quantile_method, weighted=weight_col is not None)
     check_summation(summation)
