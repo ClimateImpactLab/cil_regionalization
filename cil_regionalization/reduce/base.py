@@ -164,18 +164,34 @@ class ReduceRequest:
         return any(leaf.model_weight is not None for leaf in self.leaves)
 
     @property
+    def has_share(self) -> bool:
+        """Whether the leaves hold 'weight_share', as every leaf of the
+        current format does."""
+        from cil_regionalization.apply import SHARE_COLUMN
+
+        return any(c["name"] == SHARE_COLUMN for c in self.schema)
+
+    @property
     def dimensions(self) -> list[str]:
         """The leaf's own columns besides the target ordinal, the ids,
-        the time and the value. Those that are not sample dimensions
-        stay in the statistics."""
+        the time, the value and the share. Those that are not sample
+        dimensions stay in the statistics."""
+        from cil_regionalization.apply import SHARE_COLUMN
         from cil_regionalization.leaves import ORDINAL_COLUMN
 
-        skipped = {ORDINAL_COLUMN, self.time_col, self.value_col, *self.id_fields}
+        skipped = {
+            ORDINAL_COLUMN,
+            self.time_col,
+            self.value_col,
+            SHARE_COLUMN,
+            *self.id_fields,
+        }
         return [c["name"] for c in self.schema if c["name"] not in skipped]
 
     @property
     def columns(self) -> list[str]:
-        """The columns of the statistics frame, in order."""
+        """The columns of the statistics frame, in order, 'weight_share'
+        last where the leaves hold it."""
         kept_levels = [n for n in self.level_names if n not in self.sample_dims]
         kept_dims = [n for n in self.dimensions if n not in self.sample_dims]
         return (
@@ -192,6 +208,7 @@ class ReduceRequest:
             )
             + (["n_models"] if self.include_n_members else [])
             + (["n_bin_members"] if self.include_n_bin_members else [])
+            + (["weight_share"] if self.has_share else [])
         )
 
 

@@ -1424,9 +1424,8 @@ def pooled_statistics(
     of the members behind it, those 'n_members' counts, since a
     statistic is only as good as its weakest draw. A mean of the shares
     would hide a member that rests on little of its target, and the
-    smallest lets a reader drop any cell below a threshold. The pipeline
-    takes the smallest of the shares its leaves report too, there per
-    target over all its windows and every leaf it pools.
+    smallest lets a reader drop any cell below a threshold. A pipeline
+    run's statistics carry their shares by this rule, on every route.
     """
     check_quantile_method(quantile_method, weighted=weight_col is not None)
     check_summation(summation)

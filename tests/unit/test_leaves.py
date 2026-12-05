@@ -34,13 +34,17 @@ def _targets(ids=IDS) -> TargetTable:
 
 def _leaf(ids=IDS, years=YEARS) -> pd.DataFrame:
     """One row per target and year, in the order given, with a value
-    that names its row."""
+    that names its row, and the share of its target behind it, which is
+    a quarter for T1 in 2050 and whole elsewhere."""
     rows = [(gid, year) for gid in ids for year in years]
     return pd.DataFrame(
         {
             "gid": [gid for gid, _ in rows],
             "year": [year for _, year in rows],
             "value": [int(gid[1:]) + year / 10_000 for gid, year in rows],
+            "weight_share": [
+                0.25 if (gid, year) == ("T1", 2050) else 1.0 for gid, year in rows
+            ],
         }
     )
 
@@ -308,6 +312,7 @@ class TestLayout:
                 "ID_1": np.array([10, 2, 2], dtype=np.int64),
                 "year": [2050, 2050, 2051],
                 "value": [1.0, 2.0, 3.0],
+                "weight_share": 1.0,
             }
         )
         targets = TargetTable.from_frame(frame, ["ID_1"])
@@ -328,7 +333,13 @@ class TestLayout:
         frame = _leaf()
         path, _ = _write(frame, tmp_path)
         back = pq.read_table(path).to_pandas()
-        assert list(back.columns) == [ORDINAL_COLUMN, "gid", "year", "value"]
+        assert list(back.columns) == [
+            ORDINAL_COLUMN,
+            "gid",
+            "year",
+            "value",
+            "weight_share",
+        ]
         assert back[ORDINAL_COLUMN].tolist() == [o for o in range(5) for _ in YEARS]
         assert back["gid"].tolist() == [f"T{o + 1}" for o in range(5) for _ in YEARS]
         assert back["year"].tolist() == YEARS * 5
@@ -385,6 +396,7 @@ class TestLayout:
                 "gid": ["T2"] * n + ["T4"],
                 "year": list(range(n)) + [0],
                 "value": np.zeros(n + 1),
+                "weight_share": np.ones(n + 1),
             }
         )
         path, written = _write(frame, tmp_path)
@@ -413,7 +425,7 @@ class TestSchema:
         column of their own as two different Arrow types."""
         frame = _leaf().assign(band="old", flag=True, depth=np.float32(1.5))
         frame["year"] = frame["year"].astype("int32")
-        frame = frame[["gid", "band", "flag", "depth", "year", "value"]]
+        frame = frame[["gid", "band", "flag", "depth", "year", "value", "weight_share"]]
         path, written = _write(frame, tmp_path)
         schema = pq.read_schema(path)
         assert [(f.name, str(f.type)) for f in schema] == [
@@ -424,6 +436,7 @@ class TestSchema:
             ("depth", "float"),
             ("year", "int32"),
             ("value", "double"),
+            ("weight_share", "double"),
         ]
         assert sorted(schema.metadata) == [b"cil_regionalization.leaf"]
         assert [(c["name"], c["arrow"]) for c in written.schema] == [
@@ -434,12 +447,13 @@ class TestSchema:
         ]
 
     def test_the_value_is_stored_plain_and_the_rest_by_dictionary(self, tmp_path):
-        """Failed with a dictionary on every column."""
+        """Failed with a dictionary on every column. The share, nearly
+        always 1, is among the rest."""
         path, _ = _write(_leaf(), tmp_path)
         group = pq.read_metadata(path).row_group(0)
-        by_name = {group.column(i).path_in_schema: group.column(i) for i in range(4)}
+        by_name = {group.column(i).path_in_schema: group.column(i) for i in range(5)}
         assert not any("DICTIONARY" in e for e in by_name["value"].encodings)
-        for name in (ORDINAL_COLUMN, "gid", "year"):
+        for name in (ORDINAL_COLUMN, "gid", "year", "weight_share"):
             assert any("DICTIONARY" in e for e in by_name[name].encodings)
         assert {c.compression for c in by_name.values()} == {"SNAPPY"}
 
@@ -472,7 +486,9 @@ class TestSchema:
         ],
     )
     def test_a_dimension_pandas_writes_two_ways_is_refused(self, tmp_path, column):
-        frame = _leaf(["T1"]).assign(band=column)[["gid", "band", "year", "value"]]
+        frame = _leaf(["T1"]).assign(band=column)[
+            ["gid", "band", "year", "value", "weight_share"]
+        ]
         with pytest.raises(ValueError, match="leaf column 'band' has dtype"):
             _write(frame, tmp_path)
         assert not (tmp_path / "k0").exists() or not list((tmp_path / "k0").iterdir())
@@ -481,6 +497,28 @@ class TestSchema:
         frame = _leaf().astype({"value": "float32"})
         with pytest.raises(ValueError, match="'value' is float32"):
             _write(frame, tmp_path)
+
+    def test_a_share_that_is_not_float64_is_refused(self, tmp_path):
+        frame = _leaf().astype({"weight_share": "float32"})
+        with pytest.raises(ValueError, match="'weight_share' is float32"):
+            _write(frame, tmp_path)
+
+    def test_a_leaf_without_the_share_is_refused(self, tmp_path):
+        """A leaf of this format holds it. It went red with the leaf
+        written without it."""
+        with pytest.raises(ValueError, match="no column 'weight_share'"):
+            _write(_leaf().drop(columns="weight_share"), tmp_path)
+
+    def test_the_share_comes_back_to_the_last_bit_and_is_no_dimension(self, tmp_path):
+        """It is not profiled as a dimension is. It went red with the
+        share written as a dimension."""
+        frame = _leaf()
+        frame["weight_share"] = np.linspace(0.0, 1.0, len(frame))
+        path, written = _write(frame, tmp_path)
+        back = pq.read_table(path).to_pandas().set_index(["gid", "year"])
+        want = frame.set_index(["gid", "year"]).loc[back.index, "weight_share"]
+        assert back["weight_share"].to_numpy().tobytes() == want.to_numpy().tobytes()
+        assert set(written.profile) == {"year"}
 
     def test_a_column_named_like_the_ordinal_is_refused(self, tmp_path):
         frame = _leaf().rename(columns={"year": ORDINAL_COLUMN})
@@ -498,7 +536,7 @@ class TestFooter:
         path, _ = _write(_leaf(), tmp_path, identity=identity)
         assert read_leaf_footer(path) == {
             **identity,
-            "format_version": 2,
+            "format_version": 3,
             "targets_per_group": 2,
             "n_targets": 5,
             "target_digest": _targets().digest,
@@ -540,12 +578,16 @@ class TestWrite:
     def test_the_profile_counts_the_rows_at_each_value(self, tmp_path, monkeypatch):
         frame = _leaf().assign(band="old")
         frame = frame[frame["year"] != 2052].iloc[:-1]
-        _, written = _write(frame[["gid", "band", "year", "value"]], tmp_path)
+        _, written = _write(
+            frame[["gid", "band", "year", "value", "weight_share"]], tmp_path
+        )
         assert written.profile == {"year": {"values": [2050, 2051], "rows": [4, 5]}}
         assert json.loads(json.dumps(written.as_dict())) == written.as_dict()
 
         monkeypatch.setattr(leaves, "PROFILE_LIMIT", 1)
-        _, written = _write(frame[["gid", "band", "year", "value"]], tmp_path)
+        _, written = _write(
+            frame[["gid", "band", "year", "value", "weight_share"]], tmp_path
+        )
         assert written.profile == {"year": None}
 
     def test_the_digest_of_a_document_ignores_the_order_of_its_keys(self):
@@ -562,7 +604,7 @@ class TestReadGroups:
     @staticmethod
     def _expect(rows: int = 15, **changed) -> dict:
         return {
-            "format_version": 2,
+            "format_version": 3,
             "targets_per_group": 2,
             "n_targets": 5,
             "target_digest": _targets().digest,

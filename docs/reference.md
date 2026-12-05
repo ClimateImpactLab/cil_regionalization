@@ -547,9 +547,8 @@ is not an identity column. Each statistic carries the smallest share
 of the members behind it, those 'n_members' counts, since a
 statistic is only as good as its weakest draw. A mean of the shares
 would hide a member that rests on little of its target, and the
-smallest lets a reader drop any cell below a threshold. The pipeline
-takes the smallest of the shares its leaves report too, there per
-target over all its windows and every leaf it pools.
+smallest lets a reader drop any cell below a threshold. A pipeline
+run's statistics carry their shares by this rule, on every route.
 
 ### `mixture_quantile`
 
@@ -698,21 +697,30 @@ regroup(
 value a group and every other column, so that a country is the sum
 or the mean of its states in each window and sample member.
 
-"extensive" sums the values and takes no ``basis``. A group in which
-a target has no value is NaN in that window and member, since a sum
-over fewer targets is not the group's total, and that NaN is its
-record. "intensive" takes the mean weighted by each target's basis,
-the frame `target_basis` gives, over the targets with a value, and
-writes 'weight_share', the share of the group's basis the mean rests
-on. It is exactly 1 where every target has a value, 0 where none
-has, and NaN where the group's basis is zero, and
-`pooled_statistics` carries the smallest of a statistic's members
-into it. A group with no value is NaN, and so is an intensive group
-whose targets with a value have a basis of zero. ``summation`` is
-"fast" or "exact", as for the statistics. Raises if ``by`` is not
-among ``id_fields``, if ``basis`` is given for "extensive" or left
-out for "intensive", if a row's target has no basis, or if
-``reduced`` holds statistics.
+"extensive" sums the values. A group in which a target has no value
+is NaN in that window and member, since a sum over fewer targets is
+not the group's total. "intensive" takes the mean weighted by each
+target's basis, the frame `target_basis` gives, over the targets with
+a value, and is NaN where none has one or their basis is zero.
+
+'weight_share' says how much of a group's basis its value rests on.
+With a basis it is the sum over the targets with a value of each
+one's basis times its own share, the column ``reduced`` carries or
+else 1, over the group's whole basis. It is exactly 1 where every
+target has a value and rests on all of itself, and NaN where the
+group's basis is zero. An extensive regroup without a basis takes
+the smallest of its targets' shares instead, a target with no value
+counting 0, which is conservative, since one small target at a low
+share then brings down a group nearly all of whose basis is whole.
+An extensive regroup writes the column only where ``reduced``
+carries one, since its NaN already says a group is short of a
+target. `pooled_statistics` carries the smallest of a statistic's
+members into it.
+
+``summation`` is "fast" or "exact", as for the statistics. Raises if
+``by`` is not among ``id_fields``, if ``basis`` is left out for
+"intensive", if a row's target has no basis, or if ``reduced`` holds
+statistics.
 
 ### `target_basis`
 
@@ -739,10 +747,14 @@ combine(
 ```
 
 Each row's ``value_col`` added over ``frames``, each frame's taken
-with its sign of 1 or -1, keyed on every other column. The rows come
-back in key order with the first frame's columns.
+with its sign of 1 or -1, keyed on every other column but
+'weight_share'. The rows come back in key order with the first
+frame's columns.
 
 A NaN in any frame makes the row NaN, never the other frames' value.
+A 'weight_share' column is the share of a target's basis behind a
+row, and the combined row takes the smallest, since it rests on each
+frame's. A frame's NaN share is no share and is passed over.
 Under "exact" the sum is exactly rounded, so the order of the frames
 does not matter, and under "fast" they are added in the order given.
 Raises if a row is in one frame and not another, naming the frame

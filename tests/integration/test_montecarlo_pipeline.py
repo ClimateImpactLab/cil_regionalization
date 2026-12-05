@@ -750,7 +750,7 @@ class TestLabelPlacement:
                 weight="area",
                 data_version=SOURCE_VERSION,
                 value_col="value",
-            ).frame.drop(columns=["weight_share"])
+            ).frame
             reduced.append(
                 window_means(
                     applied,
@@ -768,6 +768,7 @@ class TestLabelPlacement:
             "zeppelin",
             "window",
             "value",
+            "weight_share",
         ]
         statistics = _ordered(
             pooled_statistics(
@@ -780,7 +781,6 @@ class TestLabelPlacement:
             ),
             cfg,
         )
-        statistics["weight_share"] = 1.0
         assert list(statistics.columns) == [
             "target_id",
             "band",
@@ -2239,17 +2239,19 @@ class TestLeafFiles:
                 "target_id",
                 "year",
                 "value",
+                "weight_share",
             ]
             assert on_disk["target_ordinal"].tolist() == [0] * 4 + [1] * 4
             assert on_disk["target_id"].tolist() == applied["target_id"].tolist()
             assert on_disk["year"].tolist() == applied["year"].tolist()
-            assert (
-                on_disk["value"].to_numpy().tobytes()
-                == applied["value"].to_numpy().tobytes()
-            )
+            for column in ("value", "weight_share"):
+                assert (
+                    on_disk[column].to_numpy().tobytes()
+                    == applied[column].to_numpy().tobytes()
+                )
             assert pq.read_metadata(path).num_row_groups == 2
             assert read_leaf_footer(path) == {
-                "format_version": 2,
+                "format_version": 3,
                 "targets_per_group": 1,
                 "n_targets": 2,
                 "target_digest": manifest["targets"]["digest"],
@@ -2294,7 +2296,7 @@ class TestLeafFiles:
         ]
         assert manifest["complete"] is True
         assert manifest["stem"] == "statistics"
-        assert manifest["format_version"] == 2
+        assert manifest["format_version"] == 3
         assert manifest["targets_per_group"] == 1
         assert manifest["rows_per_group"] == [24, 24]
         assert manifest["schema"] == [
@@ -2306,6 +2308,7 @@ class TestLeafFiles:
             },
             {"name": "year", "arrow": "int64", "pandas": "int64"},
             {"name": "value", "arrow": "double", "pandas": "float64"},
+            {"name": "weight_share", "arrow": "double", "pandas": "float64"},
         ]
         assert manifest["profiles"] == [
             {"year": {"values": [2050, 2051, 2080, 2081], "rows": [2, 2, 2, 2]}}
@@ -2971,9 +2974,9 @@ _METHODS_AND_WEIGHTS = pytest.mark.parametrize(
         else "unweighted"
     ),
 )
-# One row group of the tree below, at 280 bytes a row with half its
-# rows kept, is 6,720 bytes. This fits one group a worker and not two.
-_ONE_GROUP_GB = 7000e-9
+# One row group of the tree below, at 320 bytes a row with half its
+# rows kept, is 7,680 bytes. This fits one group a worker and not two.
+_ONE_GROUP_GB = 8000e-9
 
 
 @pytest.fixture
@@ -3432,7 +3435,7 @@ class TestReduce:
         leaves = json.loads(
             (out / "leaves" / "statistics.leaves.manifest.json").read_text()
         )
-        assert leaves["format_version"] == 2
+        assert leaves["format_version"] == 3
 
     def test_two_workers_give_the_same_bits(self, weights_dir, tmp_path):
         raw, whole, out = self._aggregated(weights_dir, tmp_path, weighted=True)
@@ -3466,7 +3469,7 @@ class TestReduce:
             "block_size"
         ]
         assert sizing["by"] == "estimate" and sizing["targets_per_block"] is None
-        assert sizing["estimate_bytes_per_row"] == 280
+        assert sizing["estimate_bytes_per_row"] == 320
         assert sizing["measured_rows"] == 24 and sizing["measured_block"] == [0, 1]
         assert sizing["start_method"] == "spawn"
         assert f"read as {resident.reading()} on " in sizing["measure"]
@@ -3819,7 +3822,7 @@ class TestReduce:
         assert reduce["failed_opens"] == 0
         assert reduce["rows_pooled"] == 48
         # 240, and 40 for the band
-        assert reduce["bytes_per_row"] == 280
+        assert reduce["bytes_per_row"] == 320
         assert reduce["kept_share"] == 0.5
         assert (
             manifest["artifact_sha256"]
@@ -4057,8 +4060,8 @@ class TestReduce:
             self._reduce(raw, memory_gb=None)
         with pytest.raises(
             ValueError,
-            match="one row group of 1 targets needs 6.72e-06 GB. The smallest "
-            "budget that runs with 3 workers is 2.02e-05 GB",
+            match="one row group of 1 targets needs 7.68e-06 GB. The smallest "
+            "budget that runs with 3 workers is 2.3e-05 GB",
         ):
             self._reduce(raw, memory_gb=_ONE_GROUP_GB, n_workers=3)
         with pytest.raises(ValueError, match="smallest budget"):
@@ -4127,11 +4130,11 @@ class TestReduce:
             f"  statistics -> {out / 'again.parquet'}",
             f"  manifest   -> {out / 'again.manifest.json'}",
             f"  leaves     -> {out / 'leaves' / 'statistics.leaves.manifest.json'}",
-            "  reduce: pandas, 7e-06 GB over 1 workers, 7e-06 GB a worker",
+            "  reduce: pandas, 8e-06 GB over 1 workers, 8e-06 GB a worker",
             "  2 blocks of up to 1 targets and 24 rows",
             "  2 opens a leaf, 12 in all",
-            "  sized at 280 bytes a row, 240 and 40 for each dimension of a "
-            "leaf, with 0.5 of a group's rows kept. The "
+            "  sized at 320 bytes a row, 240 and 40 for each dimension of a "
+            "leaf and for its share, with 0.5 of a group's rows kept. The "
             "rows of a group are known summed over the leaves, so this takes "
             "every leaf to spread its rows over the groups alike. The first "
             "block is measured in a worker of its own, and the run is refused "
@@ -4231,8 +4234,8 @@ memory_gb = 1
 
 
 # One row group of that tree with every row kept, as pooled years keep
-# them, is 13,440 bytes.
-_ONE_POOLED_GROUP_GB = 14000e-9
+# them, is 15,360 bytes.
+_ONE_POOLED_GROUP_GB = 16000e-9
 
 
 @pytest.mark.usefixtures("one_target_a_group")
@@ -4618,7 +4621,7 @@ class TestPooledYears:
         raw, out = self._raw(weights_dir, tmp_path, memory_gb=1e-9)
         with pytest.raises(
             ValueError,
-            match="smallest budget that runs with 1 workers is 1.34e-05 GB. The "
+            match="smallest budget that runs with 1 workers is 1.54e-05 GB. The "
             "leaves are written and their manifest is complete .*Stage "
             "'reduce' takes the statistics from them without aggregating again",
         ):
@@ -4697,7 +4700,7 @@ class TestPooledYears:
         assert lines[:5] == head
         assert lines[5:8] == [
             "  with the leaves on disk now, which this run writes again:",
-            "  reduce: pandas, 1.4e-05 GB over 1 workers, 1.4e-05 GB a worker",
+            "  reduce: pandas, 1.6e-05 GB over 1 workers, 1.6e-05 GB a worker",
             "  2 blocks of up to 1 targets and 48 rows",
         ]
         assert "with 1 of a group's rows kept, each with its year." in lines[9]

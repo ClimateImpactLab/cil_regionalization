@@ -142,9 +142,10 @@ class TestUses:
     ):
         """The table lacks u2, which under on_missing = 'nan' takes u2 out of
         both sums, as a u2 with no value does. T1 then rests on u1 alone,
-        and its weight_share says so. It went red with the refusal of
-        on_missing = 'nan' for a ratio, and with a ratio's denominator
-        summed over every source."""
+        and its weight_share says so. T2, all of whose basis is u2, has no
+        member behind its statistics, so they have no share. It went red
+        with the refusal of on_missing = 'nan' for a ratio, and with a
+        ratio's denominator summed over every source."""
         lacking, valueless = tmp_path / "lacking", tmp_path / "valueless"
         _build_tree(lacking, _LEVELS)
         _build_tree(valueless, _LEVELS)
@@ -180,7 +181,7 @@ class TestUses:
         basis = frame[frame["target_id"] == "T1"].set_index("unit_id")["area_raw"]
         shares = a.groupby("target_id")["weight_share"].unique()
         assert shares["T1"].tolist() == [float(basis["u1"] / basis.sum())]
-        assert shares["T2"].tolist() == [0.0]
+        assert all(math.isnan(share) for share in shares["T2"])
 
     def test_a_factor_gives_what_the_multiplied_leaves_give(
         self, weights_dir, tmp_path

@@ -29,10 +29,14 @@ def combine(
     names: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """Each row's ``value_col`` added over ``frames``, each frame's taken
-    with its sign of 1 or -1, keyed on every other column. The rows come
-    back in key order with the first frame's columns.
+    with its sign of 1 or -1, keyed on every other column but
+    'weight_share'. The rows come back in key order with the first
+    frame's columns.
 
     A NaN in any frame makes the row NaN, never the other frames' value.
+    A 'weight_share' column is the share of a target's basis behind a
+    row, and the combined row takes the smallest, since it rests on each
+    frame's. A frame's NaN share is no share and is passed over.
     Under "exact" the sum is exactly rounded, so the order of the frames
     does not matter, and under "fast" they are added in the order given.
     Raises if a row is in one frame and not another, naming the frame
@@ -66,7 +70,10 @@ def combine(
                 f"{name} has columns {sorted(map(str, frame.columns))} and "
                 f"{names[0]} has {sorted(map(str, columns))}"
             )
-    keys = [c for c in columns if c != value_col]
+    from cil_regionalization.apply import SHARE_COLUMN
+
+    shared = SHARE_COLUMN in columns
+    keys = [c for c in columns if c not in (value_col, SHARE_COLUMN)]
     for name, frame in zip(names, frames):
         repeated = frame.duplicated(subset=keys)
         if repeated.any():
@@ -83,11 +90,16 @@ def combine(
                 f"with it is not a number to take statistics of"
             )
 
-    merged = frames[0][keys].copy()
-    merged["_v0"] = frames[0][value_col].to_numpy(dtype=np.float64, na_value=np.nan)
+    def carried(i: int, frame: pd.DataFrame) -> pd.DataFrame:
+        out = frame[keys].copy()
+        out[f"_v{i}"] = frame[value_col].to_numpy(dtype=np.float64, na_value=np.nan)
+        if shared:
+            out[f"_s{i}"] = frame[SHARE_COLUMN].to_numpy(dtype=np.float64)
+        return out
+
+    merged = carried(0, frames[0])
     for i, frame in enumerate(frames[1:], start=1):
-        right = frame[keys].copy()
-        right[f"_v{i}"] = frame[value_col].to_numpy(dtype=np.float64, na_value=np.nan)
+        right = carried(i, frame)
         merged = merged.merge(right, on=keys, how="outer", indicator=True)
         for side, name in (("left_only", names[i]), ("right_only", names[0])):
             alone = merged["_merge"] == side
@@ -110,4 +122,9 @@ def combine(
             total = total + table[:, i]
     out = merged[keys].copy()
     out[value_col] = total
+    if shared:
+        out[SHARE_COLUMN] = np.fmin.reduce(
+            np.column_stack([merged[f"_s{i}"].to_numpy() for i in range(len(frames))]),
+            axis=1,
+        )
     return out[columns]

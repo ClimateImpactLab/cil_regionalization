@@ -56,21 +56,30 @@ def regroup(
     value a group and every other column, so that a country is the sum
     or the mean of its states in each window and sample member.
 
-    "extensive" sums the values and takes no ``basis``. A group in which
-    a target has no value is NaN in that window and member, since a sum
-    over fewer targets is not the group's total, and that NaN is its
-    record. "intensive" takes the mean weighted by each target's basis,
-    the frame `target_basis` gives, over the targets with a value, and
-    writes 'weight_share', the share of the group's basis the mean rests
-    on. It is exactly 1 where every target has a value, 0 where none
-    has, and NaN where the group's basis is zero, and
-    `pooled_statistics` carries the smallest of a statistic's members
-    into it. A group with no value is NaN, and so is an intensive group
-    whose targets with a value have a basis of zero. ``summation`` is
-    "fast" or "exact", as for the statistics. Raises if ``by`` is not
-    among ``id_fields``, if ``basis`` is given for "extensive" or left
-    out for "intensive", if a row's target has no basis, or if
-    ``reduced`` holds statistics."""
+    "extensive" sums the values. A group in which a target has no value
+    is NaN in that window and member, since a sum over fewer targets is
+    not the group's total. "intensive" takes the mean weighted by each
+    target's basis, the frame `target_basis` gives, over the targets with
+    a value, and is NaN where none has one or their basis is zero.
+
+    'weight_share' says how much of a group's basis its value rests on.
+    With a basis it is the sum over the targets with a value of each
+    one's basis times its own share, the column ``reduced`` carries or
+    else 1, over the group's whole basis. It is exactly 1 where every
+    target has a value and rests on all of itself, and NaN where the
+    group's basis is zero. An extensive regroup without a basis takes
+    the smallest of its targets' shares instead, a target with no value
+    counting 0, which is conservative, since one small target at a low
+    share then brings down a group nearly all of whose basis is whole.
+    An extensive regroup writes the column only where ``reduced``
+    carries one, since its NaN already says a group is short of a
+    target. `pooled_statistics` carries the smallest of a statistic's
+    members into it.
+
+    ``summation`` is "fast" or "exact", as for the statistics. Raises if
+    ``by`` is not among ``id_fields``, if ``basis`` is left out for
+    "intensive", if a row's target has no basis, or if ``reduced`` holds
+    statistics."""
     from cil_regionalization.stats import check_summation
 
     check_summation(summation)
@@ -84,16 +93,17 @@ def regroup(
         raise ValueError(f"by {by} has to name some of the id fields {id_fields}")
     if kind not in ("extensive", "intensive"):
         raise ValueError(f"kind has to be 'extensive' or 'intensive'; got {kind!r}")
-    if (basis is None) != (kind == "extensive"):
+    if kind == "intensive" and basis is None:
         raise ValueError(
             "an intensive regroup is a mean weighted by each target's basis, "
-            "and an extensive one is a sum, which takes none"
+            "so it takes one"
         )
-    keys = by + [c for c in reduced.columns if c not in id_fields + [value_col]]
+    shared = SHARE_COLUMN in reduced.columns
+    keys = by + [
+        c for c in reduced.columns if c not in id_fields + [value_col, SHARE_COLUMN]
+    ]
     values = reduced[value_col].astype("float64")
-    if kind == "extensive":
-        weights = pd.Series(1.0, index=reduced.index)
-    else:
+    if basis is not None:
         found = reduced[id_fields].merge(
             basis[id_fields + [BASIS_COLUMN]], on=id_fields, how="left"
         )[BASIS_COLUMN]
@@ -103,7 +113,9 @@ def regroup(
                 f"{int(found.isna().sum())} rows of the reduced frame have a "
                 f"target with no basis (first: {first})"
             )
-        weights = pd.Series(found.to_numpy(dtype="float64"), index=reduced.index)
+        of_basis = pd.Series(found.to_numpy(dtype="float64"), index=reduced.index)
+    # what the value is taken with, the basis of a mean or one for a sum
+    weights = of_basis if kind == "intensive" else pd.Series(1.0, index=reduced.index)
     has = values.notna()
     work = reduced[keys].assign(
         _wx=(weights * values).where(has),
@@ -111,11 +123,22 @@ def regroup(
         _missing=(~has).astype(np.int64),
     )
     summed = ["_wx", "_w"]
-    if kind == "intensive":
+    by_basis = basis is not None and (kind == "intensive" or shared)
+    if shared:
+        own = reduced[SHARE_COLUMN].astype("float64")
+    if by_basis:
+        if shared:
+            # each target's basis behind its value, and the rows that
+            # are short of the whole of their target
+            work["_behind"] = (of_basis * own.fillna(0.0)).where(has, 0.0)
+            work["_short"] = (~has | (own != 1.0)).astype(np.int64)
+            summed.append("_behind")
         # the basis of every target, with a value or not, which the share
-        # of the mean is taken of
-        work["_basis"] = weights
+        # is taken of
+        work["_basis"] = of_basis
         summed.append("_basis")
+    elif shared:
+        work["_smallest"] = own.where(has, 0.0).fillna(0.0)
     grouped = work.groupby(keys, sort=False, observed=True, dropna=False)
     if summation == "exact":
         sums = grouped[summed].agg(
@@ -124,14 +147,25 @@ def regroup(
     else:
         sums = grouped[summed].sum(min_count=1)
     sums["_missing"] = grouped["_missing"].sum()
+    if by_basis and shared:
+        sums["_short"] = grouped["_short"].sum()
+    elif shared:
+        sums["_smallest"] = grouped["_smallest"].min()
     sums = sums.reset_index()
     if kind == "extensive":
         # a total of the targets with a value would be the total of
         # another group
         sums[value_col] = sums["_wx"].where(sums["_missing"] == 0)
+    else:
+        sums[value_col] = sums["_wx"] / sums["_w"].where(sums["_w"] != 0.0)
+    if kind == "extensive" and not shared:
         return sums[keys + [value_col]]
-    sums[value_col] = sums["_wx"] / sums["_w"].where(sums["_w"] != 0.0)
-    total = sums["_basis"]
-    share = (sums["_w"] / total.where(total != 0.0)).where(sums["_missing"] != 0, 1.0)
-    sums[SHARE_COLUMN] = share.where(total != 0.0)
+    if by_basis:
+        total = sums["_basis"]
+        behind = sums["_behind"] if shared else sums["_w"]
+        whole = sums["_short"] == 0 if shared else sums["_missing"] == 0
+        share = (behind / total.where(total != 0.0)).where(~whole, 1.0)
+        sums[SHARE_COLUMN] = share.where(total != 0.0)
+    else:
+        sums[SHARE_COLUMN] = sums["_smallest"]
     return sums[keys + [value_col, SHARE_COLUMN]]

@@ -1343,7 +1343,7 @@ def run_pipeline(
             stats[col] = stats[col].astype(str)
     targets = None
     if artifact is not None:
-        stats, targets = _with_shares(
+        targets = _target_coverage(
             stats,
             list(artifact.schema.id_fields),
             common,
@@ -1524,13 +1524,14 @@ def _split_targets(outcomes: list[dict]) -> Optional[dict]:
     }
 
 
-def _with_shares(
+def _target_coverage(
     stats: pd.DataFrame, id_fields: list[str], common: dict, leaves: list[dict]
-) -> tuple[pd.DataFrame, dict]:
-    """``stats`` with the column of the share of each target's weight
-    basis, the smallest any pooled leaf gave it, 1 where none was
-    partial. Also what the manifest says of the targets, those left out
-    of every pooled leaf by reason and the partial ones."""
+) -> dict:
+    """What the manifest says of the targets. Those left out of every
+    pooled leaf, by reason, and those a statistic rests on part of, each
+    with the smallest share of its statistics, taken from the statistics'
+    own column. A target that no statistic has a member behind rests on
+    nothing that is measured, and is listed with None."""
     left_out = {}
     for reason, ids in common["left_out"].items():
         extra = [{tuple(key) for key in leaf["left_out"][reason]} for leaf in leaves]
@@ -1541,33 +1542,34 @@ def _with_shares(
             "count": len(keys),
             "ids": [list(key) for key in sorted(keys)],
         }
-    smallest: dict[tuple, float] = {}
-    for leaf in leaves:
-        for key, share in leaf["partial"]:
-            key = tuple(key)
-            smallest[key] = min(share, smallest.get(key, share))
-    shares = pd.Series(1.0, index=stats.index, dtype="float64")
-    if smallest:
-        table = pd.DataFrame(
-            [list(key) + [share] for key, share in smallest.items()],
-            columns=id_fields + ["_share"],
+    smallest = stats.groupby(id_fields, sort=False, observed=True, dropna=False)[
+        SHARE_COLUMN
+    ].min()
+    # below 1, or no share at all
+    smallest = smallest[~(smallest >= 1.0)]
+    partial = sorted(
+        (
+            tuple(_plain(v) for v in (key if isinstance(key, tuple) else (key,))),
+            None if np.isnan(share) else float(share),
         )
-        for field in id_fields:
-            table[field] = table[field].astype(stats[field].dtype)
-        found = stats[id_fields].merge(table, on=id_fields, how="left")["_share"]
-        shares = pd.Series(found.fillna(1.0).to_numpy(), index=stats.index)
-    stats = stats.copy()
-    stats[SHARE_COLUMN] = shares
-    partial = sorted(smallest.items())
-    return stats, {
+        for key, share in smallest.items()
+    )
+    return {
         "basis": common["basis"],
         "left_out": left_out,
         "partial": {
             "count": len(partial),
-            "smallest": min((share for _, share in partial), default=None),
+            "smallest": min(
+                (share for _, share in partial if share is not None), default=None
+            ),
             "targets": [list(key) + [share] for key, share in partial],
         },
     }
+
+
+def _plain(value):
+    """A numpy scalar as the Python value JSON writes."""
+    return value.item() if isinstance(value, np.generic) else value
 
 
 def _model_dims(
@@ -2110,7 +2112,8 @@ def _load_leaves_document(path: Path) -> tuple[dict, str]:
         raise ValueError(
             f"the leaves under {path} have layout version "
             f"{document['format_version']}, and this version of the library "
-            f"reads version {leaf_format.FORMAT_VERSION}"
+            f"reads version {leaf_format.FORMAT_VERSION}. Write the leaves "
+            f"again with stage 'aggregate'."
         )
     return document, hashlib.sha256(raw).hexdigest()
 
@@ -2585,7 +2588,7 @@ def _run_reduce(
         else:
             wanted = pd.Series(["a"]).dtype
         stats[id_field] = stats[id_field].astype(wanted)
-    stats, targets = _with_shares(
+    targets = _target_coverage(
         stats,
         list(request.id_fields),
         document["target_coverage"],
@@ -3132,10 +3135,9 @@ def _process_leaf(task: tuple) -> dict:
                     group_col=data_cfg.group_col,
                 )
             said = list(held)
-            # The shares go on the statistics rows, by target, from what
-            # each leaf reports here. On the leaf they would be one more
-            # column to group by.
-            out_frame = applied.frame.drop(columns=[SHARE_COLUMN])
+            # The share stays on every row, so the window means and the
+            # statistics take theirs from the rows they are taken over.
+            out_frame = applied.frame
             targets = _leaf_targets(applied.targets)
             coverage = applied.coverage.counts
             balance = applied.mass_balance
