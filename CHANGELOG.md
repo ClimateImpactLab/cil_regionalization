@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A warming level's band holds a mean from `half_width` below the level, included, to `half_width` above it, left out, with its ends worked out from the level and `half_width` as written in decimal, so 1.1 and 1.3 at 0.1 touch, where it held both ends and gave a mean on an end two bands share to the level declared first, and the record says so in `band` in place of `tie`.
+- Each `[[stats.warming_levels.periods]]`, and each `Period`, gives its own `levels`, and a config whose bands overlap in a period is refused when it is read rather than once the temperature table is.
+  A config with `levels` under `[stats.warming_levels]` is refused and has to give them in each period, and `assign_warming_levels` takes none.
+- The warming levels record counts the distinct models at each level of a period in `n_models`, beside its members, and the members in no band of a period in `n_in_no_band`, where it listed them in `unassigned` and `in_no_bin`, and `WarmingLevels.record` takes `model_cols`, the member columns that name a model.
+  A config with warming levels whose `stats.model_dims` names a column that is not in `stats.warming_levels.member` is refused, and a reader of `unassigned` or `in_no_bin` finds a member in no band by its `warming_level`, which is null there.
 - A leaf's record counts its targets with no basis in any year, in leaf format version 5, where it listed each target below a share of 1 with its share, and version 4 leaves are still read.
 - Where a run writes a leaves manifest, its statistics manifest names it by path and hash and keeps of each leaf only `leaf_runs`, in place of a copy of every leaf's record.
   A reader of a statistics manifest's `leaves` reads them from the leaves manifest it names.

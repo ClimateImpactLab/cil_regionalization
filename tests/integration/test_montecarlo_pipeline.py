@@ -1170,10 +1170,10 @@ dir = "out_rel"
             else 'quantile_method = "linear"\n'
             "[stats.warming_levels]\n"
             'gmst = "tables/gmst.csv"\nmember = ["zeppelin"]\n'
-            "reference_period = [1986, 2005]\noffset = 0.61\nlevels = [2.0]\n"
+            "reference_period = [1986, 2005]\noffset = 0.61\n"
             'half_width = 0.25\nsmoothing = "unknown"\njoin = "declared"\n'
             "[[stats.warming_levels.periods]]\n"
-            "gmst_span = [2040, 2059]\nimpact_span = [2040, 2059]\n"
+            "gmst_span = [2040, 2059]\nimpact_span = [2040, 2059]\nlevels = [2.0]\n"
         )
         cfg_path = tmp_path / "configs" / "rel.toml"
         cfg_path.parent.mkdir()
@@ -3078,11 +3078,16 @@ class TestModelCount:
                 "member": ["zeppelin"],
                 "reference_period": [1986, 2005],
                 "offset": 0.61,
-                "levels": [2.0],
                 "half_width": 0.25,
                 "smoothing": "unknown",
                 "join": "declared",
-                "periods": [{"gmst_span": [2040, 2059], "impact_span": [2040, 2059]}],
+                "periods": [
+                    {
+                        "gmst_span": [2040, 2059],
+                        "impact_span": [2040, 2059],
+                        "levels": [2.0],
+                    }
+                ],
             }
         with pytest.raises(ValueError, match="stats.model_dims has to name"):
             MonteCarloPipelineConfig.model_validate(raw)
@@ -5132,14 +5137,21 @@ class TestWarmingLevels:
                 "member": ["gcm", "rcp"],
                 "reference_period": [1986, 2005],
                 "offset": 0.5,
-                "levels": [1.5, 2.0, 3.0, 4.0],
                 "half_width": 0.25,
                 "smoothing": "unknown",
                 # surrogate_m0_06 too, since a name decides nothing
                 "join": "declared",
                 "periods": [
-                    {"gmst_span": [2040, 2043], "impact_span": [2040, 2042]},
-                    {"gmst_span": [2080, 2083], "impact_span": [2080, 2083]},
+                    {
+                        "gmst_span": [2040, 2043],
+                        "impact_span": [2040, 2042],
+                        "levels": [1.5, 2.0, 3.0, 4.0],
+                    },
+                    {
+                        "gmst_span": [2080, 2083],
+                        "impact_span": [2080, 2083],
+                        "levels": [1.5, 2.0, 3.0, 4.0],
+                    },
                 ],
             },
             **stats,
@@ -5173,21 +5185,22 @@ class TestWarmingLevels:
             pooled_statistics,
         )
 
+        periods = cfg.stats.warming_levels.periods
         level_of = {
             member: tuple(
                 next(
                     (
                         level
-                        for level in cfg.stats.warming_levels.levels
-                        if abs(value + 0.5 - level) <= 0.25
+                        for level in period.levels
+                        if level - 0.25 <= value + 0.5 < level + 0.25
                     ),
                     None,
                 )
-                for value in temperatures
+                for period, value in zip(periods, temperatures)
             )
             for member, temperatures in _GWL_TEMPERATURES.items()
         }
-        spans = [p.impact_span for p in cfg.stats.warming_levels.periods]
+        spans = [p.impact_span for p in periods]
         pieces = []
         for batch, rcp, gcm in itertools.product(*_GWL_LEVELS.values()):
             leaf = pd.read_parquet(
@@ -5399,12 +5412,14 @@ class TestWarmingLevels:
             "[stats.warming_levels]\n"
             'gmst = "../gmst.csv"\nmember = ["gcm", "rcp"]\n'
             "reference_period = [1986, 2005]\noffset = 0.5\n"
-            "levels = [1.5, 2.0, 3.0, 4.0]\nhalf_width = 0.25\n"
+            "half_width = 0.25\n"
             'smoothing = "unknown"\njoin = "declared"\n'
             "[[stats.warming_levels.periods]]\n"
             "gmst_span = [2040, 2043]\nimpact_span = [2040, 2042]\n"
+            "levels = [1.5, 2.0, 3.0, 4.0]\n"
             "[[stats.warming_levels.periods]]\n"
             "gmst_span = [2080, 2083]\nimpact_span = [2080, 2083]\n"
+            "levels = [1.5, 2.0, 3.0, 4.0]\n"
         )
         assert load_warming_levels(path) == WarmingLevelsConfig.model_validate(
             raw["stats"]["warming_levels"]
@@ -5471,17 +5486,20 @@ class TestWarmingLevels:
         assert record["offset"] == 0.5
         assert record["half_width"] == 0.25
         assert record["smoothing"] == "unknown"
-        assert record["levels"] == [1.5, 2.0, 3.0, 4.0]
+        assert record["band"] == "level - half_width <= mean < level + half_width"
+        assert record["model_cols"] == ["gcm"]
         assert record["periods"] == [
             {
                 "window": "2040-2042",
                 "gmst_span": [2040, 2043],
                 "impact_span": [2040, 2042],
+                "levels": [1.5, 2.0, 3.0, 4.0],
             },
             {
                 "window": "2080-2083",
                 "gmst_span": [2080, 2083],
                 "impact_span": [2080, 2083],
+                "levels": [1.5, 2.0, 3.0, 4.0],
             },
         ]
         # a level nobody is at is recorded and has no row in the file
@@ -5489,11 +5507,19 @@ class TestWarmingLevels:
             "2040-2042": {"1.5": 3, "2": 2, "3": 0, "4": 0},
             "2080-2083": {"1.5": 0, "2": 1, "3": 3, "4": 0},
         }
-        assert record["in_no_bin"] == [{"gcm": "m1", "rcp": "r85"}]
-        assert record["unassigned"]["2080-2083"] == [
-            {"gcm": "m1", "rcp": "r45"},
-            {"gcm": "m1", "rcp": "r85"},
-        ]
+        # m0 and surrogate_m0_06 are at 3 under both scenarios
+        assert record["n_models"] == {
+            "2040-2042": {"1.5": 3, "2": 2, "3": 0, "4": 0},
+            "2080-2083": {"1.5": 0, "2": 1, "3": 2, "4": 0},
+        }
+        assert record["n_in_no_band"] == {"2040-2042": 1, "2080-2083": 2}
+        # who is in no band is said once, by each member's warming_level
+        assert "unassigned" not in record and "in_no_bin" not in record
+        assert [
+            (entry["member"]["gcm"], entry["member"]["rcp"])
+            for entry in record["members"]
+            if entry["warming_level"]["2080-2083"] is None
+        ] == [("m1", "r45"), ("m1", "r85")]
         assert record["join"] == "declared"
         assert record["excluded"] == [
             {
@@ -5532,7 +5558,11 @@ class TestWarmingLevels:
         again = json.loads(json.dumps(raw))
         again["stats"]["time_reduction"] = "pooled"
         again["stats"]["warming_levels"]["periods"] = [
-            {"gmst_span": [2040, 2043], "impact_span": [2040, 2043]},
+            {
+                "gmst_span": [2040, 2043],
+                "impact_span": [2040, 2043],
+                "levels": [1.5, 2.0, 3.0, 4.0],
+            },
         ]
         again["output"].update(stem="pooled", leaves_stem="statistics")
         cfg = MonteCarloPipelineConfig.model_validate(again)
@@ -5543,12 +5573,104 @@ class TestWarmingLevels:
         assert manifest["stage"] == "reduce" and manifest["time_reduction"] == "pooled"
         assert manifest["warming_levels"]["periods"][0]["impact_span"] == [2040, 2043]
 
+    def test_each_period_takes_its_own_levels(self, weights_dir, tmp_path):
+        """2.5 mid century and 3.5 at its end, levels only one period has.
+        m1/r45 is at 2.5 at the end of the century under the levels of
+        the first period and at none under those of its own. It went red
+        with a period that took no levels."""
+        raw, out = self._raw(weights_dir, tmp_path)
+        mid, late = raw["stats"]["warming_levels"]["periods"]
+        mid["levels"], late["levels"] = [1.5, 2.0, 2.5], [2.0, 3.0, 3.5]
+        run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+        stats = pd.read_parquet(out / "statistics.parquet")
+        reached = stats.groupby("window")["warming_level"].unique()
+        assert sorted(reached["2040-2042"]) == [1.5, 2.0]
+        assert sorted(reached["2080-2083"]) == [2.0, 3.0]
+        record = json.loads((out / "statistics.manifest.json").read_text())[
+            "warming_levels"
+        ]
+        assert record["n_members"] == {
+            "2040-2042": {"1.5": 3, "2": 2, "2.5": 0},
+            "2080-2083": {"2": 1, "3": 3, "3.5": 0},
+        }
+        assert record["n_in_no_band"] == {"2040-2042": 1, "2080-2083": 2}
+
+    def test_bands_that_overlap_are_refused_when_the_config_is_read(
+        self, weights_dir, tmp_path
+    ):
+        """Before the table or a leaf is read, and bands that touch are
+        not refused. It went red with the config read and the run
+        refused once the table was read."""
+        raw, _ = self._raw(weights_dir, tmp_path)
+        late = raw["stats"]["warming_levels"]["periods"][1]
+        late["levels"] = [2.0, 2.5, 3.0, 3.5]
+        MonteCarloPipelineConfig.model_validate(raw)
+        late["levels"] = [2.0, 2.4]
+        with pytest.raises(
+            ValueError,
+            match=r"stats.warming_levels: the declared bands of levels 2 and 2.4 overlap "
+            r"with half_width 0.25 in period 2080-2083",
+        ):
+            MonteCarloPipelineConfig.model_validate(raw)
+        late["levels"] = [2.0, 2.5]
+        raw["stats"]["warming_levels"]["half_width"] = float("inf")
+        with pytest.raises(
+            ValueError, match="half_width has to be above zero; got inf"
+        ):
+            MonteCarloPipelineConfig.model_validate(raw)
+        raw["stats"]["warming_levels"]["half_width"] = 0.25
+        late["levels"] = []
+        with pytest.raises(ValueError, match="periods.1.levels"):
+            MonteCarloPipelineConfig.model_validate(raw)
+        del late["levels"]
+        with pytest.raises(ValueError, match="periods.1.levels"):
+            MonteCarloPipelineConfig.model_validate(raw)
+
+    def test_bands_that_touch_in_decimal_are_accepted_when_the_config_is_read(
+        self, weights_dir, tmp_path
+    ):
+        """Levels a tenth apart at half_width 0.05 touch, though in
+        binary some edges of the bands they declare are a step apart the
+        wrong way. It went red with the config refused."""
+        raw, _ = self._raw(weights_dir, tmp_path)
+        warming = raw["stats"]["warming_levels"]
+        warming["half_width"] = 0.05
+        for period in warming["periods"]:
+            # i / 10 is the number a config that writes 1.1 gives
+            period["levels"] = [i / 10 for i in range(10, 41)]
+        MonteCarloPipelineConfig.model_validate(raw)
+
+    def test_levels_given_for_every_period_at_once_are_refused(
+        self, weights_dir, tmp_path
+    ):
+        raw, _ = self._raw(weights_dir, tmp_path)
+        raw["stats"]["warming_levels"]["levels"] = [1.5, 2.0]
+        with pytest.raises(
+            ValueError,
+            match=r"stats.warming_levels.levels are given in each period, as "
+            r"levels in \[\[stats.warming_levels.periods\]\]",
+        ):
+            MonteCarloPipelineConfig.model_validate(raw)
+
+    def test_the_models_are_counted_over_model_dims_among_the_members(
+        self, weights_dir, tmp_path
+    ):
+        """The models at a level are counted from the temperature table,
+        which knows only the member columns."""
+        raw, _ = self._raw(weights_dir, tmp_path)
+        raw["stats"]["model_dims"] = ["batch"]
+        with pytest.raises(
+            ValueError,
+            match=r"stats.model_dims \['batch'\] must be among "
+            r"stats.warming_levels.member \['gcm', 'rcp'\]",
+        ):
+            MonteCarloPipelineConfig.model_validate(raw)
+
     @pytest.mark.parametrize(
         "left_out",
         [
             "reference_period",
             "offset",
-            "levels",
             "half_width",
             "smoothing",
             "periods",
@@ -5668,10 +5790,6 @@ class TestWarmingLevels:
             temperatures={member: (9.0, 9.0) for member in _GWL_TEMPERATURES},
         )
         refused("none of the 6 members the tree declares is at any of the levels")
-        overlapping = json.loads(json.dumps(raw))
-        overlapping["stats"]["warming_levels"]["half_width"] = 0.3
-        with pytest.raises(ValueError, match="levels 1.5 and 2 overlap"):
-            run_pipeline(MonteCarloPipelineConfig.model_validate(overlapping))
 
     def test_the_temperature_table_is_read_once(
         self, weights_dir, tmp_path, monkeypatch

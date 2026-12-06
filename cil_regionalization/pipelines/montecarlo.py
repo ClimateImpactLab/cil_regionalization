@@ -167,6 +167,7 @@ from cil_regionalization.warming_levels import (
     GMSTTable,
     Period,
     WarmingLevels,
+    _checked_levels,
     _listed,
     assign_warming_levels,
     members_that_join,
@@ -333,10 +334,13 @@ class WarmingPeriod(_Strict):
     """A calendar period of a warming level product. ``gmst_span`` is
     the years the temperature is averaged over to pick a member's
     level, and ``impact_span`` the years of the impacts. Both include
-    their first and last year."""
+    their first and last year. ``levels`` are the levels of this period
+    alone, since the levels members reach by mid century are not those
+    they reach by its end."""
 
     gmst_span: tuple[int, int]
     impact_span: tuple[int, int]
+    levels: list[float] = Field(min_length=1)
 
 
 class WarmingLevelsConfig(_Strict):
@@ -351,6 +355,17 @@ class WarmingLevelsConfig(_Strict):
     that join, "declared" for every member the tree declares, or a table
     of member columns to the values that join. A member of the tree
     that does not join is pooled at no level, and the record lists it.
+
+    Each period gives its own ``levels``. A level's band holds a mean
+    from ``half_width`` below it, included, to ``half_width`` above it,
+    left out, so bands that touch share no mean, and a config whose
+    bands overlap in a period is refused when it is read. Bands are
+    taken as written in decimal, so 1.1 and 1.3 at half_width 0.1
+    touch. For each
+    period and level the record counts the members and the distinct
+    models among them, a model being the values of ``stats.model_dims``,
+    which have to be member columns, and it counts the members in no
+    band of the period.
 
     A leaf is pooled under the level its member has in a period, and
     left out of the periods where it has none. The statistics gain a
@@ -373,11 +388,21 @@ class WarmingLevelsConfig(_Strict):
     sep: str = ","
     reference_period: tuple[int, int]
     offset: float
-    levels: list[float] = Field(min_length=1)
     half_width: float = Field(gt=0)
     smoothing: str = Field(min_length=1)
     join: Union[Literal["declared"], dict[str, list[str]]]
     periods: list[WarmingPeriod] = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _levels_are_given_by_period(cls, data):
+        if isinstance(data, dict) and "levels" in data:
+            raise ValueError(
+                "stats.warming_levels.levels are given in each period, as "
+                "levels in [[stats.warming_levels.periods]], since the levels "
+                "of one period need not be those of another"
+            )
+        return data
 
     @model_validator(mode="after")
     def _join_names_member_columns(self) -> "WarmingLevelsConfig":
@@ -385,6 +410,19 @@ class WarmingLevelsConfig(_Strict):
             _listed(self.join, self.member)
         except ValueError as error:
             raise ValueError(f"stats.warming_levels.{error}") from None
+        return self
+
+    @model_validator(mode="after")
+    def _bands_do_not_overlap(self) -> "WarmingLevelsConfig":
+        for period in self.periods:
+            try:
+                _checked_levels(
+                    period.levels,
+                    self.half_width,
+                    _window_label(*period.impact_span),
+                )
+            except ValueError as error:
+                raise ValueError(f"stats.warming_levels: {error}") from None
         return self
 
     def read_table(self) -> GMSTTable:
@@ -418,10 +456,13 @@ class WarmingLevelsConfig(_Strict):
             table,
             reference_period=tuple(self.reference_period),
             offset=self.offset,
-            levels=self.levels,
             half_width=self.half_width,
             periods=[
-                Period(tuple(period.gmst_span), tuple(period.impact_span))
+                Period(
+                    tuple(period.gmst_span),
+                    tuple(period.impact_span),
+                    tuple(period.levels),
+                )
                 for period in self.periods
             ],
             smoothing=self.smoothing,
@@ -664,6 +705,18 @@ class StatsConfig(_Strict):
                 f"stats.warming_levels.member {unpooled} must be among "
                 f"stats.sample_dims {self.sample_dims}. A warming level "
                 f"pools the members that are at it."
+            )
+        outside = [
+            name
+            for name in self.model_dims or []
+            if name not in self.warming_levels.member
+        ]
+        if outside:
+            raise ValueError(
+                f"stats.model_dims {outside} must be among "
+                f"stats.warming_levels.member {self.warming_levels.member}. "
+                f"The models at a level are counted in the temperature table, "
+                f"which knows only the member columns."
             )
         return self
 
@@ -2533,7 +2586,7 @@ def _level_windows(cfg: MonteCarloPipelineConfig) -> dict[str, tuple[float, str]
             _window_label(*period.impact_span),
         )
         for period in warming.periods
-        for level in sorted(warming.levels)
+        for level in sorted(period.levels)
     }
 
 
@@ -2550,10 +2603,14 @@ def _warming_levels(
     members = list(dict.fromkeys(_bin_member(cfg, leaf.values) for leaf in plan.leaves))
     levels = warming.assign(warming.read_table(), members)
     if not any(levels.windows_of(member) for member in members):
+        declared = {
+            _window_label(*period.impact_span): period.levels
+            for period in warming.periods
+        }
         raise ValueError(
             f"none of the {len(members)} members the tree declares is at "
-            f"any of the levels {list(warming.levels)} in any period, so "
-            f"there is nothing to take statistics of"
+            f"any of the levels of its period {declared}, so there is "
+            f"nothing to take statistics of"
         )
     return levels
 
@@ -2788,7 +2845,10 @@ def _run_reduce(
         "warming_levels": (
             {
                 **warming.record(
-                    dict.fromkeys(_bin_member(cfg, leaf.values) for leaf in plan.leaves)
+                    dict.fromkeys(
+                        _bin_member(cfg, leaf.values) for leaf in plan.leaves
+                    ),
+                    model_cols=cfg.stats.model_dims,
                 ),
                 "join": cfg.stats.warming_levels.join,
             }

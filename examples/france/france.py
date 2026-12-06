@@ -1148,6 +1148,11 @@ def _(WARMING, mo):
         else f"the {sum(len(_v) for _v in WARMING.join.values())} models it "
         "lists join, and every other member is at no level"
     )
+    _levels = " and ".join(
+        ", ".join(f"{_level:g}" for _level in _p.levels)
+        + f" for {_p.gmst_span[0]} to {_p.gmst_span[1]}"
+        for _p in WARMING.periods
+    )
     mo.md(
         f"""
     ## 8. Warming levels
@@ -1161,12 +1166,11 @@ def _(WARMING, mo):
     temperature table, a model under an rcp, has its global mean
     temperature rebased to its own mean over {_start} to {_end} and
     raised by {WARMING.offset:g}, the warming from pre-industrial to that
-    period in AR5. Its mean over a period then picks its level, which
-    holds a mean from {WARMING.half_width:g} below the level to
-    {WARMING.half_width:g} above it. The levels are
-    {", ".join(f"{_level:g}" for _level in WARMING.levels)}. In mid
-    century no model reaches 4 or 5, so those come out empty, and the
-    record says so.
+    period in AR5. Its mean over a period then picks one of the period's
+    levels, whose band holds a mean from {WARMING.half_width:g} below the
+    level, included, to {WARMING.half_width:g} above it, left out. The
+    levels of each period are {_levels}. In mid century no model reaches
+    4 or 5, so those come out empty, and the record says so.
 
     The file names the mortality paper's table, which the Inequality
     Paper read, under `data/external/` of this repository.
@@ -1200,18 +1204,21 @@ def _(WARMING_FILE, mo):
     warming_levels = WARMING.model_copy(update={"periods": PERIODS["physical"]}).assign(
         gmst_table, gmst_table.members
     )
-    _record = warming_levels.record()
+    _record = warming_levels.record(model_cols=["gcm"])
     mo.vstack(
         [
-            mo.md("Members at each level, by period:"),
+            mo.md("Members at each level and in no band, by period:"),
             mo.ui.table(
                 [
-                    {"period": _p, **_counts}
+                    {
+                        "period": _p,
+                        **_counts,
+                        "in no band": _record["n_in_no_band"][_p],
+                    }
                     for _p, _counts in _record["n_members"].items()
                 ],
                 selection=None,
             ),
-            mo.md(f"Members at no level in any period: {_record['in_no_bin']}"),
         ]
     )
     return GMST, PERIODS, WARMING, gmst_table, warming_levels
@@ -1232,7 +1239,7 @@ def _(WARMING, gmst_table, plt, warming_levels):
             linewidth=0.5,
             color="grey",
         )
-    for _level in WARMING.levels:
+    for _level in sorted({_l for _p in WARMING.periods for _l in _p.levels}):
         _ax.axhspan(
             _level - WARMING.half_width, _level + WARMING.half_width, alpha=0.12
         )
@@ -1285,7 +1292,6 @@ def _(
             f'value_col = "{WARMING.value_col}"',
             f"reference_period = {list(WARMING.reference_period)}",
             f"offset = {WARMING.offset}",
-            f"levels = {WARMING.levels}",
             f"half_width = {WARMING.half_width}",
             f'smoothing = "{WARMING.smoothing}"',
         ]
@@ -1302,6 +1308,7 @@ def _(
                 "[[stats.warming_levels.periods]]",
                 f"gmst_span = {list(_period.gmst_span)}",
                 f"impact_span = {list(_period.impact_span)}",
+                f"levels = {list(_period.levels)}",
             ]
         return "\n".join(lines) + "\n"
 

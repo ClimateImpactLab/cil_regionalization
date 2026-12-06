@@ -409,16 +409,18 @@ TEMPERATURES = {
     ("m1", "r85"): (9.0, 9.0),
     ("surrogate_m0_06", "r85"): (1.0, 1.5),
 }
-WARMING = {"levels": [1.5, 2.0, 3.0], "half_width": 0.25, "offset": 0.5}
+LEVELS_AT = [1.5, 2.0, 3.0]
+WARMING = {"half_width": 0.25, "offset": 0.5}
 PERIODS = [(2040, 2059), (2080, 2099)]
 
 
 def _level(temperature: float):
-    """The level a mean temperature is at, by the rule the levels are
-    defined by: within the half-width, the level declared first."""
+    """The level a mean temperature is at, by the bands the levels are
+    defined by: from the half-width below a level, included, to the
+    half-width above it, left out."""
     mean = temperature + WARMING["offset"]
-    for level in WARMING["levels"]:
-        if abs(mean - level) <= WARMING["half_width"]:
+    for level in LEVELS_AT:
+        if level - WARMING["half_width"] <= mean < level + WARMING["half_width"]:
             return level
     return None
 
@@ -461,7 +463,8 @@ def test_warming_levels_pooled_are_xarrays_statistics(weights_dir, tmp_path, met
             "smoothing": "unknown",
             "join": "declared",
             "periods": [
-                {"gmst_span": list(p), "impact_span": list(p)} for p in PERIODS
+                {"gmst_span": list(p), "impact_span": list(p), "levels": LEVELS_AT}
+                for p in PERIODS
             ],
             **WARMING,
         },
@@ -479,7 +482,7 @@ def test_warming_levels_pooled_are_xarrays_statistics(weights_dir, tmp_path, met
             coords={"gcm": LEVELS["gcm"], "rcp": LEVELS["rcp"]},
         )
         span = da.sel(year=slice(lo, hi))
-        for at in WARMING["levels"]:
+        for at in LEVELS_AT:
             members = span.where(level == at)
             if not members.notnull().any():
                 continue

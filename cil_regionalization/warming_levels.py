@@ -4,8 +4,12 @@ A member is one temperature series, named by the columns of the table
 that are not the year or the value, such as a model and a scenario. For
 each period a member's series is rebased to a reference period, an
 offset is added, and the mean over the period's years is taken. The
-member is given the level whose band holds that mean. A mean that lies
-in no band gives the member no level in that period.
+member is given the level of that period whose band holds that mean.
+A band runs from the half-width below its level, included, to the
+half-width above it, left out. Its ends are worked out from the level
+and the half-width as written in decimal, so bands that touch there
+share an end in binary too. A mean in no band gives the member no level
+in that period, and the record counts such members apart.
 
 Nothing here smooths. The series is taken as it is in the table, and
 the caller has to say how it was smoothed, so the record of a run says
@@ -22,7 +26,8 @@ from __future__ import annotations
 import hashlib
 import io
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Iterable, Mapping, NamedTuple, Optional, Sequence
 
@@ -32,7 +37,7 @@ import pandas as pd
 from cil_regionalization.stats import _window_label
 
 _YEAR, _VALUE = "year", "value"
-_TIE_RULE = "the first level declared whose band holds the mean"
+_BAND = "level - half_width <= mean < level + half_width"
 # the value of `join` under which every member declared joins
 EVERY_DECLARED = "declared"
 # why a member of the table is at no level, as the record says it
@@ -52,13 +57,16 @@ class LevelWindow(NamedTuple):
 
 @dataclass(frozen=True)
 class Period:
-    """A calendar period. ``gmst_span`` is the years the temperature is
-    averaged over to pick a member's level, and ``impact_span`` the
-    years of the impacts that go under that level. Both include their
-    first and last year, and the two may differ."""
+    """A calendar period and its warming levels. ``gmst_span`` is the
+    years the temperature is averaged over to pick a member's level, and
+    ``impact_span`` the years of the impacts that go under that level.
+    Both include their first and last year, and the two may differ.
+    ``levels`` are the levels a member can be at in this period, and
+    another period may have others."""
 
     gmst_span: tuple[int, int]
     impact_span: tuple[int, int]
+    levels: tuple[float, ...]
 
     @property
     def label(self) -> str:
@@ -175,6 +183,22 @@ def _level_label(level: float) -> str:
     return f"{level:g}"
 
 
+def _written(value: float) -> str:
+    """The shortest decimal that reads back as ``value``, which is the
+    number as a config writes it."""
+    text = repr(float(value))
+    return text[:-2] if text.endswith(".0") else text
+
+
+def _band_ends(level: float, half_width: float) -> tuple[Fraction, Fraction]:
+    """The lower and the upper end of the band of ``level``, exact, from
+    the level and ``half_width`` as written in decimal. Two bands that
+    touch in decimal share an end, where in binary 1.1 + 0.1 is a step
+    above 1.3 - 0.1."""
+    level, half_width = Fraction(_written(level)), Fraction(_written(half_width))
+    return level - half_width, level + half_width
+
+
 def _span(name: str, span) -> tuple[int, int]:
     try:
         first, last = span
@@ -199,7 +223,6 @@ class WarmingLevels:
     table: GMSTTable
     reference_period: tuple[int, int]
     offset: float
-    levels_declared: tuple[float, ...]
     half_width: float
     periods: tuple[Period, ...]
     smoothing: str
@@ -253,12 +276,34 @@ class WarmingLevels:
             if level is not None
         )
 
-    def record(self, members: Optional[Iterable[Sequence[str]]] = None) -> dict:
+    def record(
+        self,
+        members: Optional[Iterable[Sequence[str]]] = None,
+        *,
+        model_cols: Sequence[str],
+    ) -> dict:
         """What a manifest says of a run, as plain values. ``members``
         are the members of the run, the members that join if it is left
-        out. Every member of the table that does not join is under
-        ``excluded`` with the reason. Raises if a member of the run has
-        no row in the table, or a member that joins is not in the run."""
+        out. In each period it counts the members at each level and the
+        distinct models among them, a model being the values of
+        ``model_cols``, and the members in no band. A member's
+        ``warming_level`` is None in a period where it is in no band,
+        and no list of such members says it again. Every member of the
+        table that does not join is under ``excluded`` with the reason.
+        Raises if a member of the run has no row in the table, a member
+        that joins is not in the run, or ``model_cols`` names a column
+        that is not a member column."""
+        model_cols = list(model_cols)
+        if not model_cols:
+            raise ValueError("model_cols must name at least one member column")
+        stray = [name for name in model_cols if name not in self.member_cols]
+        if stray:
+            raise ValueError(
+                f"model_cols {stray} are not among the member columns "
+                f"{list(self.member_cols)}; a model is counted among the "
+                f"members at a level"
+            )
+        of_model = [self.member_cols.index(name) for name in model_cols]
         run = set(
             self.levels
             if members is None
@@ -277,17 +322,24 @@ class WarmingLevels:
             return dict(zip(self.member_cols, member))
 
         counts = {
-            label: {_level_label(level): 0 for level in self.levels_declared}
-            for label in labels
+            period.label: {_level_label(level): 0 for level in period.levels}
+            for period in self.periods
         }
-        unassigned: dict[str, list[dict]] = {label: [] for label in labels}
+        in_no_band = {label: 0 for label in labels}
+        models: dict[str, dict[str, set]] = {
+            period.label: {_level_label(level): set() for level in period.levels}
+            for period in self.periods
+        }
         entries = []
         for member in used:
             for label, level in zip(labels, self.levels[member]):
                 if level is None:
-                    unassigned[label].append(named(member))
+                    in_no_band[label] += 1
                 else:
                     counts[label][_level_label(level)] += 1
+                    models[label][_level_label(level)].add(
+                        tuple(member[i] for i in of_model)
+                    )
             entries.append(
                 {
                     "member": named(member),
@@ -303,24 +355,24 @@ class WarmingLevels:
             "reference_period": list(self.reference_period),
             "offset": self.offset,
             "half_width": self.half_width,
-            "levels": list(self.levels_declared),
-            "tie": _TIE_RULE,
+            "band": _BAND,
+            "model_cols": model_cols,
             "periods": [
                 {
                     "window": period.label,
                     "gmst_span": list(period.gmst_span),
                     "impact_span": list(period.impact_span),
+                    "levels": list(period.levels),
                 }
                 for period in self.periods
             ],
             "members": entries,
             "n_members": counts,
-            "unassigned": unassigned,
-            "in_no_bin": [
-                named(member)
-                for member in used
-                if all(level is None for level in self.levels[member])
-            ],
+            "n_models": {
+                label: {level: len(held) for level, held in at.items()}
+                for label, at in models.items()
+            },
+            "n_in_no_band": in_no_band,
             "excluded": [
                 {
                     "member": named(member),
@@ -329,6 +381,35 @@ class WarmingLevels:
                 for member in self.excluded
             ],
         }
+
+
+def _checked_levels(
+    levels: Sequence[float], half_width: float, period: str
+) -> tuple[float, ...]:
+    """``levels`` as numbers, in the order given. Raises if there are
+    none, if two are the same or one is not a number, or if the bands of
+    two overlap as declared, in decimal. Two bands that touch do not,
+    since a band leaves out its upper end."""
+    half_width = float(half_width)
+    if not math.isfinite(half_width) or half_width <= 0:
+        raise ValueError(f"half_width has to be above zero; got {half_width}")
+    levels = tuple(float(level) for level in levels)
+    if not levels:
+        raise ValueError(f"period {period} must list at least one warming level")
+    if len(set(levels)) != len(levels) or not all(map(math.isfinite, levels)):
+        raise ValueError(
+            f"the levels of period {period} have to be distinct numbers; got "
+            f"{list(levels)}"
+        )
+    ordered = sorted(levels)
+    for below, above in zip(ordered, ordered[1:]):
+        if _band_ends(below, half_width)[1] > _band_ends(above, half_width)[0]:
+            raise ValueError(
+                f"the declared bands of levels {_written(below)} and "
+                f"{_written(above)} overlap with half_width {_written(half_width)} "
+                f"in period {period}. A mean in both would have two levels."
+            )
+    return levels
 
 
 def _listed(
@@ -407,7 +488,6 @@ def assign_warming_levels(
     *,
     reference_period: tuple[int, int],
     offset: float,
-    levels: Sequence[float],
     half_width: float,
     periods: Sequence[Period],
     smoothing: str,
@@ -417,10 +497,12 @@ def assign_warming_levels(
 
     A member's series is rebased by taking off its own mean over
     ``reference_period`` and adding ``offset``. Its mean over a
-    period's ``gmst_span`` then picks the level. A level holds a mean
-    from ``half_width`` below it to ``half_width`` above it, both ends
-    included. Two bands may share an end and may not overlap. A mean
-    on a shared end goes to the level declared first.
+    period's ``gmst_span`` then picks one of the period's ``levels``. A
+    level holds a mean from ``half_width`` below it, included, to
+    ``half_width`` above it, left out, so two bands may touch and a mean
+    where they do is in the upper one. The ends are worked out from the
+    level and ``half_width`` as written in decimal, so 1.1 and 1.3 at
+    0.1 touch at 1.2. Two bands of a period may not overlap.
 
     ``smoothing`` says how the series in the table was smoothed, in
     words, and goes into the record as it is. Nothing is smoothed
@@ -442,19 +524,6 @@ def assign_warming_levels(
             "smoothing has to say how the series in the table was smoothed. "
             "Write 'unknown' if nobody knows."
         )
-    levels = tuple(float(level) for level in levels)
-    if not levels:
-        raise ValueError("levels must list at least one warming level")
-    if len(set(levels)) != len(levels) or not all(map(math.isfinite, levels)):
-        raise ValueError(f"levels have to be distinct numbers; got {list(levels)}")
-    ordered = sorted(levels)
-    for below, above in zip(ordered, ordered[1:]):
-        if below + half_width > above - half_width:
-            raise ValueError(
-                f"the bands of levels {below:g} and {above:g} overlap with "
-                f"half_width {half_width:g}. A mean in both would have two "
-                f"levels."
-            )
     periods = tuple(periods)
     if not periods:
         raise ValueError("periods must list at least one period")
@@ -466,6 +535,17 @@ def assign_warming_levels(
         raise ValueError(
             f"two periods have the same impact years, so the same label: {labels}"
         )
+    periods = tuple(
+        replace(period, levels=_checked_levels(period.levels, half_width, label))
+        for period, label in zip(periods, labels)
+    )
+    bands = [
+        [
+            (level, *(float(end) for end in _band_ends(level, half_width)))
+            for level in period.levels
+        ]
+        for period in periods
+    ]
 
     def years_of(span) -> list[int]:
         return list(range(int(span[0]), int(span[1]) + 1))
@@ -513,7 +593,7 @@ def assign_warming_levels(
         base = values(member, series, reference_period, "the reference period")
         reference = math.fsum(base) / len(base)
         member_means, member_levels = [], []
-        for period in periods:
+        for period, band in zip(periods, bands):
             span = values(member, series, period.gmst_span, "the period")
             # each year is rebased, and then the mean is taken
             rebased = [(value - reference) + offset for value in span]
@@ -521,11 +601,7 @@ def assign_warming_levels(
             member_means.append(mean)
             member_levels.append(
                 next(
-                    (
-                        level
-                        for level in levels
-                        if level - half_width <= mean <= level + half_width
-                    ),
+                    (level for level, low, high in band if low <= mean < high),
                     None,
                 )
             )
@@ -535,7 +611,6 @@ def assign_warming_levels(
         table=table,
         reference_period=reference_period,
         offset=offset,
-        levels_declared=levels,
         half_width=half_width,
         periods=periods,
         smoothing=smoothing,
