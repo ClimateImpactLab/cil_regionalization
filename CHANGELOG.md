@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New: a weight reads a table of one value per source unit with `[weights.unit_table]`, in polygon mode, split over a unit's pieces by covered area, with a unit the table has no row or no value for refused or marked "missing" as `on_missing` declares, and the table's hash and the units it lacks in the manifest.
 - An extensive `regroup` measures a group none of whose targets has any basis by their weights, as `apply_weights` measures such a target, where its share was NaN, and `target_basis` gives each target's summed weights in a column 'weights'.
   A basis frame made without `target_basis` needs a 'weights' column where an extensive group has no basis.
 - An intensive `regroup` refuses a group none of whose targets has any basis, where it gave NaN, since a target's share of the fallback basis is in neither the raw column nor the per-destination weights.

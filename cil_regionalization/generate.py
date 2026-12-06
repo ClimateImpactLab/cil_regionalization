@@ -37,7 +37,7 @@ def check_inputs_exist(cfg: Config) -> list[str]:
     """A message for each input of ``cfg`` that is not on the local disk.
     The inputs checked are regions.path and source.path unless they are
     ``gs://`` URIs, which are read and hashed when the run reads them, and
-    each weight raster on the local backend."""
+    each weight raster and unit table on the local backend."""
     problems: list[str] = []
     if (
         cfg.regions.path is not None
@@ -57,6 +57,11 @@ def check_inputs_exist(cfg: Config) -> list[str]:
                 continue
             if w.raster is not None and not Path(w.raster).exists():
                 problems.append(f"weights.{w.name}.raster does not exist: {w.raster}")
+            table = w.unit_table
+            if table is not None and not Path(table.path).exists():
+                problems.append(
+                    f"weights.{w.name}.unit_table.path does not exist: {table.path}"
+                )
     return problems
 
 

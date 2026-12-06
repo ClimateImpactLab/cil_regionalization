@@ -200,12 +200,32 @@ class SourceConfig(_Strict):
     coverage_threshold: float = Field(default=0.999, gt=0, le=1)
 
 
+class UnitTableConfig(_Strict):
+    """A table of one value per source unit, a CSV or parquet file, as a
+    weight's source. ``keys`` maps each key column of the table to the
+    ``[source]`` id field it holds, and ``column`` names the column of
+    values. ``split`` says how a unit that straddles regions shares its
+    value. "area" gives each piece the unit's value times the piece's
+    share of the unit's covered area, which a table cannot say for
+    itself. ``on_missing`` says what a unit gets when the table has no
+    row for it or a NaN, "error" refusing the run and "nan" giving it no
+    weight with the method "missing". Neither has a default."""
+
+    path: str = Field(min_length=1)
+    keys: dict[str, str] = Field(min_length=1)
+    column: str = Field(min_length=1)
+    split: Optional[Literal["area"]] = None
+    on_missing: Optional[Literal["error", "nan"]] = None
+
+
 class WeightConfig(_Strict):
     """One weight of the run. Every weight but ``area`` needs its
     ``fallback`` and its ``kind``, which have no default, and the area
     weight takes neither, since its total is the region's own area and it
     reads no raster. A BigQuery weight names the ``column`` of its
-    ``table`` that holds its values."""
+    ``table`` that holds its values. A ``unit_table`` weight reads a table
+    of one value per source unit in place of a raster, in polygon mode,
+    and takes no ``kind``."""
 
     name: str = Field(min_length=1)
     raster: Optional[str] = None
@@ -213,6 +233,7 @@ class WeightConfig(_Strict):
     column: Optional[str] = Field(default=None, min_length=1)
     fallback: Optional[FallbackPolicy] = None
     kind: Optional[WeightKind] = None
+    unit_table: Optional[UnitTableConfig] = None
 
 
 class LocalBackendOptions(_Strict):
@@ -457,6 +478,9 @@ class Config(_Strict):
             seen.add(n)
 
         for w in self.weights:
+            if w.unit_table is not None:
+                self._check_unit_table(w)
+                continue
             if w.name == "area":
                 if w.raster is not None or w.table is not None:
                     raise ValueError(
@@ -505,6 +529,56 @@ class Config(_Strict):
                         f"column of the table that holds the weight's values"
                     )
         return self
+
+    def _check_unit_table(self, w: WeightConfig) -> None:
+        """Raises unless the unit-table weight ``w`` declares what has no
+        default and nothing of a raster or a BigQuery weight, in polygon
+        mode on the local backend."""
+        given = [k for k in ("raster", "table", "column", "kind") if getattr(w, k)]
+        if given:
+            raise ValueError(
+                f"weights.{w.name} reads weights.{w.name}.unit_table and takes "
+                f"no {_listed(given)}, which belong to a raster or a BigQuery "
+                f"weight"
+            )
+        if w.name == "area":
+            raise ValueError(
+                "weights.area is the regions' own area and takes no unit_table"
+            )
+        if w.fallback is None:
+            raise ValueError(
+                f"weights.{w.name} needs weights.{w.name}.fallback, what a region "
+                f"whose {w.name} total is zero gets: area, zero, error or nan"
+            )
+        table = w.unit_table
+        if table.split is None:
+            raise ValueError(
+                f"weights.{w.name}.unit_table.split has no default. A table holds "
+                f"nothing below a source unit, so how a unit that straddles "
+                f"regions shares its value is declared: 'area'"
+            )
+        if table.on_missing is None:
+            raise ValueError(
+                f"weights.{w.name}.unit_table.on_missing has no default: 'error' "
+                f"refuses a source unit the table has no value for, and 'nan' "
+                f"gives it no weight with the method 'missing'"
+            )
+        if self.source is None:
+            raise ValueError(
+                f"weights.{w.name}.unit_table holds a value per source unit, so "
+                f"it needs polygon source units from [source], not [grid]"
+            )
+        if self.backend.kind != "local":
+            raise ValueError(
+                f"weights.{w.name}.unit_table is read by backend.kind = 'local'"
+            )
+        missing = [f for f in table.keys.values() if f not in self.source.id_fields]
+        if missing or sorted(table.keys.values()) != sorted(self.source.id_fields):
+            raise ValueError(
+                f"weights.{w.name}.unit_table.keys has to map a table column to "
+                f"each of source.id_fields {self.source.id_fields}, and maps to "
+                f"{list(table.keys.values())}"
+            )
 
 
 def load_config(path: str | Path) -> Config:
@@ -555,6 +629,9 @@ def _resolve_paths(data: dict[str, Any], base: Path) -> None:
         for w in weights:
             if isinstance(w, dict) and "raster" in w and isinstance(w["raster"], str):
                 w["raster"] = _resolve(w["raster"])
+            table = w.get("unit_table") if isinstance(w, dict) else None
+            if isinstance(table, dict) and isinstance(table.get("path"), str):
+                table["path"] = _resolve(table["path"])
 
     output = data.get("output")
     if isinstance(output, dict) and "dir" in output and isinstance(output["dir"], str):
