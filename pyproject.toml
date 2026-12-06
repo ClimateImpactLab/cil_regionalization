@@ -8,7 +8,7 @@ version = "0.5.0"
 description = "Config-driven segment weights mapping climate grid cells to regions, with local and BigQuery backends producing identical schemas."
 requires-python = ">=3.10"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 authors = [
     { name = "Climate Impact Lab" },
 ]
