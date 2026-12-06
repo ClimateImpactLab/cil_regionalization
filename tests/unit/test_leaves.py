@@ -571,7 +571,7 @@ class TestFooter:
         path, _ = _write(_leaf(), tmp_path, identity=identity)
         assert read_leaf_footer(path) == {
             **identity,
-            "format_version": 4,
+            "format_version": 5,
             "targets_per_group": 2,
             "n_targets": 5,
             "target_digest": _targets().digest,
@@ -639,7 +639,7 @@ class TestReadGroups:
     @staticmethod
     def _expect(rows: int = 15, **changed) -> dict:
         return {
-            "format_version": 4,
+            "format_version": 5,
             "targets_per_group": 2,
             "n_targets": 5,
             "target_digest": _targets().digest,

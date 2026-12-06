@@ -2251,7 +2251,7 @@ class TestLeafFiles:
                 )
             assert pq.read_metadata(path).num_row_groups == 2
             assert read_leaf_footer(path) == {
-                "format_version": 4,
+                "format_version": 5,
                 "targets_per_group": 1,
                 "n_targets": 2,
                 "target_digest": manifest["targets"]["digest"],
@@ -2296,7 +2296,7 @@ class TestLeafFiles:
         ]
         assert manifest["complete"] is True
         assert manifest["stem"] == "statistics"
-        assert manifest["format_version"] == 4
+        assert manifest["format_version"] == 5
         assert manifest["targets_per_group"] == 1
         assert manifest["rows_per_group"] == [24, 24]
         assert manifest["schema"] == [
@@ -2329,7 +2329,7 @@ class TestLeafFiles:
                 "coverage": entry["coverage"],
                 "target_coverage": {
                     "left_out": {"no weight": [], "no data": []},
-                    "partial": [],
+                    "n_without_basis": 0,
                 },
                 "mass_balance_rel_error": entry["mass_balance_rel_error"],
                 "size": path.stat().st_size,
@@ -2425,7 +2425,8 @@ class TestLeafFiles:
         assert manifest["leaves_manifest"] == expected
         assert result.paths["leaves_manifest"] == expected
         assert manifest["artifact_sha256"] == hashes
-        assert "leaf_file" not in manifest["leaves"][0]
+        assert "leaves" not in manifest
+        assert "leaf_file" not in manifest["leaf_runs"][0]
 
         result = run_pipeline(
             _pipeline_cfg(weights_dir, tree, tmp_path / "without", levels=_LEVELS)
@@ -3157,11 +3158,11 @@ class TestTargetCoverage:
         by_leaf = {tuple(e["leaf"]): e["target_coverage"] for e in leaves["leaves"]}
         assert by_leaf["k0", "z1"] == {
             "left_out": {"no weight": [], "no data": [["T2"]]},
-            "partial": [[["T1"], share]],
+            "n_without_basis": 0,
         }
         assert by_leaf["k1", "z2"] == {
             "left_out": {"no weight": [], "no data": []},
-            "partial": [],
+            "n_without_basis": 0,
         }
 
     def test_a_reduce_gives_the_shares_of_the_leaves_it_pools(
@@ -3221,15 +3222,13 @@ class TestTargetCoverage:
             leaf[leaf["unit_id"] != "u2"].to_parquet(path, index=False)
         with caplog.at_level("WARNING"):
             result = run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
-        share = self._t1_share(weights_dir)
         assert self._said(caplog, "source units") == [
             "6 of 6 leaves: source coverage: 1 absent_from_data source units "
             "(first 1: [['u2']]), skipped; see coverage in the manifest"
         ]
         assert self._said(caplog, "targets are left out") == [
-            f"6 of 6 leaves: 1 of 2 targets are left out (no data: 1) and 1 "
-            f"rest on part of their area_raw (smallest share {share:.3g}, in "
-            f"column 'weight_share'); see target_coverage in the manifest"
+            "6 of 6 leaves: 1 of 2 targets are left out (no data: 1); see "
+            "target_coverage in the manifest"
         ]
         err = capfd.readouterr().err
         assert "AppliedResult.targets" not in err
@@ -3436,7 +3435,7 @@ class TestReduce:
         leaves = json.loads(
             (out / "leaves" / "statistics.leaves.manifest.json").read_text()
         )
-        assert leaves["format_version"] == 4
+        assert leaves["format_version"] == 5
 
     def test_two_workers_give_the_same_bits(self, weights_dir, tmp_path):
         raw, whole, out = self._aggregated(weights_dir, tmp_path, weighted=True)
@@ -3830,7 +3829,7 @@ class TestReduce:
             manifest["artifact_sha256"]
             == _leaves_manifest(out)["aggregation"]["artifact"]["sha256"]
         )
-        assert manifest["n_leaves"] == 6 and len(manifest["leaves"]) == 6
+        assert manifest["n_leaves"] == 6 and "leaves" not in manifest
         assert manifest["model_weights_record"]["members"]["z0"] == {
             "row": "z0",
             "weight": 0.6,

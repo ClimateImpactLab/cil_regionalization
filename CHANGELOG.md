@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A leaf's record counts its targets with no basis in any year, in leaf format version 5, where it listed each target below a share of 1 with its share, and version 4 leaves are still read.
+- Where a run writes a leaves manifest, its statistics manifest names it by path and hash and keeps of each leaf only `leaf_runs`, in place of a copy of every leaf's record.
+  A reader of a statistics manifest's `leaves` reads them from the leaves manifest it names.
 - New: `[data] level_coords` names the NetCDF coordinate that holds each tree level, checks it against the leaf's level as text, refusing the file where they differ, and leaves it out, so a NetCDF tree that carries its levels as coordinates runs from a config.
 - New: a weight reads a table of one value per source unit with `[weights.unit_table]`, in polygon mode, split over a unit's pieces by covered area, with a unit the table has no row or no value for refused or marked "missing" as `on_missing` declares, and the table's hash and the units it lacks in the manifest.
 - An extensive `regroup` measures a group none of whose targets has any basis by their weights, as `apply_weights` measures such a target, where its share was NaN, and `target_basis` gives each target's summed weights in a column 'weights'.

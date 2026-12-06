@@ -1638,6 +1638,17 @@ and again when every leaf has succeeded. A run that would write a
 leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
 
+A leaf's record lists the targets it leaves out and counts, in
+``n_without_basis``, those with no basis in any of its years. It
+holds no share, since a share is taken over the years of a window,
+and only the statistics know the windows. Where a leaves manifest
+is written, the statistics manifest names it by path and hash and
+keeps of each leaf only what its own run knows, the rows its window
+means came to and the peak memory of its worker, under
+``leaf_runs``. A run that writes no leaves keeps each leaf's record
+under ``leaves``. Leaves are written in format version 5 and
+version 4 is read as well.
+
 | key | type | default |
 | --- | --- | --- |
 | `dir` | str, not empty | required |
@@ -1976,6 +1987,17 @@ and again when every leaf has succeeded. A run that would write a
 leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
 
+A leaf's record lists the targets it leaves out and counts, in
+``n_without_basis``, those with no basis in any of its years. It
+holds no share, since a share is taken over the years of a window,
+and only the statistics know the windows. Where a leaves manifest
+is written, the statistics manifest names it by path and hash and
+keeps of each leaf only what its own run knows, the rows its window
+means came to and the peak memory of its worker, under
+``leaf_runs``. A run that writes no leaves keeps each leaf's record
+under ``leaves``. Leaves are written in format version 5 and
+version 4 is read as well.
+
 | key | type | default |
 | --- | --- | --- |
 | `dir` | str, not empty | required |
@@ -2226,6 +2248,17 @@ manifest is written with ``"complete": false`` before the first leaf
 and again when every leaf has succeeded. A run that would write a
 leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
+
+A leaf's record lists the targets it leaves out and counts, in
+``n_without_basis``, those with no basis in any of its years. It
+holds no share, since a share is taken over the years of a window,
+and only the statistics know the windows. Where a leaves manifest
+is written, the statistics manifest names it by path and hash and
+keeps of each leaf only what its own run knows, the rows its window
+means came to and the peak memory of its worker, under
+``leaf_runs``. A run that writes no leaves keeps each leaf's record
+under ``leaves``. Leaves are written in format version 5 and
+version 4 is read as well.
 
 | key | type | default |
 | --- | --- | --- |

@@ -34,7 +34,13 @@ from cil_regionalization.apply import DENOMINATOR_COLUMN, NUMERATOR_COLUMN, SHAR
 # 2 held none
 # 4: a ratio's leaf holds its numerator and denominator after the share,
 # and its rows whose denominator sums to zero
-FORMAT_VERSION = 4
+# 5: a leaf's record in the leaves manifest counts its targets with no
+# basis in any year, where version 4 listed each target below a share of
+# 1 with its share
+FORMAT_VERSION = 5
+# the versions a reader takes. Nothing read a version 4 record's list,
+# so a version 4 leaf is read as it is.
+READ_FORMATS = (4, 5)
 # the columns of a leaf that are values and not dimensions, besides its
 # own value
 VALUE_COLUMNS = (SHARE_COLUMN, NUMERATOR_COLUMN, DENOMINATOR_COLUMN)
@@ -297,11 +303,11 @@ class TargetTable:
         if TARGETS_KEY not in metadata:
             raise ValueError(f"{path} is not a target table")
         footer = json.loads(metadata[TARGETS_KEY])
-        if footer.get("format_version") != FORMAT_VERSION:
+        if footer.get("format_version") not in READ_FORMATS:
             raise ValueError(
                 f"{path} is a target table of format version "
                 f"{footer.get('format_version')}, and this version of the library "
-                f"reads version {FORMAT_VERSION}. Write the leaves again."
+                f"reads versions {list(READ_FORMATS)}. Write the leaves again."
             )
         id_fields = tuple(footer["id_fields"])
         id_types = tuple(

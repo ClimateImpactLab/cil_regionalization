@@ -113,7 +113,12 @@ else:  # pragma: no cover
     import tomli as tomllib
 
 from cil_regionalization import leaves as leaf_format
-from cil_regionalization.apply import SHARE_COLUMN, WeightsArtifact, apply_weights
+from cil_regionalization.apply import (
+    SHARE_COLUMN,
+    WeightsArtifact,
+    apply_weights,
+    targets_line,
+)
 from cil_regionalization.config import SourceUnitPolicies, _Strict
 from cil_regionalization.joins import (
     JoinConfig,
@@ -690,7 +695,18 @@ class PipelineOutputConfig(_Strict):
     manifest is written with ``"complete": false`` before the first leaf
     and again when every leaf has succeeded. A run that would write a
     leaf another stem's manifest lists is refused, and ``write_reduced``
-    is refused under stage ``reduce``."""
+    is refused under stage ``reduce``.
+
+    A leaf's record lists the targets it leaves out and counts, in
+    ``n_without_basis``, those with no basis in any of its years. It
+    holds no share, since a share is taken over the years of a window,
+    and only the statistics know the windows. Where a leaves manifest
+    is written, the statistics manifest names it by path and hash and
+    keeps of each leaf only what its own run knows, the rows its window
+    means came to and the peak memory of its worker, under
+    ``leaf_runs``. A run that writes no leaves keeps each leaf's record
+    under ``leaves``. Leaves are written in format version 5 and
+    version 4 is read as well."""
 
     dir: str = Field(min_length=1)
     write_leaves: bool = False
@@ -1443,8 +1459,26 @@ def run_pipeline(
         # pooled, and in what order, is as it was
         _ordered(combined, cfg).to_parquet(reduced_path, index=False)
     _log_memory("after writes")
+    if plan.leaves_manifest_path is not None:
+        # the leaves manifest holds each leaf's record, and this run
+        # keeps what it alone knows of each
+        of_leaves = {
+            "leaf_runs": [
+                {
+                    "leaf": o["leaf"],
+                    "rows_reduced": o["rows_reduced"],
+                    "worker_peak_gb": o["worker_peak_gb"],
+                }
+                for o in outcomes
+            ],
+            "leaves_manifest_sha256": leaf_format.file_sha256(
+                plan.leaves_manifest_path
+            ),
+        }
+    else:
+        of_leaves = {"leaves": outcomes}
     manifest = {
-        "leaves": outcomes,
+        **of_leaves,
         "n_leaves": len(outcomes),
         "stage": stage,
         "leaves_manifest": (
@@ -1510,17 +1544,27 @@ def run_pipeline(
     )
 
 
-def _leaf_targets(report) -> dict:
+def _leaf_targets(report, without_basis: int) -> dict:
     """What `apply_weights` reported of one leaf's targets, as plain
-    values."""
+    values, those it leaves out, and how many of the rest have no basis
+    in any year of the leaf. No share is kept, since each statistic
+    takes its share from the rows of its window."""
     return {
         "basis": report.basis,
         "left_out": {
             reason: [list(key) for key in ids]
             for reason, ids in report.left_out.items()
         },
-        "partial": [[list(key), share] for key, share in report.partial],
+        "n_without_basis": without_basis,
     }
+
+
+def _without_basis(frame: pd.DataFrame, id_fields: list[str]) -> int:
+    """How many targets of a leaf's rows have no basis behind any of
+    them, a share of zero or none in every year. That holds whatever
+    the windows, so the aggregate can say it."""
+    largest = frame.groupby(id_fields, sort=False, observed=True)[SHARE_COLUMN].max()
+    return int((largest.fillna(0.0) <= 0.0).sum())
 
 
 # The kinds of line the leaves keep, each with the manifest field that
@@ -1569,7 +1613,7 @@ def _split_targets(outcomes: list[dict]) -> Optional[dict]:
     """The targets every leaf leaves out, by reason, with the basis the
     shares are taken against, or None if no leaf was weighted. Each
     outcome's ``target_coverage`` is rewritten in place to the targets
-    it leaves out that not every leaf does, and its partial ones."""
+    it leaves out that not every leaf does."""
     reports = [
         o["target_coverage"] for o in outcomes if o.get("target_coverage") is not None
     ]
@@ -1596,7 +1640,7 @@ def _split_targets(outcomes: list[dict]) -> Optional[dict]:
                 ]
                 for reason in reasons
             },
-            "partial": report["partial"],
+            "n_without_basis": report["n_without_basis"],
         }
     return {
         "basis": reports[0]["basis"],
@@ -2199,11 +2243,11 @@ def _load_leaves_document(path: Path) -> tuple[dict, str]:
             f"it did not finish, so its leaves are not all there. Run stage "
             f"'aggregate' again."
         )
-    if document["format_version"] != leaf_format.FORMAT_VERSION:
+    if document["format_version"] not in leaf_format.READ_FORMATS:
         raise ValueError(
             f"the leaves under {path} have layout version "
             f"{document['format_version']}, and this version of the library "
-            f"reads version {leaf_format.FORMAT_VERSION}. Write the leaves "
+            f"reads versions {list(leaf_format.READ_FORMATS)}. Write the leaves "
             f"again with stage 'aggregate'."
         )
     return document, hashlib.sha256(raw).hexdigest()
@@ -2704,7 +2748,6 @@ def _run_reduce(
     _write_parquet(stats, plan.stats_path)
     declared = {leaf.values for leaf in plan.leaves}
     manifest = {
-        "leaves": entries,
         "n_leaves": len(entries),
         "stage": stage,
         "leaves_manifest": str(plan.leaves_manifest_path),
@@ -3258,7 +3301,20 @@ def _process_leaf(task: tuple) -> dict:
                     policies=policies,
                     group_col=data_cfg.group_col,
                 )
-            said = list(held)
+            id_fields = list(artifact.schema.id_fields)
+            # a leaf says the targets it leaves out and those with no
+            # basis in any of its years, and no share, since a share is
+            # taken over the years of a window, which the leaf does not
+            # know
+            without_basis = _without_basis(applied.frame, id_fields)
+            said = [(kind, line) for kind, line in held if kind != "targets"]
+            line = targets_line(
+                applied.targets,
+                len(artifact.frame[id_fields].drop_duplicates()),
+                without_basis=without_basis,
+            )
+            if line is not None:
+                said.append(("targets", line))
             # The share stays on every row, so the window means and the
             # statistics take theirs from the rows they are taken over.
             out_frame = applied.frame
@@ -3266,7 +3322,7 @@ def _process_leaf(task: tuple) -> dict:
             # summed from
             if applied.parts is not None:
                 leaf_frame = applied.parts
-            targets = _leaf_targets(applied.targets)
+            targets = _leaf_targets(applied.targets, without_basis)
             coverage = applied.coverage.counts
             balance = applied.mass_balance
             rel_error = balance.rel_error if balance is not None else None
