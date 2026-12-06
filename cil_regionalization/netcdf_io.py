@@ -45,6 +45,7 @@ def read_netcdf_leaf(
     region_col: str,
     region_labels: str | None = None,
     kind: str | None = None,
+    level_coords: dict[str, tuple[str, str | None]] | None = None,
 ) -> pd.DataFrame:
     """One NetCDF leaf as a long frame, one row per combination of the
     dimensions of ``variables``.
@@ -65,6 +66,11 @@ def read_netcdf_leaf(
     caught. Also raises if a variable is missing, if ``region_dim`` is
     not one of their dimensions, if ``region_labels`` is missing or not
     on ``region_dim`` alone, or if ``region_col`` is already a column.
+
+    ``level_coords`` maps a coordinate to the tree level it holds and
+    the leaf's value of that level. Each has to be there, hold one
+    value and equal that value as text, and is left out of the frame.
+    Raises naming the file and both values where one differs.
 
     In the mortality and labor Monte Carlo trees the effect of climate
     change is ``rebased`` from a ``...-combined.nc4`` file minus
@@ -118,6 +124,7 @@ def read_netcdf_leaf(
                     f"({region_dim!r},)"
                 )
             ds = ds.assign_coords({region_dim: labels.values.astype(str)})
+        ds = _checked_levels(ds, path, level_coords or {})
         frame = ds[variables].to_dataframe().reset_index()
     if region_dim != region_col:
         if region_col in frame.columns:
@@ -127,6 +134,38 @@ def read_netcdf_leaf(
             )
         frame = frame.rename(columns={region_dim: region_col})
     return frame
+
+
+def _checked_levels(ds, path, level_coords: dict):
+    """``ds`` without the coordinates of ``level_coords``, each checked
+    against its leaf's level value as text."""
+    for coord, (level, expected) in level_coords.items():
+        if coord not in ds.coords:
+            raise ValueError(
+                f"NetCDF leaf {path} has no coordinate {coord!r}, which "
+                f"data.level_coords says holds level {level!r} (coordinates: "
+                f"{sorted(ds.coords)})"
+            )
+        values = np.atleast_1d(ds[coord].values)
+        if values.size != 1:
+            raise ValueError(
+                f"NetCDF leaf {path}: coordinate {coord!r}, which "
+                f"data.level_coords says holds level {level!r}, holds "
+                f"{values.size} values, and a level holds one in a leaf"
+            )
+        value = values[0]
+        held = value.decode() if isinstance(value, bytes) else str(value)
+        if held != str(expected):
+            raise ValueError(
+                f"NetCDF leaf {path}: coordinate {coord!r} holds {held!r} and "
+                f"the leaf's level {level!r} is {str(expected)!r}. The file and "
+                f"its place in the tree disagree."
+            )
+        if coord in ds.dims:
+            ds = ds.squeeze(coord, drop=True)
+        else:
+            ds = ds.drop_vars(coord)
+    return ds
 
 
 def read_netcdf_grid(

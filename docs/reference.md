@@ -1033,6 +1033,7 @@ read_netcdf_leaf(
     region_col: str,
     region_labels: str | None = None,
     kind: str | None = None,
+    level_coords: dict[str, tuple[str, str | None]] | None = None,
 ) -> pd.DataFrame
 ```
 
@@ -1055,6 +1056,11 @@ ratio whose units have no percent sign, or that has no units, is not
 caught. Also raises if a variable is missing, if ``region_dim`` is
 not one of their dimensions, if ``region_labels`` is missing or not
 on ``region_dim`` alone, or if ``region_col`` is already a column.
+
+``level_coords`` maps a coordinate to the tree level it holds and
+the leaf's value of that level. Each has to be there, hold one
+value and equal that value as text, and is left out of the frame.
+Raises naming the file and both values where one differs.
 
 In the mortality and labor Monte Carlo trees the effect of climate
 change is ``rebased`` from a ``...-combined.nc4`` file minus
@@ -1475,6 +1481,14 @@ would. A leaf or histclim file that holds statistics is refused by
 its name, and a NetCDF file's dimensions and coordinates count as
 its columns.
 
+``level_coords`` maps a tree level to the NetCDF coordinate that
+holds it in each leaf, as agriculture's leaves carry batch, rcp,
+gcm, ssp and their iam as ``model``. Each such coordinate has to
+hold one value equal, as text, to the leaf's level, and is then left
+out, so the tree path and the file check each other. A coordinate
+that is not declared and collides with no level passes through as
+any other.
+
 | key | type | default |
 | --- | --- | --- |
 | `format` | "parquet" or "csv" or "netcdf" | "parquet" |
@@ -1486,6 +1500,7 @@ its columns.
 | `region_dim` | str | not set |
 | `region_labels` | str | not set |
 | `region_col` | str | not set |
+| `level_coords` | dict[str, str] | not set |
 
 ### `[stats]`
 
