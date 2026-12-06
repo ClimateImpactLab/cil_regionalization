@@ -1315,7 +1315,9 @@ One weight of the run. Every weight but ``area`` needs its
 ``fallback`` and its ``kind``, which have no default, and the area
 weight takes neither, since its total is the region's own area and it
 reads no raster. A BigQuery weight names the ``column`` of its
-``table`` that holds its values.
+``table`` that holds its values. A ``unit_table`` weight reads a table
+of one value per source unit in place of a raster, in polygon mode,
+and takes no ``kind``.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1325,6 +1327,28 @@ reads no raster. A BigQuery weight names the ``column`` of its
 | `column` | str, not empty | not set |
 | `fallback` | "area" or "zero" or "error" or "nan" | not set |
 | `kind` | "point_sum" or "area_weighted_sum" | not set |
+
+### `[weights.unit_table]`
+
+Can be left out.
+
+A table of one value per source unit, a CSV or parquet file, as a
+weight's source. ``keys`` maps each key column of the table to the
+``[source]`` id field it holds, and ``column`` names the column of
+values. ``split`` says how a unit that straddles regions shares its
+value. "area" gives each piece the unit's value times the piece's
+share of the unit's covered area, which a table cannot say for
+itself. ``on_missing`` says what a unit gets when the table has no
+row for it or a NaN, "error" refusing the run and "nan" giving it no
+weight with the method "missing". Neither has a default.
+
+| key | type | default |
+| --- | --- | --- |
+| `path` | str, not empty | required |
+| `keys` | dict[str, str], not empty | required |
+| `column` | str, not empty | required |
+| `split` | "area" | not set |
+| `on_missing` | "error" or "nan" | not set |
 
 ### `[backend]`
 

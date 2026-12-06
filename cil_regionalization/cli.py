@@ -36,6 +36,7 @@ import sys
 from pathlib import Path
 
 from cil_regionalization.config import Config, load_config
+from cil_regionalization.weights import unit_table_notes
 from cil_regionalization.generate import (
     SumToOneError,
     check_inputs_exist,
@@ -292,6 +293,8 @@ def _cmd_validate(config_path: str) -> int:
         f"{geometry}  "
         f"weights={[w.name for w in cfg.weights]}"
     )
+    for note in unit_table_notes(cfg):
+        print(f"validate: {note}")
     return 0
 
 
@@ -308,6 +311,8 @@ def _cmd_run(
             print(f"run: {p}", file=sys.stderr)
         return 1
 
+    for note in unit_table_notes(cfg):
+        print(f"run: {note}")
     regions = RegionSet.from_config(cfg.regions)
 
     if cfg.backend.kind == "bigquery":

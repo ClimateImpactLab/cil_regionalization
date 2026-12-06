@@ -70,7 +70,14 @@ from cil_regionalization.grid import GridSpec
 from cil_regionalization.manifest import build_manifest, hash_file, record_schema
 from cil_regionalization.nearest_cell import find_missing_regions, synthesize_rows
 from cil_regionalization.regions import RegionSet, _geometry_record
-from cil_regionalization.schema import OutputSchema, SourceUnits
+from cil_regionalization.joins import kind as _key_kind
+from cil_regionalization.schema import (
+    OutputSchema,
+    SourceUnits,
+    method_column,
+    raw_column,
+    weight_column,
+)
 from cil_regionalization.validate import (
     check_grid_invariants,
     check_polygon_invariants,
@@ -302,6 +309,7 @@ class LocalBackend(WeightsBackend):
                 f"targets a subset of regions."
             )
 
+        unit_tables: dict[str, dict] = {}
         if len(segments) > 0:
             area_native = compute_native_weights(
                 segments[keys + ["area_raw"]].rename(columns={"area_raw": "raw"}),
@@ -313,13 +321,23 @@ class LocalBackend(WeightsBackend):
             )
             per_weight_frames: list[pd.DataFrame] = [area_native]
             for spec in (w for w in weights if not w.is_area):
-                raw_df = _compute_raw_for_weight(
-                    segments,
-                    spec,
-                    cfg.backend.coverage,
-                    id_fields,
-                    source_key_columns=source_id_fields,
-                )
+                missing: list[tuple] = []
+                if spec.unit_table is not None:
+                    raw_df, missing, unit_tables[spec.name] = _unit_table_raw(
+                        segments,
+                        spec,
+                        id_fields,
+                        source_id_fields,
+                        loaded_source_ids,
+                    )
+                else:
+                    raw_df = _compute_raw_for_weight(
+                        segments,
+                        spec,
+                        cfg.backend.coverage,
+                        id_fields,
+                        source_key_columns=source_id_fields,
+                    )
                 piece = apply_fallback(
                     raw_df,
                     area_native,
@@ -329,6 +347,8 @@ class LocalBackend(WeightsBackend):
                     source_units=source_units,
                     normalization=cfg.normalization,
                 )
+                if missing:
+                    piece = _marked_missing(piece, spec.name, source_id_fields, missing)
                 per_weight_frames.append(piece)
             final = _join_pieces(
                 per_weight_frames,
@@ -408,6 +428,8 @@ class LocalBackend(WeightsBackend):
         path = src_cfg.path
         if not str(path).startswith("gs://") and Path(path).exists():
             manifest.inputs["geometry:source"] = hash_file(path)
+        if unit_tables:
+            manifest.extra["unit_tables"] = unit_tables
         manifest.extra["zero_overlap_count"] = len(zero_overlap)
         manifest.extra["zero_overlap_source_units"] = [list(t) for t in zero_overlap]
         manifest.extra["empty_region_count"] = len(empty_regions)
@@ -885,6 +907,128 @@ def _compute_raw_for_weight(
     return _zonal_sum_centroid(raster_path, segments, keys)
 
 
+def _read_unit_table(path: Path) -> pd.DataFrame:
+    if path.suffix.lower() in (".parquet", ".pq"):
+        return pd.read_parquet(path)
+    return pd.read_csv(path)
+
+
+def _unit_table_raw(
+    segments: pd.DataFrame,
+    spec: WeightSpec,
+    id_fields: list[str],
+    source_fields: list[str],
+    layer_ids: set[tuple],
+) -> tuple[pd.DataFrame, list[tuple], dict]:
+    """Each segment's raw total of a unit-table weight, the units with
+    no value, and the record of the table.
+
+    A unit's value is split over its pieces by their share of its
+    covered area, the area of all its pieces. A unit has no value where
+    the table has no row for it or a NaN, which ``on_missing`` refuses
+    under "error". Its pieces then take raw 0, and `_marked_missing`
+    gives them no weight. Rows of the table for units the ``[source]``
+    layer lacks are counted, since a table may cover more than one
+    geometry. Raises if a key or the column is not in the table, if a
+    key holds another kind of value than its id field, if the values
+    are not numbers, or if a unit has more than one row."""
+    table_cfg = spec.unit_table
+    name = spec.name
+    path = Path(table_cfg.path)
+    frame = _read_unit_table(path)
+    columns = list(table_cfg.keys)
+    fields = [table_cfg.keys[c] for c in columns]
+    order = [fields.index(f) for f in source_fields]
+    columns = [columns[i] for i in order]
+    fields = list(source_fields)
+    absent = [c for c in columns + [table_cfg.column] if c not in frame.columns]
+    if absent:
+        raise ValueError(
+            f"weights.{name}.unit_table: {path} has no column {absent} "
+            f"(columns: {list(frame.columns)})"
+        )
+    for column, field in zip(columns, fields):
+        theirs, ours = _key_kind(frame[column].dtype), _key_kind(segments[field].dtype)
+        if theirs != ours:
+            raise ValueError(
+                f"weights.{name}.unit_table: {column} of {path} holds {theirs} "
+                f"values and {field} of [source] holds {ours} values"
+            )
+    if _key_kind(frame[table_cfg.column].dtype) not in ("integer", "float"):
+        raise ValueError(
+            f"weights.{name}.unit_table: {table_cfg.column} of {path} holds "
+            f"{frame[table_cfg.column].dtype} values, not numbers"
+        )
+    values = frame[columns + [table_cfg.column]].rename(
+        columns={**dict(zip(columns, fields)), table_cfg.column: "_value"}
+    )
+    values["_value"] = values["_value"].astype("float64")
+    repeated = values[values.duplicated(fields, keep=False)]
+    if len(repeated):
+        ids = repeated[fields].drop_duplicates()
+        raise ValueError(
+            f"weights.{name}.unit_table: source unit "
+            f"{list(ids.iloc[0])} has more than one row in {path} "
+            f"({len(ids)} such units)"
+        )
+
+    pieces = segments[id_fields + fields + ["area_raw"]].copy()
+    covered = pieces.groupby(fields, sort=False)["area_raw"].transform("sum")
+    pieces = pieces.merge(values, on=fields, how="left")
+    absent_value = pieces["_value"].isna().to_numpy()
+    missing = sorted(
+        {
+            tuple(row)
+            for row in pieces.loc[absent_value, fields].itertuples(
+                index=False, name=None
+            )
+        }
+    )
+    if missing and table_cfg.on_missing == "error":
+        shown = [list(m) for m in missing[:10]]
+        many = len(missing) != 1
+        raise ValueError(
+            f"weights.{name}.unit_table: {len(missing)} source unit"
+            f"{'s' if many else ''} of [source] ({'first: ' if many else ''}"
+            f"{shown}) {'have' if many else 'has'} no value in {path}, no row "
+            f"or a NaN. Add them to the table, or declare on_missing = 'nan' "
+            f"if the table leaves them out on purpose."
+        )
+    pieces["raw"] = np.where(
+        absent_value, 0.0, pieces["_value"].to_numpy() * pieces["area_raw"] / covered
+    )
+    table_ids = {
+        tuple(row) for row in values[fields].itertuples(index=False, name=None)
+    }
+    extra = sorted(table_ids - layer_ids)
+    record = {
+        "path": str(path),
+        "sha256": hash_file(path),
+        "keys": dict(table_cfg.keys),
+        "column": table_cfg.column,
+        "split": table_cfg.split,
+        "on_missing": table_cfg.on_missing,
+        "missing": [list(m) for m in missing],
+        "not_in_layer": {"count": len(extra), "first": [list(e) for e in extra[:10]]},
+    }
+    return pieces[id_fields + fields + ["raw"]], missing, record
+
+
+def _marked_missing(
+    piece: pd.DataFrame, name: str, source_fields: list[str], missing: list[tuple]
+) -> pd.DataFrame:
+    """``piece`` with the rows of units a unit table has no value for
+    given no weight and no raw, and the method "missing", so they are
+    told from a region whose total is zero."""
+    ids = list(zip(*(piece[f].tolist() for f in source_fields)))
+    absent = set(missing)
+    mask = np.array([i in absent for i in ids], dtype=bool)
+    piece = piece.copy()
+    piece.loc[mask, [weight_column(name), raw_column(name)]] = np.nan
+    piece.loc[mask, method_column(name)] = "missing"
+    return piece
+
+
 _AREA_WEIGHTED_CACHE: dict[tuple[str, float], str] = {}
 
 
@@ -1097,4 +1241,6 @@ def _input_checksums(
             continue
         if w.raster is not None and Path(w.raster).exists():
             inputs[f"weight:{w.name}"] = hash_file(w.raster)
+        if w.unit_table is not None and Path(w.unit_table.path).exists():
+            inputs[f"weight:{w.name}"] = hash_file(w.unit_table.path)
     return inputs
