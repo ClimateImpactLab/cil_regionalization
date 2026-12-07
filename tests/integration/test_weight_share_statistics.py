@@ -521,13 +521,20 @@ class TestSharePerStatistic:
                 "member": ["gcm", "rcp"],
                 "reference_period": [1986, 2005],
                 "offset": 0.5,
-                "levels": [1.5, 2.0, 3.0, 4.0],
                 "half_width": 0.25,
                 "smoothing": "unknown",
                 "join": "declared",
                 "periods": [
-                    {"gmst_span": [2040, 2043], "impact_span": [2040, 2042]},
-                    {"gmst_span": [2080, 2083], "impact_span": [2080, 2083]},
+                    {
+                        "gmst_span": [2040, 2043],
+                        "impact_span": [2040, 2042],
+                        "levels": [1.5, 2.0, 3.0, 4.0],
+                    },
+                    {
+                        "gmst_span": [2080, 2083],
+                        "impact_span": [2080, 2083],
+                        "levels": [1.5, 2.0, 3.0, 4.0],
+                    },
                 ],
             },
         )

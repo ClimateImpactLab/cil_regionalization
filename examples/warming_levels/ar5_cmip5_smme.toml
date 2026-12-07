@@ -11,7 +11,6 @@ value_col = "temp"
 smoothing = "smoothed before it reached the table, how is not recorded"
 reference_period = [1986, 2005]
 offset = 0.61
-levels = [1.5, 2.0, 3.0, 4.0, 5.0]
 half_width = 0.25
 
 # The 21 CMIP5 models, under every scenario the tree has. The 12
@@ -41,10 +40,14 @@ gcm = [
     "inmcm4",
 ]
 
+# The paper's levels in both periods. Nobody reaches 4 or 5 by mid
+# century, and the record says so.
 [[stats.warming_levels.periods]]
 gmst_span = [2040, 2059]
 impact_span = [2040, 2059]
+levels = [1.5, 2.0, 3.0, 4.0, 5.0]
 
 [[stats.warming_levels.periods]]
 gmst_span = [2080, 2099]
 impact_span = [2080, 2099]
+levels = [1.5, 2.0, 3.0, 4.0, 5.0]

@@ -31,11 +31,13 @@ at `4dd6b9c`, lines 1 to 90, is the code the paper's levels came from.
   uncertainty, and `finding_gwl_bins.R` cites it. The offset is right
   for that reference period only. The range is not used. With 0.55, 12
   of the 42 members change level in a period, and with 0.67, 14 do.
-- **`levels` and `half_width`.** Levels 1.5, 2, 3, 4 and 5, each holding
-  a mean from 0.25 below it to 0.25 above it with both ends included, as
-  `finding_gwl_bins.R` bins them. A mean of 1.75 goes to 1.5, the first
-  match of its `case_when`, which is the library's rule for an end two
-  bands share.
+- **`levels` and `half_width`.** Levels 1.5, 2, 3, 4 and 5 in both
+  periods, each holding a mean from 0.25 below it, included, to 0.25
+  above it, left out. `finding_gwl_bins.R` includes both ends and gives a
+  mean of 1.75 to 1.5, the first match of its `case_when`, where the
+  library gives it to 2. No member of the table has a mean on an end,
+  so the two give every member the same level, which
+  `tests/integration/test_warming_levels_paper.py` checks.
 - **`periods`.** 2040 to 2059 and 2080 to 2099, twenty years each with
   both ends included, as the year filter in `finding_gwl_bins.R` takes
   them. The impacts are taken over the same years. With nineteen years

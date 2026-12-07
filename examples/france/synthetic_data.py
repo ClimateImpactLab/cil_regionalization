@@ -271,7 +271,6 @@ def _write_warming_levels(path: Path, gmst: Path) -> None:
         'smoothing = "synthetic, not smoothed"',
         f"reference_period = {json.dumps(list(ar5.reference_period))}",
         f"offset = {ar5.offset!r}",
-        f"levels = {json.dumps(ar5.levels)}",
         f"half_width = {ar5.half_width!r}",
         "",
         "[stats.warming_levels.join]",
@@ -283,6 +282,7 @@ def _write_warming_levels(path: Path, gmst: Path) -> None:
             "[[stats.warming_levels.periods]]",
             f"gmst_span = {json.dumps(list(period.gmst_span))}",
             f"impact_span = {json.dumps(list(period.impact_span))}",
+            f"levels = {json.dumps(period.levels)}",
         ]
     path.write_text("\n".join(lines) + "\n")
 
