@@ -539,11 +539,11 @@ class TestSharePerStatistic:
 
 class TestTheRecordOfShares:
     """The run's manifest takes its partial targets from the statistics'
-    shares, and each leaf keeps its own."""
+    shares, and a leaf keeps no share."""
 
     def test_the_run_lists_what_its_statistics_rest_on(self, tmp_path, weights_dir):
-        """A partial year outside every window is in the leaf's list and
-        in no statistic. It went red with the run listing T1 and T2."""
+        """A partial year outside every window is in no statistic, and in
+        no leaf's record. It went red with the run listing T1 and T2."""
         _, out = TestSharePerStatistic._run(
             tmp_path,
             weights_dir,
@@ -557,10 +557,14 @@ class TestTheRecordOfShares:
             "targets": [],
         }
         leaves = {
-            tuple(e["leaf"]): e["target_coverage"]["partial"]
+            tuple(e["leaf"]): e["target_coverage"]
             for e in _leaves_manifest(out)["leaves"]
         }
-        assert leaves["k0", "z0"] == [[["T1"], _t1_share(weights_dir)], [["T2"], 0.0]]
+        # T2 has its basis in every year but 2080
+        assert leaves["k0", "z0"] == {
+            "left_out": {"no weight": [], "no data": []},
+            "n_without_basis": 0,
+        }
 
     def test_a_target_no_statistic_rests_on_is_listed_with_none(
         self, tmp_path, weights_dir

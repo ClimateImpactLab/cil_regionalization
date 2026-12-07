@@ -839,9 +839,21 @@ def _with_basis(
 
 
 def _say_targets(targets: TargetReport, n_requested: int) -> None:
+    line = targets_line(targets, n_requested, partial=targets.partial)
+    if line is not None and not _held("targets", line):
+        logger.warning("%s; AppliedResult.targets lists them", line)
+
+
+def targets_line(
+    targets: TargetReport, n_requested: int, *, partial=(), without_basis: int = 0
+) -> str | None:
+    """The line that says which of ``targets`` are left out, how many of
+    ``partial``, (key, share) pairs, rest on part of their basis, and
+    how many of them, ``without_basis``, have no basis in any year. None
+    if there is nothing to say."""
     left = {reason: len(ids) for reason, ids in targets.left_out.items() if ids}
-    if not left and not targets.partial:
-        return
+    if not left and not partial and not without_basis:
+        return None
     parts = []
     if left:
         named = {
@@ -855,15 +867,15 @@ def _say_targets(targets: TargetReport, n_requested: int) -> None:
             )
             + ")"
         )
-    if targets.partial:
-        smallest = min(share for _, share in targets.partial)
+    if partial:
+        smallest = min(share for _, share in partial)
         parts.append(
-            f"{len(targets.partial)} rest on part of their {targets.basis} "
+            f"{len(partial)} rest on part of their {targets.basis} "
             f"(smallest share {smallest:.3g}, in column {SHARE_COLUMN!r})"
         )
-    line = " and ".join(parts)
-    if not _held("targets", line):
-        logger.warning("%s; AppliedResult.targets lists them", line)
+    if without_basis:
+        parts.append(f"{without_basis} have no {targets.basis} in any year")
+    return " and ".join(parts)
 
 
 def _check_coverage_marking(
