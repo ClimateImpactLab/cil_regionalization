@@ -48,6 +48,7 @@ def read_netcdf_leaf(
     level_coords: dict[str, tuple[str, str | None]] | None = None,
     axis_values: dict[str, str] | None = None,
     time_dim: str | None = None,
+    dropped_labels: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """One NetCDF leaf as a long frame, one row per combination of the
     dimensions of ``variables``.
@@ -80,6 +81,13 @@ def read_netcdf_leaf(
     hold that value as text and is left out of the frame. An axis it
     does not name is refused, since it would be a column. Left unset,
     every such axis is a column.
+
+    ``dropped_labels`` names coordinates that lie along ``region_dim``
+    or ``time_dim``, one label a region or a year, and each is left out
+    of the frame. Such a label holds no one value, so ``axis_values``
+    cannot name it, and with ``axis_values`` a label left undeclared is
+    refused with every undeclared label named. Left unset, a label is a
+    column, and a target whose regions hold two labels splits on it.
 
     In the mortality and labor Monte Carlo trees the effect of climate
     change is ``rebased`` from a ``...-combined.nc4`` file minus
@@ -134,6 +142,8 @@ def read_netcdf_leaf(
                 )
             ds = ds.assign_coords({region_dim: labels.values.astype(str)})
         ds = _checked_levels(ds, path, level_coords or {})
+        if dropped_labels is not None:
+            ds = _dropped_labels(ds, path, dropped_labels, region_dim, time_dim)
         if axis_values is not None:
             ds = _checked_axes(ds, path, axis_values, variables, region_dim, time_dim)
         frame = ds[variables].to_dataframe().reset_index()
@@ -189,6 +199,37 @@ def _shown(values) -> str:
     return shown + (f" and {len(values) - 3} more" if len(values) > 3 else "")
 
 
+def _is_label(ds, name: str, region_dim, time_dim) -> bool:
+    """Whether coordinate ``name`` is a label, one that is not a dimension
+    and lies along ``region_dim`` or ``time_dim`` and nothing else."""
+    dims = ds[name].dims
+    return (
+        name not in ds.dims
+        and bool(dims)
+        and set(dims) <= {region_dim, time_dim} - {None}
+    )
+
+
+def _dropped_labels(ds, path, names, region_dim, time_dim):
+    """``ds`` without the coordinates ``names``, each checked to be a
+    label along ``region_dim`` or ``time_dim``."""
+    for name in names:
+        if name not in ds.coords:
+            raise ValueError(
+                f"NetCDF leaf {path} has no coordinate {name!r}, which "
+                f"data.dropped_labels names (coordinates: {sorted(ds.coords)})"
+            )
+        if not _is_label(ds, name, region_dim, time_dim):
+            raise ValueError(
+                f"NetCDF leaf {path}: coordinate {name!r} lies along "
+                f"{ds[name].dims}, and data.dropped_labels names labels, "
+                f"coordinates along the region or the time. One that holds "
+                f"one value is an axis, declared in data.axis_values."
+            )
+        ds = ds.drop_vars(name)
+    return ds
+
+
 def _checked_axes(ds, path, axis_values: dict, variables, region_dim, time_dim):
     """``ds`` without the axes of ``axis_values``, each checked against
     its declared value as text. Raises for any other axis of
@@ -224,8 +265,10 @@ def _checked_axes(ds, path, axis_values: dict, variables, region_dim, time_dim):
         for axis in dict.fromkeys([*selected.sizes, *selected.coords])
         if axis not in (region_dim, time_dim)
     ]
-    if others:
-        axis = others[0]
+    labels = [a for a in others if _is_label(selected, a, region_dim, time_dim)]
+    axes = [a for a in others if a not in labels]
+    if axes:
+        axis = axes[0]
         held = (
             _shown(np.atleast_1d(selected[axis].values))
             if axis in selected.coords
@@ -235,8 +278,21 @@ def _checked_axes(ds, path, axis_values: dict, variables, region_dim, time_dim):
             f"NetCDF leaf {path} has axis {axis!r}, holding {held}, which "
             f"data.axis_values does not name. With data.axis_values every "
             f"axis besides the region and the time is named with the value "
-            f"it holds, and a coordinate that holds a tree level goes in "
-            f"data.level_coords."
+            f"it holds, a coordinate that holds a tree level goes in "
+            f"data.level_coords, and a label along the region or the time "
+            f"in data.dropped_labels."
+        )
+    if labels:
+        shown = ", ".join(
+            f"{label!r} along {selected[label].dims}, holding "
+            f"{_shown(np.atleast_1d(selected[label].values))}"
+            for label in labels
+        )
+        raise ValueError(
+            f"NetCDF leaf {path} has labels {shown}, which data.dropped_labels "
+            f"does not name. A label holds one value a region or a year, so "
+            f"data.axis_values cannot declare it, and data.dropped_labels "
+            f"names each one the run leaves out."
         )
     return ds
 

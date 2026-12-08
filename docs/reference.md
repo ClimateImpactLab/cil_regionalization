@@ -1049,6 +1049,7 @@ read_netcdf_leaf(
     level_coords: dict[str, tuple[str, str | None]] | None = None,
     axis_values: dict[str, str] | None = None,
     time_dim: str | None = None,
+    dropped_labels: Sequence[str] | None = None,
 ) -> pd.DataFrame
 ```
 
@@ -1083,6 +1084,13 @@ those of ``level_coords``, with the one value it holds. Each has to
 hold that value as text and is left out of the frame. An axis it
 does not name is refused, since it would be a column. Left unset,
 every such axis is a column.
+
+``dropped_labels`` names coordinates that lie along ``region_dim``
+or ``time_dim``, one label a region or a year, and each is left out
+of the frame. Such a label holds no one value, so ``axis_values``
+cannot name it, and with ``axis_values`` a label left undeclared is
+refused with every undeclared label named. Left unset, a label is a
+column, and a target whose regions hold two labels splits on it.
 
 In the mortality and labor Monte Carlo trees the effect of climate
 change is ``rebased`` from a ``...-combined.nc4`` file minus
@@ -1519,6 +1527,14 @@ and is left out, and an axis it does not name is refused, so no axis
 reaches the statistics as a column. Left unset, every such axis
 passes through as a column.
 
+``dropped_labels`` names the NetCDF coordinates that lie along the
+region or the time, one label a region or a year, as agriculture's
+valued leaves carry trading_group, and each is left out. A label
+holds no one value, so ``axis_values`` cannot declare it, and with
+``axis_values`` set a label not named here is refused. Left unset, a
+label passes through as a column, and a target whose regions hold
+two labels splits on it.
+
 | key | type | default |
 | --- | --- | --- |
 | `format` | "parquet" or "csv" or "netcdf" | "parquet" |
@@ -1532,6 +1548,7 @@ passes through as a column.
 | `region_col` | str | not set |
 | `level_coords` | dict[str, str] | not set |
 | `axis_values` | dict[str, str] | not set |
+| `dropped_labels` | list[str] | not set |
 
 ### `[stats]`
 
