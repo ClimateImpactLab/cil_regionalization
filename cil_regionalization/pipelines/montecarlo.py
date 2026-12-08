@@ -280,6 +280,14 @@ class DataConfig(_Strict):
     and is left out, and an axis it does not name is refused, so no axis
     reaches the statistics as a column. Left unset, every such axis
     passes through as a column.
+
+    ``dropped_labels`` names the NetCDF coordinates that lie along the
+    region or the time, one label a region or a year, as agriculture's
+    valued leaves carry trading_group, and each is left out. A label
+    holds no one value, so ``axis_values`` cannot declare it, and with
+    ``axis_values`` set a label not named here is refused. Left unset, a
+    label passes through as a column, and a target whose regions hold
+    two labels splits on it.
     """
 
     # Inferring the format from the extension invites a mismatch between
@@ -295,6 +303,7 @@ class DataConfig(_Strict):
     region_col: Optional[str] = None
     level_coords: Optional[dict[str, str]] = None
     axis_values: Optional[dict[str, str]] = None
+    dropped_labels: Optional[list[str]] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -334,6 +343,11 @@ class DataConfig(_Strict):
             raise ValueError(
                 "data.axis_values names axes of NetCDF leaves, and is only "
                 "meaningful for data.format='netcdf'"
+            )
+        if self.format != "netcdf" and self.dropped_labels is not None:
+            raise ValueError(
+                "data.dropped_labels names coordinates of NetCDF leaves, and "
+                "is only meaningful for data.format='netcdf'"
             )
         if self.format != "netcdf" and self.region_col is not None:
             raise ValueError(
@@ -897,6 +911,33 @@ class MonteCarloPipelineConfig(_Strict):
                 raise ValueError(
                     f"data.axis_values names {axis!r}, which is a tree level. A "
                     f"coordinate that holds a tree level is declared in "
+                    f"data.level_coords."
+                )
+        for name in self.data.dropped_labels or []:
+            if name in (self.data.region_dim, self.stats.time_col):
+                what = (
+                    "the region dimension"
+                    if name == self.data.region_dim
+                    else "the time, stats.time_col"
+                )
+                raise ValueError(
+                    f"data.dropped_labels names {name!r}, which is {what}. It "
+                    f"names the labels along them, which the run leaves out."
+                )
+            if name in level_of:
+                raise ValueError(
+                    f"data.dropped_labels names {name!r}, which data.level_coords "
+                    f"declares as holding tree level {level_of[name]!r}"
+                )
+            if name in (self.data.axis_values or {}):
+                raise ValueError(
+                    f"data.dropped_labels names {name!r}, which data.axis_values "
+                    f"declares as an axis of one value"
+                )
+            if name in self.tree.levels:
+                raise ValueError(
+                    f"data.dropped_labels names {name!r}, which is a tree level. "
+                    f"A coordinate that holds a tree level is declared in "
                     f"data.level_coords."
                 )
         if (
@@ -1614,6 +1655,11 @@ def run_pipeline(
             if cfg.data.axis_values is not None
             else {}
         ),
+        **(
+            {"dropped_labels": cfg.data.dropped_labels}
+            if cfg.data.dropped_labels is not None
+            else {}
+        ),
         "model_weights_record": _model_weights_record(
             cfg, model_weights, [o["leaf"] for o in outcomes]
         ),
@@ -2222,6 +2268,11 @@ def _begin_leaves(
         **(
             {"axis_values": cfg.data.axis_values}
             if cfg.data.axis_values is not None
+            else {}
+        ),
+        **(
+            {"dropped_labels": cfg.data.dropped_labels}
+            if cfg.data.dropped_labels is not None
             else {}
         ),
         **({"steps": _steps_record(cfg)} if cfg.step else {}),
@@ -2915,6 +2966,11 @@ def _run_reduce(
             if cfg.data.axis_values is not None
             else {}
         ),
+        **(
+            {"dropped_labels": cfg.data.dropped_labels}
+            if cfg.data.dropped_labels is not None
+            else {}
+        ),
         "model_weights_record": _model_weights_record(
             cfg, model_weights, [entry["leaf"] for entry in entries]
         ),
@@ -3218,6 +3274,7 @@ def _read_leaf_file(
         },
         axis_values=data_cfg.axis_values,
         time_dim=time_col,
+        dropped_labels=data_cfg.dropped_labels,
     )
 
 
