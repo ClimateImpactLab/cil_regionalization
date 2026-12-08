@@ -271,7 +271,15 @@ class DataConfig(_Strict):
     hold one value equal, as text, to the leaf's level, and is then left
     out, so the tree path and the file check each other. A coordinate
     that is not declared and collides with no level passes through as
-    any other.
+    any other, unless ``axis_values`` is set.
+
+    ``axis_values`` names each other axis of a NetCDF leaf, one that is
+    not a tree level, the region or the time, with the value every leaf
+    holds on it, as agriculture's valued leaves hold variable,
+    demand_topcode and Es_Ed. Each has to hold that one value, as text,
+    and is left out, and an axis it does not name is refused, so no axis
+    reaches the statistics as a column. Left unset, every such axis
+    passes through as a column.
     """
 
     # Inferring the format from the extension invites a mismatch between
@@ -286,6 +294,7 @@ class DataConfig(_Strict):
     region_labels: Optional[str] = None
     region_col: Optional[str] = None
     level_coords: Optional[dict[str, str]] = None
+    axis_values: Optional[dict[str, str]] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -320,6 +329,11 @@ class DataConfig(_Strict):
             raise ValueError(
                 "data.level_coords names coordinates of NetCDF leaves, and is "
                 "only meaningful for data.format='netcdf'"
+            )
+        if self.format != "netcdf" and self.axis_values is not None:
+            raise ValueError(
+                "data.axis_values names axes of NetCDF leaves, and is only "
+                "meaningful for data.format='netcdf'"
             )
         if self.format != "netcdf" and self.region_col is not None:
             raise ValueError(
@@ -860,6 +874,31 @@ class MonteCarloPipelineConfig(_Strict):
                 f"data.level_coords names {strangers[0]!r}, which is not a tree "
                 f"level {self.tree.levels}"
             )
+        level_of = {
+            coord: level for level, coord in (self.data.level_coords or {}).items()
+        }
+        for axis in self.data.axis_values or {}:
+            if axis in (self.data.region_dim, self.stats.time_col):
+                what = (
+                    "the region dimension"
+                    if axis == self.data.region_dim
+                    else "the time, stats.time_col"
+                )
+                raise ValueError(
+                    f"data.axis_values names {axis!r}, which is {what}. It names "
+                    f"the other axes, each held at one value."
+                )
+            if axis in level_of:
+                raise ValueError(
+                    f"data.axis_values names {axis!r}, which data.level_coords "
+                    f"declares as holding tree level {level_of[axis]!r}"
+                )
+            if axis in self.tree.levels:
+                raise ValueError(
+                    f"data.axis_values names {axis!r}, which is a tree level. A "
+                    f"coordinate that holds a tree level is declared in "
+                    f"data.level_coords."
+                )
         if (
             self.stats.model_weight_level is not None
             and self.stats.model_weight_level not in self.tree.levels
@@ -1570,6 +1609,11 @@ def run_pipeline(
         "model_weight_names": cfg.stats.model_weight_names,
         "model_dims": cfg.stats.model_dims,
         **({"level_coords": cfg.data.level_coords} if cfg.data.level_coords else {}),
+        **(
+            {"axis_values": cfg.data.axis_values}
+            if cfg.data.axis_values is not None
+            else {}
+        ),
         "model_weights_record": _model_weights_record(
             cfg, model_weights, [o["leaf"] for o in outcomes]
         ),
@@ -2175,6 +2219,11 @@ def _begin_leaves(
         "aggregate_threads": threads,
         **({"joins": list(join_records)} if join_records else {}),
         **({"level_coords": cfg.data.level_coords} if cfg.data.level_coords else {}),
+        **(
+            {"axis_values": cfg.data.axis_values}
+            if cfg.data.axis_values is not None
+            else {}
+        ),
         **({"steps": _steps_record(cfg)} if cfg.step else {}),
         # recorded, and never compared
         "paths": {
@@ -2861,6 +2910,11 @@ def _run_reduce(
         "model_weight_names": cfg.stats.model_weight_names,
         "model_dims": cfg.stats.model_dims,
         **({"level_coords": cfg.data.level_coords} if cfg.data.level_coords else {}),
+        **(
+            {"axis_values": cfg.data.axis_values}
+            if cfg.data.axis_values is not None
+            else {}
+        ),
         "model_weights_record": _model_weights_record(
             cfg, model_weights, [entry["leaf"] for entry in entries]
         ),
@@ -3105,15 +3159,17 @@ def _read_leaf(
     artifact: Optional["WeightsArtifact"],
     joined: frozenset[str] = frozenset(),
     labels: Optional[dict] = None,
+    time_col: Optional[str] = None,
 ) -> pd.DataFrame:
     """One leaf, read in the declared format whatever its extension.
     ``labels`` are the leaf's level values, which a NetCDF leaf's
-    declared level coordinates are checked against.
+    declared level coordinates are checked against, and ``time_col``
+    is the axis that ``data.axis_values`` leaves to the time.
     Raises for a NetCDF leaf if the artifact keys its sources by more
     than one column, and for a file that holds statistics, since a
     difference, an aggregation or a window mean has to be taken of
     draws."""
-    frame = _read_leaf_file(path, data_cfg, artifact, joined, labels)
+    frame = _read_leaf_file(path, data_cfg, artifact, joined, labels, time_col)
     refuse_statistics(frame, source=str(path))
     return frame
 
@@ -3124,6 +3180,7 @@ def _read_leaf_file(
     artifact: Optional["WeightsArtifact"],
     joined: frozenset[str] = frozenset(),
     labels: Optional[dict] = None,
+    time_col: Optional[str] = None,
 ) -> pd.DataFrame:
     """The rows of the file at ``path``, as `_read_leaf` gives them
     before it looks for statistics."""
@@ -3159,6 +3216,8 @@ def _read_leaf_file(
             coord: (level, (labels or {}).get(level))
             for level, coord in (data_cfg.level_coords or {}).items()
         },
+        axis_values=data_cfg.axis_values,
+        time_dim=time_col,
     )
 
 
@@ -3170,6 +3229,7 @@ def _subtract_leaf(
     joined: frozenset[str] = frozenset(),
     prepare: Optional[Callable[[pd.DataFrame], pd.DataFrame]] = None,
     labels: Optional[dict] = None,
+    time_col: Optional[str] = None,
 ) -> pd.DataFrame:
     """``frame`` with the values of the file at ``path`` taken off, row
     for row, in a float64 value column. ``prepare`` takes the file
@@ -3180,7 +3240,7 @@ def _subtract_leaf(
     match in the other. They are one projection under two climates, so
     a row in one alone means the other is incomplete.
     """
-    other = _read_leaf(path, data_cfg, artifact, joined, labels)
+    other = _read_leaf(path, data_cfg, artifact, joined, labels, time_col)
     if prepare is not None:
         other = prepare(other)
     keys = [c for c in frame.columns if c != data_cfg.value_col]
@@ -3281,7 +3341,10 @@ def _process_leaf(task: tuple) -> dict:
             return frame.drop(columns=[t.config.name for t in file_joins])
 
         frame = at_file(
-            _read_leaf(leaf.path, data_cfg, artifact, joined, labels), leaf.path
+            _read_leaf(
+                leaf.path, data_cfg, artifact, joined, labels, stats_cfg.time_col
+            ),
+            leaf.path,
         )
         if leaf.subtract_path is not None:
             frame = _subtract_leaf(
@@ -3292,6 +3355,7 @@ def _process_leaf(task: tuple) -> dict:
                 joined,
                 prepare=lambda other: at_file(other, leaf.subtract_path),
                 labels=labels,
+                time_col=stats_cfg.time_col,
             )
         for name in labels:
             if name in frame.columns:

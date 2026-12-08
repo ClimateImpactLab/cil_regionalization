@@ -46,6 +46,8 @@ def read_netcdf_leaf(
     region_labels: str | None = None,
     kind: str | None = None,
     level_coords: dict[str, tuple[str, str | None]] | None = None,
+    axis_values: dict[str, str] | None = None,
+    time_dim: str | None = None,
 ) -> pd.DataFrame:
     """One NetCDF leaf as a long frame, one row per combination of the
     dimensions of ``variables``.
@@ -71,6 +73,13 @@ def read_netcdf_leaf(
     the leaf's value of that level. Each has to be there, hold one
     value and equal that value as text, and is left out of the frame.
     Raises naming the file and both values where one differs.
+
+    ``axis_values`` names every other axis of ``variables``, each
+    dimension and coordinate besides ``region_dim``, ``time_dim`` and
+    those of ``level_coords``, with the one value it holds. Each has to
+    hold that value as text and is left out of the frame. An axis it
+    does not name is refused, since it would be a column. Left unset,
+    every such axis is a column.
 
     In the mortality and labor Monte Carlo trees the effect of climate
     change is ``rebased`` from a ``...-combined.nc4`` file minus
@@ -125,6 +134,8 @@ def read_netcdf_leaf(
                 )
             ds = ds.assign_coords({region_dim: labels.values.astype(str)})
         ds = _checked_levels(ds, path, level_coords or {})
+        if axis_values is not None:
+            ds = _checked_axes(ds, path, axis_values, variables, region_dim, time_dim)
         frame = ds[variables].to_dataframe().reset_index()
     if region_dim != region_col:
         if region_col in frame.columns:
@@ -165,6 +176,68 @@ def _checked_levels(ds, path, level_coords: dict):
             ds = ds.squeeze(coord, drop=True)
         else:
             ds = ds.drop_vars(coord)
+    return ds
+
+
+def _as_text(value) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def _shown(values) -> str:
+    """Up to three of ``values`` as text, and how many more there are."""
+    shown = ", ".join(repr(_as_text(v)) for v in values[:3])
+    return shown + (f" and {len(values) - 3} more" if len(values) > 3 else "")
+
+
+def _checked_axes(ds, path, axis_values: dict, variables, region_dim, time_dim):
+    """``ds`` without the axes of ``axis_values``, each checked against
+    its declared value as text. Raises for any other axis of
+    ``variables`` but ``region_dim`` and ``time_dim``, since the frame
+    would have it as a column."""
+    for axis, declared in axis_values.items():
+        if axis not in ds.coords:
+            raise ValueError(
+                f"NetCDF leaf {path} has no coordinate {axis!r}, which "
+                f"data.axis_values says holds {declared!r} (coordinates: "
+                f"{sorted(ds.coords)})"
+            )
+        values = np.atleast_1d(ds[axis].values)
+        if values.size != 1:
+            raise ValueError(
+                f"NetCDF leaf {path}: axis {axis!r} holds {values.size} values, "
+                f"{_shown(values)}, and data.axis_values says it holds one, "
+                f"{declared!r}"
+            )
+        held = _as_text(values[0])
+        if held != str(declared):
+            raise ValueError(
+                f"NetCDF leaf {path}: axis {axis!r} holds {held!r} and "
+                f"data.axis_values says it holds {str(declared)!r}"
+            )
+        if axis in ds.dims:
+            ds = ds.squeeze(axis, drop=True)
+        else:
+            ds = ds.drop_vars(axis)
+    selected = ds[list(variables)]
+    others = [
+        axis
+        for axis in dict.fromkeys([*selected.sizes, *selected.coords])
+        if axis not in (region_dim, time_dim)
+    ]
+    if others:
+        axis = others[0]
+        held = (
+            _shown(np.atleast_1d(selected[axis].values))
+            if axis in selected.coords
+            else f"{selected.sizes[axis]} positions and no coordinate"
+        )
+        raise ValueError(
+            f"NetCDF leaf {path} has axis {axis!r}, holding {held}, which "
+            f"data.axis_values does not name. With data.axis_values every "
+            f"axis besides the region and the time is named with the value "
+            f"it holds, and a coordinate that holds a tree level goes in "
+            f"data.level_coords."
+        )
     return ds
 
 

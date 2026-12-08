@@ -1047,6 +1047,8 @@ read_netcdf_leaf(
     region_labels: str | None = None,
     kind: str | None = None,
     level_coords: dict[str, tuple[str, str | None]] | None = None,
+    axis_values: dict[str, str] | None = None,
+    time_dim: str | None = None,
 ) -> pd.DataFrame
 ```
 
@@ -1074,6 +1076,13 @@ on ``region_dim`` alone, or if ``region_col`` is already a column.
 the leaf's value of that level. Each has to be there, hold one
 value and equal that value as text, and is left out of the frame.
 Raises naming the file and both values where one differs.
+
+``axis_values`` names every other axis of ``variables``, each
+dimension and coordinate besides ``region_dim``, ``time_dim`` and
+those of ``level_coords``, with the one value it holds. Each has to
+hold that value as text and is left out of the frame. An axis it
+does not name is refused, since it would be a column. Left unset,
+every such axis is a column.
 
 In the mortality and labor Monte Carlo trees the effect of climate
 change is ``rebased`` from a ``...-combined.nc4`` file minus
@@ -1500,7 +1509,15 @@ gcm, ssp and their iam as ``model``. Each such coordinate has to
 hold one value equal, as text, to the leaf's level, and is then left
 out, so the tree path and the file check each other. A coordinate
 that is not declared and collides with no level passes through as
-any other.
+any other, unless ``axis_values`` is set.
+
+``axis_values`` names each other axis of a NetCDF leaf, one that is
+not a tree level, the region or the time, with the value every leaf
+holds on it, as agriculture's valued leaves hold variable,
+demand_topcode and Es_Ed. Each has to hold that one value, as text,
+and is left out, and an axis it does not name is refused, so no axis
+reaches the statistics as a column. Left unset, every such axis
+passes through as a column.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1514,6 +1531,7 @@ any other.
 | `region_labels` | str | not set |
 | `region_col` | str | not set |
 | `level_coords` | dict[str, str] | not set |
+| `axis_values` | dict[str, str] | not set |
 
 ### `[stats]`
 
