@@ -568,6 +568,45 @@ class TestRecord:
         both = _assign(table).record(model_cols=["gcm", "rcp"])
         assert both["n_models"] == both["n_members"]
 
+    def test_each_count_is_what_the_members_list_gives(self):
+        """The counts are read off the record's own members list, with
+        each period's declared levels as their keys, so 4, which no
+        member reaches, is counted 0 by its declaration. It went red
+        against records whose counts were made to drift from the list."""
+        table = _table(
+            {
+                ("a", "rcp45"): _series(0.0, 1.5, 2.5),
+                ("a", "rcp85"): _series(0.0, 1.5, 9.0),
+                ("b", "rcp85"): _series(0.0, 1.5, -9.0),
+                ("c", "rcp85"): _series(0.0, 1.0, 2.5),
+            }
+        )
+        for model_cols in (["gcm"], ["gcm", "rcp"]):
+            record = _assign(table, levels=[1.5, 2.0, 3.0, 4.0]).record(
+                model_cols=model_cols
+            )
+            n_members, n_models, n_in_no_band = {}, {}, {}
+            for period in record["periods"]:
+                window = period["window"]
+                at = {f"{level:g}": [] for level in period["levels"]}
+                for entry in record["members"]:
+                    level = entry["warming_level"][window]
+                    if level is not None:
+                        at[f"{level:g}"].append(entry["member"])
+                n_members[window] = {key: len(held) for key, held in at.items()}
+                n_models[window] = {
+                    key: len({tuple(m[c] for c in model_cols) for m in held})
+                    for key, held in at.items()
+                }
+                n_in_no_band[window] = sum(
+                    entry["warming_level"][window] is None
+                    for entry in record["members"]
+                )
+            assert record["n_members"] == n_members
+            assert record["n_models"] == n_models
+            assert record["n_in_no_band"] == n_in_no_band
+            assert all(n_members[window]["4"] == 0 for window in n_members)
+
     def test_the_models_are_counted_over_member_columns(self):
         levels = self._levels()
         with pytest.raises(TypeError, match="model_cols"):

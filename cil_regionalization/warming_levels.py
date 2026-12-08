@@ -303,7 +303,6 @@ class WarmingLevels:
                 f"{list(self.member_cols)}; a model is counted among the "
                 f"members at a level"
             )
-        of_model = [self.member_cols.index(name) for name in model_cols]
         run = set(
             self.levels
             if members is None
@@ -321,32 +320,14 @@ class WarmingLevels:
         def named(member: tuple[str, ...]) -> dict:
             return dict(zip(self.member_cols, member))
 
-        counts = {
-            period.label: {_level_label(level): 0 for level in period.levels}
-            for period in self.periods
-        }
-        in_no_band = {label: 0 for label in labels}
-        models: dict[str, dict[str, set]] = {
-            period.label: {_level_label(level): set() for level in period.levels}
-            for period in self.periods
-        }
-        entries = []
-        for member in used:
-            for label, level in zip(labels, self.levels[member]):
-                if level is None:
-                    in_no_band[label] += 1
-                else:
-                    counts[label][_level_label(level)] += 1
-                    models[label][_level_label(level)].add(
-                        tuple(member[i] for i in of_model)
-                    )
-            entries.append(
-                {
-                    "member": named(member),
-                    "gmst_mean": dict(zip(labels, self.means[member])),
-                    "warming_level": dict(zip(labels, self.levels[member])),
-                }
-            )
+        entries = [
+            {
+                "member": named(member),
+                "gmst_mean": dict(zip(labels, self.means[member])),
+                "warming_level": dict(zip(labels, self.levels[member])),
+            }
+            for member in used
+        ]
         return {
             "path": self.table.path,
             "sha256": self.table.sha256,
@@ -367,12 +348,7 @@ class WarmingLevels:
                 for period in self.periods
             ],
             "members": entries,
-            "n_members": counts,
-            "n_models": {
-                label: {level: len(held) for level, held in at.items()}
-                for label, at in models.items()
-            },
-            "n_in_no_band": in_no_band,
+            **_counts(entries, self.periods, model_cols),
             "excluded": [
                 {
                     "member": named(member),
@@ -381,6 +357,32 @@ class WarmingLevels:
                 for member in self.excluded
             ],
         }
+
+
+def _counts(
+    entries: list[dict], periods: Sequence[Period], model_cols: list[str]
+) -> dict:
+    """The members at each level of each period, the distinct models
+    among them and the members in no band, read off ``entries``, the
+    record's own members list. A level is a key because its period
+    declares it, so a level no member reaches is counted 0."""
+    n_members, n_models, n_in_no_band = {}, {}, {}
+    for period in periods:
+        label = period.label
+        at: dict[str, list[dict]] = {_level_label(level): [] for level in period.levels}
+        for entry in entries:
+            level = entry["warming_level"][label]
+            if level is not None:
+                at[_level_label(level)].append(entry["member"])
+        n_members[label] = {key: len(held) for key, held in at.items()}
+        n_models[label] = {
+            key: len({tuple(member[name] for name in model_cols) for member in held})
+            for key, held in at.items()
+        }
+        n_in_no_band[label] = sum(
+            entry["warming_level"][label] is None for entry in entries
+        )
+    return {"n_members": n_members, "n_models": n_models, "n_in_no_band": n_in_no_band}
 
 
 def _checked_levels(
