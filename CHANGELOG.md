@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `uv.lock` holds marimo for the `examples` extra and the version 0.5.0, so `uv sync --extra examples` installs marimo at locked versions.
+- `open_gdpcir_daily` names the `zarr` extra when xarray or zarr cannot be imported.
 - New: `[data] dropped_labels` names the coordinates of a NetCDF leaf that lie along the region or the time, one label a region or a year, and leaves them out, and with `[data] axis_values` set a label it does not name is refused with this key named.
 - New: `[data] axis_values` names each other axis of a NetCDF leaf, one that is not a tree level, the region or the time, with the value every leaf holds on it, refusing a leaf that holds another value or more than one and an axis it does not name, and leaves those axes out.
 - A warming level's band holds a mean from `half_width` below the level, included, to `half_width` above it, left out, with its ends worked out from the level and `half_width` as written in decimal, so 1.1 and 1.3 at 0.1 touch, where it held both ends and gave a mean on an end two bands share to the level declared first, and the record says so in `band` in place of `tie`.
@@ -23,7 +23,6 @@
 - A ratio's leaves keep its numerator and denominator after `weight_share`, and its rows whose denominator sums to zero, in leaf format version 4.
   Leaves written in leaf format version 3 are refused and have to be written again with stage `aggregate`.
 - New: `apply_weights` gives a ratio's numerator and denominator for each row in `AppliedResult.parts`.
-- The README is a front page, `docs/guide/` explains each step for readers new to it, and each rule the README held is in the docstring the reference shows or in the guide.
 - A leaf with no row for a year of one of its windows is refused by name, at stage `all`, at stage `reduce` before a block is read and in a combination, where its window was taken over the years it held.
   A run over leaves that stop inside a window has to narrow the window or write the leaves again.
 - A pipeline run's `weight_share` is the smallest share of the members behind each statistic, in its window and kept levels, where it was the smallest any pooled leaf gave the target over all its years, so shares change when a run is made again and only rise, a statistic no member is behind has none, and the manifest's partial targets are taken from those shares.
@@ -48,7 +47,6 @@
 - A ratio can be taken of a histclim difference when its denominator is joined from a table.
 - A pipeline config that needs an extra the environment does not have is refused before the tree is walked, by the dry run as well.
 - The pipeline logs the source units its leaves skip and the targets they leave out or rest on part of once for the run instead of once a leaf.
-- The example SLURM jobs and the cluster setup script purge the loaded modules before they load their own.
 - Statistics are refused as a leaf, as a histclim file and as the input of `apply_weights` or `regroup`.
   A `quantile` column or a column named for a quantile or a mean, such as `q05` or `tas_mean`, counts as statistics and has to be renamed first.
 - Every statistics file has a `plain_median` column, true where `lower_step` took an ordinary median at the 50th percentile because every member counts the same.
@@ -120,9 +118,6 @@
 - The lowest pandas the package declares is 2.1.
   An environment on pandas 2.0 has to upgrade.
 - Fixed: `cross_backend_compare` and `legacy_compare` no longer need pandas 2.2.
-- Fixed: the data scripts of `examples/energy` and `examples/labor` no longer fail with a NameError.
-- New: `examples/france/` runs the whole chain in one marimo notebook for mortality in metropolitan France.
-- New: `docs/reference.md` lists every public name and every config key and the test suite fails when it is out of date.
 
 ## v0.5.0
 

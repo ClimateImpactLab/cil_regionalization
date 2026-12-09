@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pytest
 
-xr = pytest.importorskip("xarray")
-pytest.importorskip("zarr")
-
 from cil_regionalization.gdpcir_io import gdpcir_year, open_gdpcir_daily
+from tests.conftest import needs
+
+try:
+    import xarray as xr
+except ImportError:  # the tests that use it skip on their own
+    xr = None
+
+# a test that writes a store needs both, and skips by itself
+needs_zarr = needs("xarray", "zarr")
 
 
 def _store(tmp_path, lon=None, years=1, calendar="noleap"):
@@ -34,6 +42,7 @@ def _store(tmp_path, lon=None, years=1, calendar="noleap"):
     return p
 
 
+@needs_zarr
 class TestOpen:
     def test_valid_store_opens(self, tmp_path):
         ds = open_gdpcir_daily(_store(tmp_path), "tasmax")
@@ -54,6 +63,7 @@ class TestOpen:
             open_gdpcir_daily(p, "tasmax")
 
 
+@needs_zarr
 class TestYear:
     def test_full_year_shape_and_dtype(self, tmp_path):
         ds = open_gdpcir_daily(_store(tmp_path), "tasmax")
@@ -73,3 +83,10 @@ class TestYear:
         ds = open_gdpcir_daily(p, "tasmax")
         with pytest.raises(ValueError, match="365"):
             gdpcir_year(ds, "tasmax", 2052)
+
+
+def test_without_zarr_the_message_names_the_extra(monkeypatch):
+    # zarr cannot be imported, as where the [zarr] extra is not installed
+    monkeypatch.setitem(sys.modules, "zarr", None)
+    with pytest.raises(ImportError, match=r"\[zarr\] extra"):
+        open_gdpcir_daily("no-store.zarr", "tasmax")

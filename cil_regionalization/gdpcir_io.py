@@ -15,13 +15,17 @@ from __future__ import annotations
 import numpy as np
 
 
-def _import_xarray():
+def _import_xarray_with_zarr():
+    """xarray, once zarr is known to import as well. Without either,
+    raises naming the [zarr] extra, which installs both, where a missing
+    zarr alone would otherwise surface as xarray's own message."""
     try:
         import xarray
+        import zarr  # noqa: F401
     except ImportError as e:
         raise ImportError(
-            "reading GDPCIR zarr stores requires xarray with the zarr "
-            "backend; install the [netcdf] extra plus zarr"
+            "reading a GDPCIR zarr store needs xarray and zarr, which the "
+            "[zarr] extra installs: pip install 'cil_regionalization[zarr]'"
         ) from e
     return xarray
 
@@ -40,7 +44,7 @@ def open_gdpcir_daily(store: str, variable: str, **open_kwargs):
     """
     # open_zarr rejects an engine argument, so open_kwargs go through
     # open_dataset
-    xr = _import_xarray()
+    xr = _import_xarray_with_zarr()
     if open_kwargs:
         kwargs = dict(open_kwargs)
         engine = kwargs.pop("engine", "zarr")

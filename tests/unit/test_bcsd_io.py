@@ -5,14 +5,20 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-netCDF4 = pytest.importorskip("netCDF4")
-
 from cil_regionalization.bcsd_io import (
     DailyGrid,
     december,
     derive_daily,
     read_bcsd_daily,
 )
+from tests.conftest import needs
+
+try:
+    import netCDF4
+except ImportError:  # each test skips on its own, by the mark below
+    netCDF4 = None
+
+pytestmark = needs("netCDF4")
 
 
 def _write(path, lon, time_dim="time", values=None, n_time=3):

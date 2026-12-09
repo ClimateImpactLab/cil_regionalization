@@ -6,11 +6,17 @@ import numpy as np
 import pandas as pd
 import pytest
 
-xr = pytest.importorskip("xarray")
-
 import cil_regionalization as cilreg
 from cil_regionalization.bcsd_io import BCSD_GRID, DailyGrid
 from cil_regionalization.grid import GridSpec
+from tests.conftest import needs
+
+try:
+    import xarray as xr
+except ImportError:  # each test skips on its own, by the mark below
+    xr = None
+
+pytestmark = needs("xarray")
 
 GRID = "grid-0.25deg-center-[-180,180)"
 

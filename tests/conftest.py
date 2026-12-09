@@ -15,6 +15,7 @@ self contained.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -224,26 +225,41 @@ def _extra_missing(module_name: str) -> bool:
         return True
 
 
+def needs(*modules: str):
+    """A mark that skips each test it is on when one of ``modules``
+    cannot be imported, with pytest's own reason, "could not import",
+    which the summary reads as a coverage gap. Every test it skips is
+    counted, where a skip of the whole file counts as one."""
+    missing = [m for m in modules if _extra_missing(m)]
+    return pytest.mark.skipif(
+        bool(missing),
+        reason=", ".join(f"could not import {m!r}" for m in missing) or "unused",
+    )
+
+
+# pytest's reason for a skip on a module that cannot be imported, the
+# one importorskip gives and the one needs() gives
+_COULD_NOT_IMPORT = re.compile(r"could not import '([^']+)'")
+
+
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
-    """State missing optional extras in plain words. A pass count that
-    silently excludes a skipped module reads as full coverage; this
-    makes the gap explicit in every summary."""
-    gaps = []
-    if _extra_missing("google.cloud.bigquery"):
-        gaps.append(
-            "the [bigquery] extra is not installed: every test in "
-            "tests/integration/test_bigquery_backend.py was skipped"
-        )
-    if _extra_missing("xarray"):
-        gaps.append(
-            "the [netcdf] extra is not installed: the NetCDF leaf and "
-            "pipeline tests were skipped"
-        )
-    if _extra_missing("marimo") or _extra_missing("matplotlib"):
-        gaps.append(
-            "the [examples] extra is not installed: the France example's "
-            "run from end to end was skipped"
-        )
+    """A COVERAGE GAP line for each module that could not be imported,
+    with how many tests skipped on it. The modules come from the skips'
+    own reasons, so a module a test needs is covered without being
+    named here. A pass count that silently leaves a module out reads as
+    full coverage, and CI fails on the line."""
+    skipped_on: dict[str, int] = {}
+    for report in terminalreporter.stats.get("skipped", []):
+        longrepr = report.longrepr
+        reason = longrepr[2] if isinstance(longrepr, tuple) else str(longrepr)
+        for module in _COULD_NOT_IMPORT.findall(reason):
+            skipped_on[module] = skipped_on.get(module, 0) + 1
+    gaps = [
+        f"{module} could not be imported, and {n} "
+        f"{'test' if n == 1 else 'tests'} skipped on it"
+        for module, n in sorted(skipped_on.items())
+    ]
+    # git is not an import, so its skips give no module to read
     if _git_repo_missing():
         gaps.append(
             "git or the git checkout is not available: the checks that "
