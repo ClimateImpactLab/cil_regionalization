@@ -146,7 +146,14 @@ def read_netcdf_leaf(
             ds = _dropped_labels(ds, path, dropped_labels, region_dim, time_dim)
         if axis_values is not None:
             ds = _checked_axes(ds, path, axis_values, variables, region_dim, time_dim)
-        frame = ds[variables].to_dataframe().reset_index()
+        return _leaf_frame(ds, variables, region_dim, region_col)
+
+
+def _leaf_frame(ds, variables: list[str], region_dim: str, region_col: str):
+    """The long frame of ``variables`` in ``ds``, one row per combination
+    of their dimensions, with ``region_dim`` renamed to ``region_col``.
+    Raises if the leaf already has a column named ``region_col``."""
+    frame = ds[variables].to_dataframe().reset_index()
     if region_dim != region_col:
         if region_col in frame.columns:
             raise ValueError(

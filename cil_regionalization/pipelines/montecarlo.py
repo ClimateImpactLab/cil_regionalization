@@ -3300,10 +3300,20 @@ def _subtract_leaf(
     other = _read_leaf(path, data_cfg, artifact, joined, labels, time_col)
     if prepare is not None:
         other = prepare(other)
+    return _subtract_frames(frame, other, data_cfg, f"subtract file {path}")
+
+
+def _subtract_frames(
+    frame: pd.DataFrame, other: pd.DataFrame, data_cfg: DataConfig, source: str
+) -> pd.DataFrame:
+    """``frame`` with the values of ``other`` taken off, row for row, in
+    a float64 value column. ``source`` names ``other`` in a refusal.
+    Raises if the two differ in columns, if a key repeats in either, or
+    if a row of either has no match in the other."""
     keys = [c for c in frame.columns if c != data_cfg.value_col]
     if sorted(other.columns) != sorted(frame.columns):
         raise ValueError(
-            f"subtract file {path} has columns {sorted(other.columns)}; "
+            f"{source} has columns {sorted(other.columns)}; "
             f"expected {sorted(frame.columns)}"
         )
     merged = frame.merge(
@@ -3311,7 +3321,7 @@ def _subtract_leaf(
     )
     if len(merged) != len(frame):
         raise ValueError(
-            f"subtract file {path} covers {len(merged)} of {len(frame)} "
+            f"{source} covers {len(merged)} of {len(frame)} "
             f"rows; the two files must cover the same regions and years"
         )
     if len(other) != len(merged):
@@ -3330,7 +3340,7 @@ def _subtract_leaf(
                 only.append(f"{key} {shown}{more}")
         where = f" The subtract file alone has {'; '.join(only)}." if only else ""
         raise ValueError(
-            f"subtract file {path} has {len(alone)} "
+            f"{source} has {len(alone)} "
             f"{'row' if len(alone) == 1 else 'rows'} the leaf does not "
             f"have (first: {first}); the two files must cover the same "
             f"regions and years.{where} They are one projection under two "
