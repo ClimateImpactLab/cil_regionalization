@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cil_regionalization import leaves, manifest, resident
+from cil_regionalization import leaves, manifest, resident, zarr_io
 from cil_regionalization.backends import local
 from cil_regionalization.manifest import MACHINE_FIELDS, compare_manifests
 from cil_regionalization.pipelines import montecarlo
@@ -22,12 +22,15 @@ from cil_regionalization.pipelines.montecarlo import (
     run_pipeline,
 )
 from cil_regionalization.reduce import pandas_blocks
+from tests.conftest import needs
 from tests.integration.test_montecarlo_pipeline import (
     _LEVELS,
     _build_tree,
     _leaves_cfg,
     _weights_artifact,
 )
+from tests.integration.test_zarr_stores import _dataset, _raw
+from tests.integration.zarr_stores import write_store
 
 
 @pytest.fixture
@@ -98,6 +101,7 @@ def _machine(monkeypatch, other: bool) -> None:
     monkeypatch.setattr(pandas_blocks, "_not_judged_here", lambda: "another machine")
     monkeypatch.setattr(pandas_blocks, "_start_method", lambda context: "another")
     monkeypatch.setattr(resident, "reading", lambda: "another reading")
+    monkeypatch.setattr(zarr_io, "zarr_version", lambda: "another")
 
 
 def _threads_of_this_process(max_workers, mp_context, initializer, initargs):
@@ -109,15 +113,17 @@ def _threads_of_this_process(max_workers, mp_context, initializer, initargs):
 
 
 def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
-    """Four manifests made on the real machine and on another, with the
+    """The manifests made on the real machine and on another, with the
     memory this process reads the same on both. The reduce with two
-    workers is the one that records how its workers start, and the
-    weights build is the one that records the Python version."""
+    workers is the one that records how its workers start, the weights
+    build is the one that records the Python version, and the run over a
+    zarr store records the zarr version in both its manifests."""
     # one target a row group, so the reduce has two blocks, and two
     # workers start only when there are two blocks for them
     monkeypatch.setattr(leaves, "TARGETS_PER_GROUP", 1)
     tree = tmp_path / "tree"
     _build_tree(tree, _LEVELS)
+    write_store(tmp_path / "stores" / "damages_batch0.zarr", _dataset(0))
     raw = _leaves_cfg(weights_dir, tree, tmp_path / "out").model_dump()
     run_pipeline(MonteCarloPipelineConfig.model_validate(raw), stage="aggregate")
     written: dict[str, list[dict]] = {}
@@ -149,6 +155,27 @@ def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
                 json.loads(weights_manifest.read_text())
             )
             build.rename(tmp_path / f"weights_{side}")
+            # at one path on both sides, and the run writes no leaves, so
+            # neither manifest holds a path or a hash of the other's
+            store_out = tmp_path / "store_out"
+            store_raw = _raw(weights_dir, tmp_path / "stores", store_out)
+            store_raw["output"]["write_leaves"] = False
+            run_pipeline(MonteCarloPipelineConfig.model_validate(store_raw))
+            store_raw["output"]["write_leaves"] = True
+            run_pipeline(
+                MonteCarloPipelineConfig.model_validate(store_raw), stage="aggregate"
+            )
+            written.setdefault("store run", []).append(
+                json.loads((store_out / "statistics.manifest.json").read_text())
+            )
+            written.setdefault("store leaves", []).append(
+                json.loads(
+                    (
+                        store_out / "leaves" / "statistics.leaves.manifest.json"
+                    ).read_text()
+                )
+            )
+            store_out.rename(tmp_path / f"store_out_{side}")
         for what, stem in (
             ("reduce with one worker", f"reduced_1_{side}"),
             ("reduce with two workers", f"reduced_2_{side}"),
@@ -164,6 +191,7 @@ def _names(path: str) -> set[str]:
     return set(path.replace("]", "").replace("[", ".").split("."))
 
 
+@needs("xarray", "zarr")
 def test_two_machines_differ_only_in_what_describes_them(
     weights_dir, tmp_path, monkeypatch
 ):

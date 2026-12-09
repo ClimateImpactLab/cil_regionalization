@@ -89,12 +89,15 @@ The entry point, which a scheduler template under ``examples/`` calls::
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import functools
 import hashlib
 import itertools
 import json
 import logging
 import math
 import os
+import string
 import sys
 import warnings
 from collections import Counter
@@ -188,6 +191,12 @@ LEAVES_PER_WORKER = 16
 Stage = Literal["all", "aggregate", "reduce"]
 
 
+def _store_levels(store: str) -> list[str]:
+    """The names in braces in ``tree.store``, the levels that pick a
+    store."""
+    return [name for _, name, _, _ in string.Formatter().parse(store) if name]
+
+
 class WeightsRef(_Strict):
     """Where the weights artifact lives and which weight to apply."""
 
@@ -211,11 +220,20 @@ class TreeConfig(_Strict):
     than were aggregated, with a narrower ``expect`` or a longer
     ``exclude``, and its statistics then hold ``n_members`` whatever the
     config asks.
+
+    Under ``data.format = "zarr"`` a leaf is a selection in a zarr
+    store, and ``store`` takes the place of ``filename``. It is the
+    store's path under ``root``, such as
+    ``"mortality_damages_{batch}.zarr"``, where a level in braces picks
+    the store. Every other level selects one value along the store's
+    coordinate of its own name, or along the one ``data.level_coords``
+    names.
     """
 
     root: str = Field(min_length=1)
     levels: list[str] = Field(min_length=1)
-    filename: str = Field(min_length=1)
+    filename: Optional[str] = Field(default=None, min_length=1)
+    store: Optional[str] = Field(default=None, min_length=1)
     subtract_filename: Optional[str] = None
     expect: dict[str, list[str]]
     exclude: list[list[str]] = Field(default_factory=list)
@@ -230,7 +248,14 @@ class TreeConfig(_Strict):
         for level, values in self.expect.items():
             if not values:
                 raise ValueError(f"tree.expect.{level} must list at least one value")
-        if self.subtract_filename == self.filename:
+        if self.store is not None:
+            for brace in _store_levels(self.store):
+                if brace not in self.levels:
+                    raise ValueError(
+                        f"tree.store names {brace!r} in braces, which is not one "
+                        f"of tree.levels ({self.levels})."
+                    )
+        if self.filename is not None and self.subtract_filename == self.filename:
             raise ValueError(
                 "tree.subtract_filename equals tree.filename; subtracting a "
                 "file from itself is always zero"
@@ -288,11 +313,27 @@ class DataConfig(_Strict):
     ``axis_values`` set a label not named here is refused. Left unset, a
     label passes through as a column, and a target whose regions hold
     two labels splits on it.
+
+    ``format = "zarr"`` reads a variable of a zarr store, at zarr format
+    2 or 3, and needs the ``[zarr]`` extra. ``value_col`` names the
+    variable and ``region_dim`` the store's region dimension, whose
+    coordinate holds the region ids. ``subtract_col`` names a variable
+    of the same store, of the same dimensions and units, whose values
+    are taken off the value's, cell for cell. ``level_coords`` names the
+    coordinate a level selects along, where its name is not the level's.
+    A coordinate of one value with no dimension holds the store's one
+    value of its level, and so does the coordinate named for a level
+    that picks the store. ``axis_values`` and
+    ``dropped_labels`` keep their meaning. A dimension or a coordinate
+    that none of these declares is refused, whether or not
+    ``axis_values`` is set. The dry run reads each store's own metadata
+    and refuses what it can before any leaf is read. A leaf's
+    selection is read with the others of one chunk of ``value_col``.
     """
 
     # Inferring the format from the extension invites a mismatch between
     # what a user thinks is being read and what is read.
-    format: Literal["parquet", "csv", "netcdf"] = "parquet"
+    format: Literal["parquet", "csv", "netcdf", "zarr"] = "parquet"
     value_col: str = "value"
     denominator_col: Optional[str] = None
     kind: VariableKind
@@ -304,6 +345,7 @@ class DataConfig(_Strict):
     level_coords: Optional[dict[str, str]] = None
     axis_values: Optional[dict[str, str]] = None
     dropped_labels: Optional[list[str]] = None
+    subtract_col: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -324,6 +366,31 @@ class DataConfig(_Strict):
                 "data.format='netcdf' requires data.region_dim: the file's "
                 "region dimension name is declared, not assumed"
             )
+        if self.format == "zarr" and self.region_dim is None:
+            raise ValueError(
+                "data.format='zarr' requires data.region_dim, the store's "
+                "region dimension."
+            )
+        if self.subtract_col is not None and self.format != "zarr":
+            raise ValueError(
+                "data.subtract_col names a variable of the same store, and is "
+                "only meaningful for data.format='zarr'. A file run subtracts "
+                "a sibling file, named in tree.subtract_filename."
+            )
+        if self.subtract_col is not None and self.subtract_col == self.value_col:
+            raise ValueError(
+                "data.subtract_col equals data.value_col. Subtracting a "
+                "variable from itself gives zero everywhere."
+            )
+        if self.format == "zarr":
+            # a store is read by its dimensions and coordinates, as a
+            # NetCDF file is
+            if self.region_labels is not None:
+                raise ValueError(
+                    "data.region_labels is only meaningful for data.format="
+                    "'netcdf'. A store's region coordinate holds the ids."
+                )
+            return self
         if self.format != "netcdf" and self.region_dim is not None:
             raise ValueError(
                 "data.region_dim is only meaningful for data.format='netcdf'; "
@@ -823,6 +890,44 @@ class MonteCarloPipelineConfig(_Strict):
     step: list[StepConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
+    def _store_matches_format(self) -> "MonteCarloPipelineConfig":
+        zarr = self.data.format == "zarr"
+        if zarr and self.tree.filename is not None:
+            raise ValueError(
+                "data.format='zarr' reads the store tree.store names. "
+                "tree.filename names a file, and a store run has none."
+            )
+        if zarr and self.tree.store is None:
+            raise ValueError(
+                "data.format='zarr' reads the store tree.store names, and the "
+                "config has no tree.store."
+            )
+        if not zarr and self.tree.store is not None:
+            raise ValueError(
+                "tree.store names a zarr store, which only data.format='zarr' "
+                "reads. A file run names its file in tree.filename."
+            )
+        if not zarr and self.tree.filename is None:
+            raise ValueError(
+                "tree.filename names the file of each leaf, and the config has none."
+            )
+        if zarr and self.tree.subtract_filename is not None:
+            raise ValueError(
+                "data.format='zarr' subtracts a variable of the same store, "
+                "named in data.subtract_col, and tree.subtract_filename names "
+                "a sibling file."
+            )
+        if zarr and self.weights is None:
+            # A gap, not a rule. Nothing makes such a run meaningless, but
+            # its leaf file has no name yet, since a run without weights
+            # names its leaf after tree.filename.
+            raise ValueError(
+                "data.format = 'zarr' needs [weights]. A store run without "
+                "weights has no name for its leaf files yet, so it is refused."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _passthrough_is_coherent(self) -> "MonteCarloPipelineConfig":
         if self.weights is None:
             if self.data.kind == "ratio" or self.data.denominator_col is not None:
@@ -866,13 +971,20 @@ class MonteCarloPipelineConfig(_Strict):
 
     @model_validator(mode="after")
     def _subtract_has_no_denominator(self) -> "MonteCarloPipelineConfig":
+        subtracts = (
+            "tree.subtract_filename"
+            if self.tree.subtract_filename is not None
+            else "data.subtract_col"
+            if self.data.subtract_col is not None
+            else None
+        )
         if (
-            self.tree.subtract_filename is not None
+            subtracts is not None
             and self.data.denominator_col is not None
             and self.data.denominator_col not in {j.name for j in self.join}
         ):
             raise ValueError(
-                "tree.subtract_filename with a data.denominator_col of the "
+                f"{subtracts} with a data.denominator_col of the "
                 "leaf is not supported: differencing a ratio's numerator and "
                 "denominator is a different operation from differencing a "
                 "value. A denominator joined from a table is joined after "
@@ -1154,12 +1266,15 @@ def load_warming_levels(path: str | Path) -> WarmingLevelsConfig:
 @dataclass(frozen=True)
 class Leaf:
     """One unit of work, its level values and its resolved paths.
-    ``output_path`` is None when the run writes no leaf file."""
+    ``output_path`` is None when the run writes no leaf file. In a store
+    run ``path`` is the store, and ``selection`` pairs each coordinate
+    the leaf selects along with its value. It is None in a file run."""
 
     values: tuple[str, ...]
     path: Path
     output_path: Path | None
     subtract_path: Path | None = None
+    selection: Optional[tuple[tuple[str, str], ...]] = None
 
     def labels(self, levels: list[str]) -> dict[str, str]:
         return dict(zip(levels, self.values))
@@ -1179,6 +1294,11 @@ class PipelinePlan:
     stage: str = "all"
     # what a dry run of the reduce stage found, one line each
     notes: tuple[str, ...] = ()
+    # in a store run, why leaves are missing, what refuses the run and
+    # what each store holds, all found before any leaf is read
+    missing_lines: tuple[str, ...] = ()
+    refusals: tuple[str, ...] = ()
+    stores: tuple = ()
 
     def summary(self) -> str:
         lines = [f"pipeline plan: {len(self.leaves)} declared leaves"]
@@ -1190,11 +1310,17 @@ class PipelinePlan:
         if self.leaves_manifest_path is not None:
             lines.append(f"  leaves     -> {self.leaves_manifest_path}")
         lines += list(self.notes)
-        if self.missing:
+        if self.missing and self.missing_lines:
+            lines.append(f"  MISSING {len(self.missing)} declared leaves:")
+            lines += [f"    {line}" for line in self.missing_lines]
+        elif self.missing:
             lines.append(
                 f"  MISSING {len(self.missing)} declared leaves, e.g. "
                 f"{[str(m.path) for m in self.missing[:5]]}"
             )
+        if self.refusals:
+            lines.append("  REFUSED before any leaf is read:")
+            lines += [f"    {line}" for line in self.refusals]
         return "\n".join(lines)
 
 
@@ -1212,7 +1338,9 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
     """The plan of a run, with every declared leaf and those missing on
     disk. Under stage "reduce" a leaf is missing if its leaf file is,
     and otherwise if its source file or its subtract file is. Nothing is
-    created or written."""
+    created or written. In a store run outside stage "reduce" each
+    store's metadata is read and checked, and a leaf is missing if its
+    store is, or a value it selects."""
     root = Path(cfg.tree.root)
     out_root = Path(cfg.output.dir)
     value_lists = [cfg.tree.expect[level] for level in cfg.tree.levels]
@@ -1226,7 +1354,15 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
         ):
             continue
         rel = Path(*combo)
-        path = root / rel / cfg.tree.filename
+        selection = None
+        if cfg.tree.store is not None:
+            labels = dict(zip(cfg.tree.levels, combo))
+            path = root / cfg.tree.store.format(**labels)
+            selection = tuple(
+                (coord, labels[level]) for level, coord in _store_coords(cfg).items()
+            )
+        else:
+            path = root / rel / cfg.tree.filename
         subtract_path = (
             root / rel / cfg.tree.subtract_filename
             if cfg.tree.subtract_filename is not None
@@ -1239,27 +1375,37 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
             # the file it always wrote
             output_path = out_root / "leaves" / rel / f"aggregated_{cfg.tree.filename}"
         else:
-            output_path = (
-                out_root
-                / "leaves"
-                / rel
-                / f"{Path(cfg.tree.filename).stem}.aggregated.parquet"
+            # a store run's leaf is named after its variable, as a file
+            # run's is after its file
+            named = (
+                cfg.data.value_col
+                if cfg.tree.store is not None
+                else Path(cfg.tree.filename).stem
             )
+            output_path = out_root / "leaves" / rel / f"{named}.aggregated.parquet"
         leaf = Leaf(
             values=tuple(combo),
             path=path,
             output_path=output_path,
             subtract_path=subtract_path,
+            selection=selection,
         )
         leaves.append(leaf)
         if stage == "reduce":
             # the source tree is not opened, only the leaf files
             if not output_path.exists():
                 missing.append(leaf)
+        elif cfg.tree.store is not None:
+            # a store's leaves are checked together below
+            pass
         elif not path.exists() or (
             subtract_path is not None and not subtract_path.exists()
         ):
             missing.append(leaf)
+    found: dict = {}
+    if cfg.tree.store is not None and stage != "reduce":
+        found = _stores_checked(cfg, leaves, stage)
+        missing = [leaf for leaf in leaves if leaf in found["missing"]]
     return PipelinePlan(
         leaves=leaves,
         missing=missing,
@@ -1272,7 +1418,89 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
             else None
         ),
         stage=stage,
+        notes=found.get("notes", ()),
+        missing_lines=found.get("missing_lines", ()),
+        refusals=found.get("refusals", ()),
+        stores=found.get("stores", ()),
     )
+
+
+def _stores_checked(
+    cfg: MonteCarloPipelineConfig, leaves: list[Leaf], stage: str
+) -> dict:
+    """What each store of a store run holds of its leaves, read from the
+    store's own metadata. It gives the leaves each store lacks and why,
+    what refuses the run, a line on the objects outside the stores'
+    hierarchy, and each store as `zarr_io.inspect_store` found it."""
+    from cil_regionalization import zarr_io
+
+    picks = _store_levels(cfg.tree.store)
+    selecting = _store_coords(cfg)
+    coords = cfg.data.level_coords or {}
+    declared = zarr_io.Declared(
+        value_col=cfg.data.value_col,
+        subtract_col=cfg.data.subtract_col,
+        other_variables=_store_denominator(cfg),
+        region_dim=cfg.data.region_dim,
+        time_dim=cfg.stats.time_col,
+        selecting=tuple(selecting.items()),
+        checked=tuple((level, coords[level]) for level in picks if level in coords),
+        axis_values=tuple((cfg.data.axis_values or {}).items()),
+        dropped_labels=tuple(cfg.data.dropped_labels or ()),
+        kind=cfg.data.kind,
+        # Not an omission. The aggregate takes no window and its leaves
+        # keep every year, so one set of leaves serves whatever windows a
+        # later reduce declares. Checking the windows here would tie the
+        # leaves to this config's.
+        windows=tuple(_windows(cfg)) if stage != "aggregate" else (),
+    )
+    by_store: dict[Path, list[Leaf]] = {}
+    for leaf in leaves:
+        by_store.setdefault(leaf.path, []).append(leaf)
+    root = Path(cfg.tree.root)
+    stores, missing, missing_lines, refusals = [], set(), [], []
+    for path, held in by_store.items():
+        labels = held[0].labels(cfg.tree.levels)
+        store = zarr_io.inspect_store(
+            path,
+            path.relative_to(root).as_posix(),
+            {level: labels[level] for level in picks},
+            [
+                {level: leaf.labels(cfg.tree.levels)[level] for level in selecting}
+                for leaf in held
+            ],
+            declared,
+        )
+        stores.append(store)
+        refusals += store.refusals
+        for line, lacking in store.absent:
+            missing_lines.append(line)
+            missing.update(held[i] for i in lacking)
+    outside: dict[str, int] = {}
+    for store in stores:
+        for name in (store.record or {}).get("outside_hierarchy", []):
+            outside[name] = outside.get(name, 0) + 1
+    notes = tuple(
+        f"  objects outside the zarr hierarchy: {name!r} at the root of {n} of "
+        f"{len(stores)} stores"
+        for name, n in outside.items()
+    )
+    return {
+        "stores": tuple(stores),
+        "missing": missing,
+        "missing_lines": tuple(missing_lines),
+        "refusals": tuple(refusals),
+        "notes": notes,
+    }
+
+
+def _store_denominator(cfg: MonteCarloPipelineConfig) -> tuple[str, ...]:
+    """The denominator a store run reads beside its value, unless a join
+    gives it."""
+    denominator = cfg.data.denominator_col
+    if denominator is None or denominator in {j.name for j in cfg.join}:
+        return ()
+    return (denominator,)
 
 
 def _leaves_stem(cfg: MonteCarloPipelineConfig) -> str:
@@ -1337,14 +1565,27 @@ def run_pipeline(
         if cfg.step:
             notes = notes + _step_notes(cfg)
         return _with_notes(plan, notes) if notes else plan
+    if plan.refusals:
+        raise ValueError(
+            "pipeline: the run is refused before any leaf is read.\n  "
+            + "\n  ".join(plan.refusals)
+        )
     if plan.missing:
         shown = [str(m.path) for m in plan.missing[:10]]
+        why = (
+            "; ".join(plan.missing_lines)
+            if plan.missing_lines
+            else f"first {len(shown)}: {shown}"
+        )
         raise ValueError(
             f"pipeline: {len(plan.missing)} of {len(plan.leaves)} declared "
-            f"leaves are missing on disk (first {len(shown)}: {shown}). "
+            f"leaves are missing on disk ({why}). "
             f"Fix the tree or the [tree.expect] declaration; the pipeline "
             f"does not run over a partial universe."
         )
+    for line in plan.notes:
+        # what the stores hold outside their hierarchy, said once
+        print(line.strip(), flush=True)
 
     artifact, artifact_sha256 = (
         _load_artifact(cfg.weights.dir, cfg.weights.stem)
@@ -1360,10 +1601,14 @@ def run_pipeline(
         _joins_checked(cfg, plan, artifact) if cfg.join else ([], [])
     )
 
-    # as many processes read as there are workers, or the parent alone
-    readers = (
-        1 if cfg.run.n_workers == 1 or len(plan.leaves) <= 1 else cfg.run.n_workers
+    # a store run reads the leaves of one chunk of its value together
+    groups = (
+        _store_groups(cfg, plan)
+        if cfg.tree.store is not None
+        else [(leaf,) for leaf in plan.leaves]
     )
+    # as many processes read as there are workers, or the parent alone
+    readers = 1 if cfg.run.n_workers == 1 or len(groups) <= 1 else cfg.run.n_workers
     aggregate_threads = reader_threads(readers)
     leaves_document = None
     job = {
@@ -1392,18 +1637,21 @@ def run_pipeline(
             "aggregation": identity,
             "aggregation_digest": leaves_document["aggregation_digest"],
         }
-    tasks = [
-        (
-            leaf,
-            cfg.tree.levels,
-            cfg.data,
-            cfg.weights.weight if cfg.weights is not None else None,
-            cfg.policies,
-            cfg.stats,
-            job,
-        )
-        for leaf in plan.leaves
-    ]
+    common_task = (
+        cfg.tree.levels,
+        cfg.data,
+        cfg.weights.weight if cfg.weights is not None else None,
+        cfg.policies,
+        cfg.stats,
+        job,
+    )
+    if cfg.tree.store is None:
+        tasks = [(leaf, *common_task) for (leaf,) in groups]
+        process, name = _process_leaf, (lambda task: "/".join(task[0].values))
+    else:
+        read = _group_read(cfg, plan, artifact)
+        tasks = [(group, *common_task, read(group)) for group in groups]
+        process, name = _process_group, _group_name
     initargs = (
         cfg.weights.dir if cfg.weights is not None else None,
         cfg.weights.stem if cfg.weights is not None else None,
@@ -1438,15 +1686,20 @@ def run_pipeline(
                 f"{'/'.join(first_written['leaf'])} has "
                 f"{first_written['schema']}. The leaves of one tree need "
                 f"the same columns and dtypes. The run stopped after "
-                f"{len(outcomes) + 1} of {len(tasks)} leaves, and the "
+                f"{len(outcomes) + 1} of {len(plan.leaves)} leaves, and the "
                 f"leaves manifest is left incomplete."
             )
         outcomes.append(outcome)
 
+    def each(result) -> list[dict]:
+        # a task of a store run hands back an outcome for each of its leaves
+        return result if isinstance(result, list) else [result]
+
     if cfg.run.n_workers == 1 or len(tasks) <= 1:
         _init_worker(*initargs)
         for task in tasks:
-            collect(_process_leaf(task))
+            for outcome in each(process(task)):
+                collect(outcome)
     else:
         # The artifact loads once per worker (initializer), not once per
         # task: shipping it in every task pickle made long-lived workers
@@ -1457,26 +1710,28 @@ def run_pipeline(
         # waited for ever for the leaf it held.
         worker_peak = 0.0
 
-        def take(outcome: dict) -> None:
+        def take(result) -> None:
             nonlocal worker_peak
-            collect(outcome)
-            worker_peak = max(worker_peak, outcome.get("worker_peak_gb") or 0.0)
-            if len(outcomes) % 250 == 0 or len(outcomes) == len(tasks):
-                _log_memory(
-                    f"leaves {len(outcomes)}/{len(tasks)}, "
-                    f"max worker peak {worker_peak:.1f}G"
-                )
+            for outcome in each(result):
+                collect(outcome)
+                worker_peak = max(worker_peak, outcome.get("worker_peak_gb") or 0.0)
+                if len(outcomes) % 250 == 0 or len(outcomes) == len(plan.leaves):
+                    _log_memory(
+                        f"leaves {len(outcomes)}/{len(plan.leaves)}, "
+                        f"max worker peak {worker_peak:.1f}G"
+                    )
 
         try:
             run_in_waves(
-                _process_leaf,
+                process,
                 tasks,
                 n_workers=cfg.run.n_workers,
-                per_worker=LEAVES_PER_WORKER,
+                # a worker takes about as many leaves as in a file run
+                per_worker=max(1, LEAVES_PER_WORKER // max(map(len, groups))),
                 initializer=_init_worker,
                 initargs=initargs,
                 on_result=take,
-                name=lambda task: "/".join(task[0].values),
+                name=name,
                 what="pipeline",
             )
         except WorkerDied as error:
@@ -1664,6 +1919,7 @@ def run_pipeline(
             cfg, model_weights, [o["leaf"] for o in outcomes]
         ),
         "subtract_filename": cfg.tree.subtract_filename,
+        **_store_record(cfg, [store.record for store in plan.stores]),
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": aggregate_threads,
         "package_versions": collect_package_versions(),
@@ -1685,6 +1941,19 @@ def run_pipeline(
             ),
         },
     )
+
+
+def _store_record(cfg: MonteCarloPipelineConfig, stores) -> dict:
+    """What a statistics manifest of a store run records of its stores,
+    and nothing in a file run. ``stores`` are the records the dry run
+    made, or those a leaves manifest holds."""
+    if cfg.tree.store is None:
+        return {}
+    return {
+        "store": cfg.tree.store,
+        "subtract_col": cfg.data.subtract_col,
+        "stores": stores,
+    }
 
 
 def _leaf_targets(report, without_basis: int) -> dict:
@@ -2091,8 +2360,9 @@ def _with_missing(records: list[dict], reports: list[dict]) -> list[dict]:
 def _check_extras(cfg: MonteCarloPipelineConfig, stage: str) -> None:
     """Raise if the run needs a package of an extra that the environment
     does not have, before the tree is walked. NetCDF leaves need xarray
-    in the stages that read them, which "reduce" does not, and weights
-    at a gs:// prefix need gcsfs in every stage."""
+    and zarr stores xarray and zarr, in the stages that read them, which
+    "reduce" does not. Weights at a gs:// prefix need gcsfs in every
+    stage."""
     if cfg.data.format == "netcdf" and stage != "reduce":
         from cil_regionalization.netcdf_io import _import_xarray
 
@@ -2103,6 +2373,18 @@ def _check_extras(cfg: MonteCarloPipelineConfig, stage: str) -> None:
                 "data.format = 'netcdf' needs xarray, which the [netcdf] extra "
                 "installs and this environment does not have. Install "
                 "cil_regionalization[netcdf] before the run."
+            ) from error
+    if cfg.data.format == "zarr" and stage != "reduce":
+        from cil_regionalization.netcdf_io import _import_xarray
+
+        try:
+            _import_xarray()
+            import zarr  # noqa: F401
+        except ImportError as error:
+            raise ImportError(
+                "data.format = 'zarr' needs xarray and zarr, which the [zarr] "
+                "extra installs and this environment does not have. Install "
+                "cil_regionalization[zarr] before the run."
             ) from error
     netcdf = [j.name for j in cfg.join if j.format == "netcdf"]
     if netcdf and stage != "reduce":
@@ -2194,7 +2476,7 @@ def _aggregation_identity(
 
 # Keys of the identity only a run that uses them has, so that the
 # identity of every other run is what it was.
-_OPTIONAL_IDENTITY = ("joins", "steps")
+_OPTIONAL_IDENTITY = ("joins", "steps", "store", "subtract_col")
 
 
 def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
@@ -2214,6 +2496,28 @@ def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
         "levels": list(cfg.tree.levels),
         **({"joins": [j.identity() for j in cfg.join]} if cfg.join else {}),
         **({"steps": [st.identity() for st in cfg.step]} if cfg.step else {}),
+        **(
+            {
+                # what a level selects along decides what is read, where
+                # in a file run data.level_coords only checks
+                "store": {"path": cfg.tree.store, "coords": _store_coords(cfg)},
+                "subtract_col": cfg.data.subtract_col,
+            }
+            if cfg.tree.store is not None
+            else {}
+        ),
+    }
+
+
+def _store_coords(cfg: MonteCarloPipelineConfig) -> dict[str, str]:
+    """The coordinate each level that does not pick the store selects
+    along, by level."""
+    picks = _store_levels(cfg.tree.store)
+    coords = cfg.data.level_coords or {}
+    return {
+        level: coords.get(level, level)
+        for level in cfg.tree.levels
+        if level not in picks
     }
 
 
@@ -2276,6 +2580,7 @@ def _begin_leaves(
             else {}
         ),
         **({"steps": _steps_record(cfg)} if cfg.step else {}),
+        **({"stores": [store.record for store in plan.stores]} if plan.stores else {}),
         # recorded, and never compared
         "paths": {
             "weights_dir": cfg.weights.dir,
@@ -2348,6 +2653,11 @@ def _finish_leaves(
                     else {}
                 ),
                 **({"bounded": outcome["bounded"]} if "bounded" in outcome else {}),
+                **(
+                    {"task_leaves": outcome["task_leaves"]}
+                    if "task_leaves" in outcome
+                    else {}
+                ),
             }
         )
     if "joins" in document:
@@ -2749,14 +3059,8 @@ def _check_methods_supported(cfg: MonteCarloPipelineConfig, backend) -> None:
 
 
 def _with_notes(plan: PipelinePlan, notes: list[str]) -> PipelinePlan:
-    return PipelinePlan(
-        leaves=plan.leaves,
-        missing=plan.missing,
-        stats_path=plan.stats_path,
-        manifest_path=plan.manifest_path,
-        leaves_manifest_path=plan.leaves_manifest_path,
-        stage=plan.stage,
-        notes=tuple(f"  {line.strip()}" for line in notes),
+    return dataclasses.replace(
+        plan, notes=plan.notes + tuple(f"  {line.strip()}" for line in notes)
     )
 
 
@@ -2975,6 +3279,7 @@ def _run_reduce(
             cfg, model_weights, [entry["leaf"] for entry in entries]
         ),
         "subtract_filename": cfg.tree.subtract_filename,
+        **_store_record(cfg, document.get("stores")),
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": document.get("aggregate_threads"),
         "package_versions": collect_package_versions(),
@@ -3352,7 +3657,7 @@ def _subtract_frames(
     return merged.drop(columns=[f"{data_cfg.value_col}_subtract"])
 
 
-def _process_leaf(task: tuple) -> dict:
+def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
     """The accounting of one leaf, with the weights applied unless the
     run is a passthrough, and its window means under "frame" unless
     the job stops before them. A leaf with no row for a year of a window
@@ -3361,7 +3666,9 @@ def _process_leaf(task: tuple) -> dict:
     and only the frame handed back is reduced. The level values go on
     the reduced rows and never on the frame the weights are applied to.
     An aggregated leaf file has them in its footer and its path, and a
-    passthrough one as columns.
+    passthrough one as columns. In a store run ``operands`` gives the
+    store's name and the leaf's frames of its two variables, read with
+    the others of its task, and nothing is read here.
     """
     # Module-level, with one tuple argument, so that a multiprocessing
     # pool can run it. An error comes back as text so that the parent can
@@ -3389,9 +3696,10 @@ def _process_leaf(task: tuple) -> dict:
         missing: dict[str, int] = {}
         bounded: dict[int, int] = {}
 
-        def at_file(frame: pd.DataFrame, path: Path) -> pd.DataFrame:
+        def at_file(frame: pd.DataFrame, path: Path | str) -> pd.DataFrame:
             # each file on its own, before the difference, so a level is
-            # transformed before it is differenced
+            # transformed before it is differenced. In a store run each
+            # variable is such a file, and ``path`` names it.
             if file_joins:
                 frame, lacks = join_leaf(frame, labels, file_joins, str(path))
                 _add_counts(missing, lacks)
@@ -3407,12 +3715,15 @@ def _process_leaf(task: tuple) -> dict:
                 _add_counts(bounded, took)
             return frame.drop(columns=[t.config.name for t in file_joins])
 
-        frame = at_file(
-            _read_leaf(
-                leaf.path, data_cfg, artifact, joined, labels, stats_cfg.time_col
-            ),
-            leaf.path,
-        )
+        if operands is not None:
+            frame = _store_leaf(*operands(), data_cfg, at_file)
+        else:
+            frame = at_file(
+                _read_leaf(
+                    leaf.path, data_cfg, artifact, joined, labels, stats_cfg.time_col
+                ),
+                leaf.path,
+            )
         if leaf.subtract_path is not None:
             frame = _subtract_leaf(
                 frame,
@@ -3633,6 +3944,165 @@ def _process_leaf(task: tuple) -> dict:
         }
 
 
+def _store_leaf(
+    store: str,
+    frame: pd.DataFrame,
+    other: Optional[pd.DataFrame],
+    data_cfg: DataConfig,
+    at_file: Callable,
+) -> pd.DataFrame:
+    """A store leaf's frame with the subtracted variable's taken off, row
+    for row, each variable taken through ``at_file`` first. ``store``
+    names the store in a message."""
+    named = f"{data_cfg.value_col} in {store}"
+    refuse_statistics(frame, source=named)
+    frame = at_file(frame, named)
+    if other is None:
+        return frame
+    named = f"{data_cfg.subtract_col} in {store}"
+    refuse_statistics(other, source=named)
+    return _subtract_frames(frame, at_file(other, named), data_cfg, named)
+
+
+def _process_group(task: tuple) -> list[dict]:
+    """The accounting of each leaf of a task of a store run, in the
+    task's order, after one read of the selections of all of them. A
+    read that fails gives each leaf the error as its own outcome. Each
+    outcome holds how many leaves its task held."""
+    from cil_regionalization import zarr_io
+
+    group, *rest, read = task
+    try:
+        held = zarr_io.read_group(read)
+    except Exception as e:  # noqa: BLE001 - reported for each leaf
+        error = f"read of {_chunk_said(group)} of {read.name} failed: {e}"
+        return [
+            {
+                "leaf": list(leaf.values),
+                "path": str(leaf.path),
+                "error": error,
+                "leaf_file": None,
+                "frame": None,
+                "task_leaves": len(group),
+            }
+            for leaf in group
+        ]
+    outcomes = []
+    for i, leaf in enumerate(group):
+        frames = functools.partial(_operands, read, held, i)
+        outcome = _process_leaf((leaf, *rest), operands=frames)
+        outcomes.append({**outcome, "task_leaves": len(group)})
+    return outcomes
+
+
+def _operands(read, held: dict, leaf: int) -> tuple:
+    """The store's name and the frames of leaf ``leaf`` of a group read."""
+    from cil_regionalization import zarr_io
+
+    return (read.name, *zarr_io.leaf_frames(read, held, leaf))
+
+
+def _chunk_said(group: Sequence[Leaf]) -> str:
+    """The values a task's leaves take along each coordinate they differ
+    on, or its one leaf."""
+    varying = []
+    for place, (coord, _) in enumerate(group[0].selection):
+        values = list(dict.fromkeys(leaf.selection[place][1] for leaf in group))
+        if len(values) > 1:
+            varying.append(f"{coord} chunk {tuple(values)}")
+    return " and ".join(varying) or f"leaf {'/'.join(group[0].values)}"
+
+
+def _group_name(task: tuple) -> str:
+    """A task of a store run, as a message names what was in flight."""
+    group = task[0]
+    first = "/".join(group[0].values)
+    return (
+        first if len(group) == 1 else f"{first} with {len(group) - 1} more of its task"
+    )
+
+
+def _store_groups(
+    cfg: MonteCarloPipelineConfig, plan: PipelinePlan
+) -> list[tuple[Leaf, ...]]:
+    """The leaves of a store run in tasks, each the leaves of one store
+    whose selections fall in one chunk of ``data.value_col`` along every
+    dimension they select. The tasks and their leaves are in plan order.
+    The grouping comes from the chunk shape, and decides no value."""
+    stores = {store.path: store for store in plan.stores}
+    tasks: dict[tuple, list[Leaf]] = {}
+    for leaf, positions in zip(plan.leaves, _positions(plan)):
+        chunks = stores[leaf.path].chunks
+        key = (
+            leaf.path,
+            tuple(
+                (dim, i // chunks.get(dim, 1)) for dim, i in sorted(positions.items())
+            ),
+        )
+        tasks.setdefault(key, []).append(leaf)
+    return [tuple(leaves) for leaves in tasks.values()]
+
+
+def _positions(plan: PipelinePlan) -> list[dict]:
+    """Each leaf's index along each dimension it selects, in plan order,
+    as the dry run found it in the leaf's store."""
+    stores = {store.path: store for store in plan.stores}
+    taken: dict[Path, int] = {}
+    out = []
+    for leaf in plan.leaves:
+        i = taken.get(leaf.path, 0)
+        taken[leaf.path] = i + 1
+        out.append(stores[leaf.path].positions[i])
+    return out
+
+
+def _group_read(cfg: MonteCarloPipelineConfig, plan: PipelinePlan, artifact):
+    """A function giving what a task of a store run reads, for its
+    leaves."""
+    from cil_regionalization import zarr_io
+
+    source_keys = list(artifact.schema.source_units.key_columns)
+    if len(source_keys) != 1:
+        raise ValueError(
+            f"a store's region dimension maps onto one source key column, and "
+            f"the weights key sources by {source_keys}"
+        )
+    positions = dict(zip((leaf.values for leaf in plan.leaves), _positions(plan)))
+    stores = {store.path: store for store in plan.stores}
+    picks = _store_levels(cfg.tree.store)
+    axes = tuple(cfg.data.axis_values or ())
+    checked = tuple(
+        coord
+        for level, coord in (cfg.data.level_coords or {}).items()
+        if level in picks
+    )
+
+    def read(group: tuple[Leaf, ...]) -> "zarr_io.GroupRead":
+        store = stores[group[0].path]
+        return zarr_io.GroupRead(
+            path=str(store.path),
+            name=store.name,
+            value_col=cfg.data.value_col,
+            subtract_col=cfg.data.subtract_col,
+            other_variables=_store_denominator(cfg),
+            region_dim=cfg.data.region_dim,
+            region_col=source_keys[0],
+            positions=tuple(
+                tuple(sorted(positions[leaf.values].items())) for leaf in group
+            ),
+            squeezed=axes,
+            # a level's coordinate of one value stays on the leaf once it
+            # is selected along nothing
+            dropped=axes
+            + tuple(cfg.data.dropped_labels or ())
+            + checked
+            + tuple(_store_coords(cfg).values()),
+            outside=tuple(store.record["outside_hierarchy"]),
+        )
+
+    return read
+
+
 def _worker_targets(
     artifact: WeightsArtifact, leaf_file: dict
 ) -> leaf_format.TargetTable:
@@ -3690,7 +4160,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         plan = run_pipeline(cfg, dry_run=True, stage=args.stage)
         print(plan.summary())
-        return 1 if plan.missing else 0
+        return 1 if plan.missing or plan.refusals else 0
 
     result = run_pipeline(cfg, stage=args.stage, verify_leaves=args.verify_leaves)
     done = "reduced" if args.stage == "reduce" else "aggregated"
