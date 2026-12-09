@@ -4,6 +4,10 @@ It records the config hash, the input identifiers (file checksums or BQ
 table ids), the package versions, the backend, the fallback counts of
 each weight, the timing and the row counts, so that a reader of the
 weights file can tell what produced it and how to produce it again.
+
+It also names the fields, in any manifest the package writes, that a run
+measures and that describe its machine, and compares two manifests with
+those fields set apart.
 """
 
 from __future__ import annotations
@@ -144,6 +148,12 @@ def record_schema(manifest: Manifest, schema: OutputSchema) -> None:
     manifest.weight_names = list(schema.weight_names)
 
 
+def python_version() -> str:
+    """The version of the Python running this process, as a manifest
+    records it."""
+    return sys.version.split()[0]
+
+
 def build_manifest(cfg: Config) -> Manifest:
     """A Manifest holding what the config says of the run, for the backend
     to fill in with the rest. A grid run's ``source_version`` is the
@@ -158,7 +168,7 @@ def build_manifest(cfg: Config) -> Manifest:
         grid_mode=cfg.grid.mode if cfg.grid is not None else None,
         grid_resolution=cfg.grid.resolution if cfg.grid is not None else None,
         package_versions=collect_package_versions(),
-        python_version=sys.version.split()[0],
+        python_version=python_version(),
         normalization=cfg.normalization,
         source_mode="polygons" if cfg.source is not None else "grid",
         regions_version=cfg.regions.version,
@@ -170,4 +180,115 @@ def build_manifest(cfg: Config) -> Manifest:
             if cfg.source is not None
             else GridSpec.from_config(cfg.grid).source_version
         ),
+    )
+
+
+# Fields of a manifest that hold a reading taken while the run ran, or a
+# value set by one. They vary between two runs of one config on one
+# machine, so a comparison leaves them out. A name stands for its whole
+# value wherever it appears in a manifest.
+MEASURED_FIELDS: frozenset[str] = frozenset(
+    {
+        "worker_peak_gb",
+        "max_worker_peak_gb",
+        "failed_opens",
+        "measured_bytes_per_row",
+        "measured_growth_bytes",
+        "worker_setup_peak_bytes",
+        "peak_after_block_bytes",
+        "every_block",
+        "over_every_block",
+        "unavailable",
+        "judged",
+        "timing_seconds",
+    }
+)
+
+# Fields of a manifest that describe the machine the run was made on.
+# They say what produced the numbers, so only a comparison across
+# machines leaves them out, and it shows both sides' values.
+MACHINE_FIELDS: frozenset[str] = frozenset(
+    {
+        "package_versions",
+        "python_version",
+        "engine",
+        "aggregate_threads",
+        "threads",
+        "measure",
+        "not_judged_here",
+        "start_method",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ManifestComparison:
+    """Two manifests compared by `compare_manifests`. ``differences``
+    holds the path of each field that differs, and ``machine`` the path
+    and both sides' values of each machine field, which is filled only
+    for a comparison across machines."""
+
+    equal: bool
+    differences: tuple[str, ...]
+    across_machines: bool
+    machine: tuple[tuple[str, Any, Any], ...]
+
+    def report(self) -> str:
+        """The verdict in words. Across machines, each machine field's
+        two values are written beside it, since leaving them out of the
+        verdict claims the two machines are equivalent."""
+        lines = [
+            "equal, with the measured fields left out"
+            if self.equal
+            else f"differ at {', '.join(self.differences)}, with the measured "
+            f"fields left out"
+        ]
+        if self.across_machines:
+            lines.append(
+                "compared across machines, so the machine fields are not in the "
+                "verdict, and each side's is here:"
+            )
+            lines += [f"  {path}: {a!r} | {b!r}" for path, a, b in self.machine]
+        return "\n".join(lines)
+
+
+def compare_manifests(a: Any, b: Any, *, across_machines: bool = False):
+    """Whether two manifests agree once `MEASURED_FIELDS` are left out, as
+    a `ManifestComparison`. On one machine `MACHINE_FIELDS` are compared
+    like any field. With ``across_machines`` they are left out of the
+    verdict and their values on both sides are kept in the result. NaN
+    agrees with NaN."""
+    differences: list[str] = []
+    machine: list[tuple[str, Any, Any]] = []
+
+    def walk(x: Any, y: Any, at: str) -> None:
+        if isinstance(x, dict) and isinstance(y, dict):
+            for key in sorted(set(x) | set(y), key=str):
+                path = f"{at}.{key}" if at else str(key)
+                if key in MEASURED_FIELDS:
+                    continue
+                if across_machines and key in MACHINE_FIELDS:
+                    machine.append((path, x.get(key), y.get(key)))
+                elif key not in x or key not in y:
+                    differences.append(path)
+                else:
+                    walk(x[key], y[key], path)
+        elif isinstance(x, list) and isinstance(y, list):
+            if len(x) != len(y):
+                differences.append(at)
+                return
+            for i, (u, v) in enumerate(zip(x, y)):
+                walk(u, v, f"{at}[{i}]")
+        elif not (
+            x == y
+            or (isinstance(x, float) and isinstance(y, float) and x != x and y != y)
+        ):
+            differences.append(at)
+
+    walk(a, b, "")
+    return ManifestComparison(
+        equal=not differences,
+        differences=tuple(differences),
+        across_machines=across_machines,
+        machine=tuple(machine),
     )

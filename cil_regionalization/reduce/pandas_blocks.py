@@ -112,6 +112,12 @@ _LATER_BLOCK = (
 )
 
 
+def _start_method(context) -> str:
+    """How ``context`` starts worker processes, as the manifest records
+    it."""
+    return context.get_start_method()
+
+
 def _not_judged_here() -> str | None:
     """Why a first block is not judged where this runs, or None on
     Linux, where it is. On macOS the same block has read several times
@@ -601,7 +607,7 @@ def _run_blocks(request: ReduceRequest, blocks, n_workers: int, judge) -> list[d
         results.append(
             _collect(executor.submit(_measured_block, first), first, executor)
         )
-        results[0]["start_method"] = context.get_start_method()
+        results[0]["start_method"] = _start_method(context)
         judge(results[0])
         _log_block(results, len(blocks))
         futures = {executor.submit(_read_block, block): block for block in rest}
