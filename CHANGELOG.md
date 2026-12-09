@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `uv.lock` holds marimo for the `examples` extra and the version 0.5.0, so `uv sync --extra examples` installs marimo at locked versions.
 - New: `[data] dropped_labels` names the coordinates of a NetCDF leaf that lie along the region or the time, one label a region or a year, and leaves them out, and with `[data] axis_values` set a label it does not name is refused with this key named.
 - New: `[data] axis_values` names each other axis of a NetCDF leaf, one that is not a tree level, the region or the time, with the value every leaf holds on it, refusing a leaf that holds another value or more than one and an axis it does not name, and leaves those axes out.
 - A warming level's band holds a mean from `half_width` below the level, included, to `half_width` above it, left out, with its ends worked out from the level and `half_width` as written in decimal, so 1.1 and 1.3 at 0.1 touch, where it held both ends and gave a mean on an end two bands share to the level declared first, and the record says so in `band` in place of `tie`.
