@@ -1486,11 +1486,20 @@ than were aggregated, with a narrower ``expect`` or a longer
 ``exclude``, and its statistics then hold ``n_members`` whatever the
 config asks.
 
+Under ``data.format = "zarr"`` a leaf is a selection in a zarr
+store, and ``store`` takes the place of ``filename``. It is the
+store's path under ``root``, such as
+``"mortality_damages_{batch}.zarr"``, where a level in braces picks
+the store. Every other level selects one value along the store's
+coordinate of its own name, or along the one ``data.level_coords``
+names.
+
 | key | type | default |
 | --- | --- | --- |
 | `root` | str, not empty | required |
 | `levels` | list[str], not empty | required |
-| `filename` | str, not empty | required |
+| `filename` | str, not empty | not set |
+| `store` | str, not empty | not set |
 | `subtract_filename` | str | not set |
 | `expect` | dict[str, list[str]] | required |
 | `exclude` | list[list[str]] | [] |
@@ -1535,9 +1544,24 @@ holds no one value, so ``axis_values`` cannot declare it, and with
 label passes through as a column, and a target whose regions hold
 two labels splits on it.
 
+``format = "zarr"`` reads a variable of a zarr store, at zarr format
+2 or 3, and needs the ``[zarr]`` extra. ``value_col`` names the
+variable and ``region_dim`` the store's region dimension, whose
+coordinate holds the region ids. ``subtract_col`` names a variable
+of the same store, of the same dimensions and units, whose values
+are taken off the value's, cell for cell. ``level_coords`` names the
+coordinate a level selects along, where its name is not the level's,
+or for a level that picks the store, a coordinate of one value that
+has to hold the store's own value. ``axis_values`` and
+``dropped_labels`` keep their meaning. A dimension or a coordinate
+that none of these declares is refused, whether or not
+``axis_values`` is set. The dry run reads each store's own metadata
+and refuses what it can before any leaf is read. A leaf's
+selection is read with the others of one chunk of ``value_col``.
+
 | key | type | default |
 | --- | --- | --- |
-| `format` | "parquet" or "csv" or "netcdf" | "parquet" |
+| `format` | "parquet" or "csv" or "netcdf" or "zarr" | "parquet" |
 | `value_col` | str | "value" |
 | `denominator_col` | str | not set |
 | `kind` | "extensive" or "intensive" or "ratio" | required |
@@ -1549,6 +1573,7 @@ two labels splits on it.
 | `level_coords` | dict[str, str] | not set |
 | `axis_values` | dict[str, str] | not set |
 | `dropped_labels` | list[str] | not set |
+| `subtract_col` | str | not set |
 
 ### `[stats]`
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New: `[data] format = "zarr"` reads each leaf as a selection in the zarr store `[tree] store` names, with the variable `[data] subtract_col` names taken off it, and the dry run refuses from each store's own metadata what it can before any leaf is read, with each store recorded in both manifests.
 - `open_gdpcir_daily` names the `zarr` extra when xarray or zarr cannot be imported.
 - New: `[data] dropped_labels` names the coordinates of a NetCDF leaf that lie along the region or the time, one label a region or a year, and leaves them out, and with `[data] axis_values` set a label it does not name is refused with this key named.
 - New: `[data] axis_values` names each other axis of a NetCDF leaf, one that is not a tree level, the region or the time, with the value every leaf holds on it, refusing a leaf that holds another value or more than one and an axis it does not name, and leaves those axes out.

@@ -217,6 +217,7 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "measure",
         "not_judged_here",
         "start_method",
+        "zarr_python",
     }
 )
 
