@@ -42,6 +42,12 @@ netcdf = [
     "xarray>=2023.1",
     "netcdf4>=1.6.0",
 ]
+# zarr stores. On python 3.10 only zarr 2.18 installs, and it reads zarr
+# format 2 and not 3.
+zarr = [
+    "xarray>=2023.1",
+    "zarr>=2.18",
+]
 # what the example notebooks need: the NetCDF readers plus jupyter
 # and matplotlib
 examples = [
