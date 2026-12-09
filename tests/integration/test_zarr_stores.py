@@ -307,6 +307,7 @@ def test_both_manifests_record_each_store(weights_dir, tmp_path):
             "histclim_deaths": dict(zip(DIMS, [2, 1, 1, 2, 2])),
         },
         "units": {"deaths": "2019 USD", "histclim_deaths": "2019 USD"},
+        "dims": {"deaths": DIMS, "histclim_deaths": DIMS},
         "years": YEARS,
         "outside_hierarchy": [],
     }
@@ -832,18 +833,51 @@ class TestDryRun:
             "disagree." in _refusal(plan)
         )
 
-    def test_15_two_layouts(self, weights_dir, tmp_path):
+    def test_15_two_sets_of_dimensions(self, weights_dir, tmp_path):
         ds = _tiny()
-        ds["histclim_deaths"] = ds["histclim_deaths"].transpose(
-            "rcp", "gcm", "model", "year", "region"
-        )
+        ds["histclim_deaths"] = ds["histclim_deaths"].isel(model=0, drop=True)
         _, plan = _one_store(weights_dir, tmp_path, ds)
         assert (
             "histclim_deaths in damages_batch0.zarr has dims ('rcp', 'gcm', "
-            "'model', 'year', 'region') and deaths has ('rcp', 'gcm', 'model', "
-            "'region', 'year'). data.subtract_col takes one variable off another "
-            "of the same layout." in _refusal(plan)
+            "'region', 'year') and deaths has ('rcp', 'gcm', 'model', 'region', "
+            "'year'). data.subtract_col takes one variable off another of the "
+            "same dimensions." in _refusal(plan)
         )
+
+    def test_15_another_order_is_the_same_layout(self, weights_dir, tmp_path):
+        """A variable stored transposed, and chunked otherwise, gives the
+        leaves and statistics of the same values stored aligned. The
+        selection is by dimension name, so only the order of a frame's
+        rows differs, and the subtraction pairs rows by key. Both
+        manifests record the order each variable is stored in."""
+        ds = _dataset(0)
+        chunks = (1, 2, 1, 1, 2)
+        write_store(
+            tmp_path / "aligned" / "damages_batch0.zarr",
+            ds,
+            chunks={"deaths": chunks, "histclim_deaths": chunks},
+        )
+        order = ["year", "region", "model", "gcm", "rcp"]
+        turned = ds.copy()
+        turned["histclim_deaths"] = turned["histclim_deaths"].transpose(*order)
+        write_store(
+            tmp_path / "turned" / "damages_batch0.zarr",
+            turned,
+            chunks={"deaths": chunks, "histclim_deaths": (2, 1, 1, 2, 1)},
+        )
+        want = run_pipeline(_cfg(weights_dir, tmp_path / "aligned", tmp_path / "a"))
+        got = run_pipeline(_cfg(weights_dir, tmp_path / "turned", tmp_path / "t"))
+        pd.testing.assert_frame_equal(got.stats, want.stats, check_exact=True)
+        by_aligned = _leaf_frames(tmp_path / "a", "deaths")
+        by_turned = _leaf_frames(tmp_path / "t", "deaths")
+        assert list(by_turned) == list(by_aligned) and len(by_aligned) == 12
+        for leaf, frame in by_aligned.items():
+            pd.testing.assert_frame_equal(by_turned[leaf], frame, check_exact=True)
+        for document in (_leaves_manifest(tmp_path / "t"), _manifest(tmp_path / "t")):
+            assert document["stores"][0]["dims"] == {
+                "deaths": DIMS,
+                "histclim_deaths": order,
+            }
 
     def test_16_two_units(self, weights_dir, tmp_path):
         ds = _tiny()

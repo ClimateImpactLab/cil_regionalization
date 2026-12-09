@@ -132,6 +132,7 @@ def inspect_store(
         "consolidated_metadata": _consolidated(path, fmt),
         "chunks": {},
         "units": {},
+        "dims": {},
         "years": None,
         "outside_hierarchy": sorted(outside),
     }
@@ -142,6 +143,9 @@ def inspect_store(
                 units = ds[variable].attrs.get("units")
                 record["chunks"][variable] = _chunks(ds[variable])
                 record["units"][variable] = None if units is None else str(units)
+                # in the order the variable is stored, which the chunks,
+                # written with sorted keys, do not keep
+                record["dims"][variable] = list(ds[variable].dims)
         record["years"] = _years(ds, declared.time_dim)
         refusals += _short_windows(name, record["years"], declared.windows)
     return Store(
@@ -305,11 +309,14 @@ def _checked(ds, name, picked, selections, declared: Declared):
             )
     value, other = declared.value_col, declared.subtract_col
     if value in present and other in present:
-        if ds[other].dims != ds[value].dims:
+        # The order of the dimensions is not refused. A selection by name
+        # reads the chunks each dimension's chunk length gives, whatever
+        # the order, and the subtraction pairs rows by key.
+        if set(ds[other].dims) != set(ds[value].dims):
             refusals.append(
                 f"{other} in {name} has dims {ds[other].dims} and {value} has "
                 f"{ds[value].dims}. data.subtract_col takes one variable off "
-                f"another of the same layout."
+                f"another of the same dimensions."
             )
         units = [ds[v].attrs.get("units") for v in (value, other)]
         if units[0] != units[1]:
