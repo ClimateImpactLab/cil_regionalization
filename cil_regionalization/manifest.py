@@ -148,6 +148,12 @@ def record_schema(manifest: Manifest, schema: OutputSchema) -> None:
     manifest.weight_names = list(schema.weight_names)
 
 
+def python_version() -> str:
+    """The version of the Python running this process, as a manifest
+    records it."""
+    return sys.version.split()[0]
+
+
 def build_manifest(cfg: Config) -> Manifest:
     """A Manifest holding what the config says of the run, for the backend
     to fill in with the rest. A grid run's ``source_version`` is the
@@ -162,7 +168,7 @@ def build_manifest(cfg: Config) -> Manifest:
         grid_mode=cfg.grid.mode if cfg.grid is not None else None,
         grid_resolution=cfg.grid.resolution if cfg.grid is not None else None,
         package_versions=collect_package_versions(),
-        python_version=sys.version.split()[0],
+        python_version=python_version(),
         normalization=cfg.normalization,
         source_mode="polygons" if cfg.source is not None else "grid",
         regions_version=cfg.regions.version,
