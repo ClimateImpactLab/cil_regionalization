@@ -320,9 +320,10 @@ class DataConfig(_Strict):
     coordinate holds the region ids. ``subtract_col`` names a variable
     of the same store, of the same dimensions and units, whose values
     are taken off the value's, cell for cell. ``level_coords`` names the
-    coordinate a level selects along, where its name is not the level's,
-    or for a level that picks the store, a coordinate of one value that
-    has to hold the store's own value. ``axis_values`` and
+    coordinate a level selects along, where its name is not the level's.
+    A coordinate of one value with no dimension holds the store's one
+    value of its level, and so does the coordinate named for a level
+    that picks the store. ``axis_values`` and
     ``dropped_labels`` keep their meaning. A dimension or a coordinate
     that none of these declares is refused, whether or not
     ``axis_values`` is set. The dry run reads each store's own metadata
@@ -917,9 +918,12 @@ class MonteCarloPipelineConfig(_Strict):
                 "a sibling file."
             )
         if zarr and self.weights is None:
+            # A gap, not a rule. Nothing makes such a run meaningless, but
+            # its leaf file has no name yet, since a run without weights
+            # names its leaf after tree.filename.
             raise ValueError(
-                "data.format = 'zarr' needs [weights]. A run without weights "
-                "reads files, not stores."
+                "data.format = 'zarr' needs [weights]. A store run without "
+                "weights has no name for its leaf files yet, so it is refused."
             )
         return self
 
@@ -1444,7 +1448,10 @@ def _stores_checked(
         axis_values=tuple((cfg.data.axis_values or {}).items()),
         dropped_labels=tuple(cfg.data.dropped_labels or ()),
         kind=cfg.data.kind,
-        # a run that stops at its leaves takes no window yet
+        # Not an omission. The aggregate takes no window and its leaves
+        # keep every year, so one set of leaves serves whatever windows a
+        # later reduce declares. Checking the windows here would tie the
+        # leaves to this config's.
         windows=tuple(_windows(cfg)) if stage != "aggregate" else (),
     )
     by_store: dict[Path, list[Leaf]] = {}
@@ -4084,7 +4091,12 @@ def _group_read(cfg: MonteCarloPipelineConfig, plan: PipelinePlan, artifact):
                 tuple(sorted(positions[leaf.values].items())) for leaf in group
             ),
             squeezed=axes,
-            dropped=axes + tuple(cfg.data.dropped_labels or ()) + checked,
+            # a level's coordinate of one value stays on the leaf once it
+            # is selected along nothing
+            dropped=axes
+            + tuple(cfg.data.dropped_labels or ())
+            + checked
+            + tuple(_store_coords(cfg).values()),
             outside=tuple(store.record["outside_hierarchy"]),
         )
 

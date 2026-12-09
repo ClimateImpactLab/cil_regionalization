@@ -328,27 +328,31 @@ def _checked(ds, name, picked, selections, declared: Declared):
                 f"level to the coordinate that holds it when the names differ."
             )
             continue
-        if ds[coord].ndim != 1:
+        if ds[coord].ndim > 1:
             refusals.append(
                 f"store {name}: coordinate {coord!r} for tree level {level} lies "
-                f"along {ds[coord].dims}, and a level selects along one dimension."
+                f"along {ds[coord].dims}, and a level selects along one dimension "
+                f"or holds one value."
             )
             continue
-        dim = ds[coord].dims[0]
-        if dim in selected.values():
+        # a coordinate with no dimension holds the store's one value of its
+        # level, and a leaf selects nothing along it
+        dim = ds[coord].dims[0] if ds[coord].ndim == 1 else None
+        if dim is not None and dim in selected.values():
             twin = next(lv for lv, d in selected.items() if d == dim)
             refusals.append(
                 f"store {name}: tree levels {twin} and {level} both select along "
                 f"{dim!r}."
             )
             continue
-        selected[level] = dim
-        for variable in present:
-            if dim not in ds[variable].dims:
-                refusals.append(
-                    f"{variable} in {name} does not lie along {dim!r}, which "
-                    f"tree level {level} selects along."
-                )
+        if dim is not None:
+            selected[level] = dim
+            for variable in present:
+                if dim not in ds[variable].dims:
+                    refusals.append(
+                        f"{variable} in {name} does not lie along {dim!r}, which "
+                        f"tree level {level} selects along."
+                    )
         texts = [_as_text(v) for v in np.atleast_1d(ds[coord].values)]
         first = {}
         for i, text in enumerate(texts):
@@ -376,7 +380,11 @@ def _checked(ds, name, picked, selections, declared: Declared):
                     )
                 )
         for i, selection in enumerate(selections):
-            if selection[level] in first and positions[i] is not None:
+            if (
+                dim is not None
+                and selection[level] in first
+                and positions[i] is not None
+            ):
                 positions[i][dim] = first[selection[level]]
     for _, lacking in absent:
         for i in lacking:
@@ -404,13 +412,23 @@ def _checked(ds, name, picked, selections, declared: Declared):
     known = {region, time, *selected.values(), *(a for a in axes if a in ds.dims)}
     for variable in present:
         for dim in ds[variable].dims:
-            if dim not in known:
+            if dim in known:
+                continue
+            if dim not in ds.coords:
                 refusals.append(
                     f"{variable} in {name} has dimension {dim!r} of length "
-                    f"{ds.sizes[dim]}, which no tree level selects. A dimension "
-                    f"of several values is a tree level, and one of one value is "
-                    f"an axis, in data.axis_values."
+                    f"{ds.sizes[dim]} with no coordinate, which no tree level "
+                    f"selects. A level selects along a coordinate and "
+                    f"data.axis_values names one, so no key declares it, and a "
+                    f"store that holds it is refused."
                 )
+                continue
+            refusals.append(
+                f"{variable} in {name} has dimension {dim!r} of length "
+                f"{ds.sizes[dim]}, which no tree level selects. A dimension "
+                f"of several values is a tree level, and one of one value is "
+                f"an axis, in data.axis_values."
+            )
     named = {
         region,
         time,
@@ -439,10 +457,8 @@ def _checked(ds, name, picked, selections, declared: Declared):
         else:
             refusals.append(
                 f"store {name} has coordinate {coord!r} along {ds[coord].dims}, "
-                f"which no key declares. A coordinate a run reads holds a tree "
-                f"level, in data.level_coords, one value, in data.axis_values, "
-                f"or a label along the region or the time, in "
-                f"data.dropped_labels."
+                f"holding several values. No key declares such a coordinate, so "
+                f"a store that holds one is refused."
             )
     return refusals, absent, positions
 

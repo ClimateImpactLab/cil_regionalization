@@ -458,9 +458,14 @@ class TestConfig:
         )
 
     def test_a_store_run_needs_weights(self, weights_dir, tmp_path):
+        """A gap, not a rule. The refusal says so."""
         raw = _raw(weights_dir, tmp_path, tmp_path / "out")
         raw.pop("weights")
-        with pytest.raises(ValueError, match=r"data.format = 'zarr' needs \[weights\]"):
+        with pytest.raises(
+            ValueError,
+            match=r"data.format = 'zarr' needs \[weights\]. A store run without "
+            r"weights has no name for its leaf files yet, so it is refused.",
+        ):
             MonteCarloPipelineConfig.model_validate(raw)
 
 
@@ -704,6 +709,104 @@ class TestDryRun:
             "store damages_batch0.zarr has coordinate 'batch' of one value, "
             "'batch0', which no key declares. data.level_coords takes it if it "
             "holds a tree level, data.axis_values otherwise." in _refusal(plan)
+        )
+
+    def test_14_a_level_held_as_one_value_under_another_name(
+        self, weights_dir, tmp_path
+    ):
+        """The refusal tells the user to declare the coordinate in
+        data.level_coords, and the declaration then reads the store."""
+        ds = _tiny().isel(rcp=0, drop=True).assign_coords(scenario="rcp85")
+        _, plan = _one_store(weights_dir, tmp_path, ds)
+        assert (
+            "store damages_batch0.zarr has coordinate 'scenario' of one value, "
+            "'rcp85', which no key declares. data.level_coords takes it if it "
+            "holds a tree level, data.axis_values otherwise." in _refusal(plan)
+        )
+        _, plan = _one_store(
+            weights_dir,
+            tmp_path / "declared",
+            ds,
+            level_coords={"iam": "model", "rcp": "scenario"},
+        )
+        assert plan.refusals == ()
+
+    def test_14_a_level_of_one_value_reads_as_a_dimension_of_one(
+        self, weights_dir, tmp_path
+    ):
+        """A store that holds rcp as a coordinate of one value gives the
+        leaves a store with rcp as a dimension of length one gives, and a
+        declared rcp it does not hold is missing."""
+        ds = _dataset(0, rcps=("rcp85",))
+        expect = {
+            "batch": ["batch0"],
+            "rcp": ["rcp85"],
+            "gcm": ["g0", "g1", "g2"],
+            "iam": MODELS,
+        }
+        write_store(tmp_path / "dim" / "damages_batch0.zarr", ds)
+        held = ds.isel(rcp=0, drop=True).assign_coords(scenario="rcp85")
+        write_store(tmp_path / "held" / "damages_batch0.zarr", held)
+        want = run_pipeline(
+            _cfg(weights_dir, tmp_path / "dim", tmp_path / "out_dim", expect=expect)
+        )
+        coords = {"iam": "model", "rcp": "scenario"}
+        got = run_pipeline(
+            _cfg(
+                weights_dir,
+                tmp_path / "held",
+                tmp_path / "out_held",
+                expect=expect,
+                level_coords=coords,
+            )
+        )
+        pd.testing.assert_frame_equal(got.stats, want.stats, check_exact=True)
+        by_dim = _leaf_frames(tmp_path / "out_dim", "deaths")
+        by_held = _leaf_frames(tmp_path / "out_held", "deaths")
+        assert list(by_held) == list(by_dim) and len(by_dim) == 6
+        for leaf, frame in by_dim.items():
+            pd.testing.assert_frame_equal(by_held[leaf], frame, check_exact=True)
+        plan = run_pipeline(
+            _cfg(
+                weights_dir,
+                tmp_path / "held",
+                tmp_path / "out_more",
+                expect={**expect, "rcp": ["rcp85", "rcp45"]},
+                level_coords=coords,
+            ),
+            dry_run=True,
+        )
+        assert {leaf.values[1] for leaf in plan.missing} == {"rcp45"}
+
+    def test_14_a_coordinate_of_several_values_along_a_level(
+        self, weights_dir, tmp_path
+    ):
+        """No key declares it, and the refusal sends the user to none."""
+        ds = _dataset(
+            0,
+            rcps=("rcp85",),
+            gcms=("g0", "g1"),
+            models=("IIASA GDP",),
+            regions=("u1",),
+            years=(2050,),
+        )
+        ds = ds.assign_coords(gcm_name=("gcm", ["G-0", "G-1"]))
+        _, plan = _one_store(weights_dir, tmp_path, ds)
+        assert (
+            "store damages_batch0.zarr has coordinate 'gcm_name' along ('gcm',), "
+            "holding several values. No key declares such a coordinate, so a "
+            "store that holds one is refused." in _refusal(plan)
+        )
+
+    def test_13_a_dimension_with_no_coordinate(self, weights_dir, tmp_path):
+        """A level selects along a coordinate and data.axis_values names
+        one, so the refusal does not send the user to either."""
+        _, plan = _one_store(weights_dir, tmp_path, _tiny().expand_dims("age"))
+        assert (
+            "deaths in damages_batch0.zarr has dimension 'age' of length 1 with "
+            "no coordinate, which no tree level selects. A level selects along a "
+            "coordinate and data.axis_values names one, so no key declares it, "
+            "and a store that holds it is refused." in _refusal(plan)
         )
 
     def test_14_a_coordinate_of_the_store_level(self, weights_dir, tmp_path):
