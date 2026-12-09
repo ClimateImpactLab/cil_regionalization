@@ -19,30 +19,15 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
+from tests.conftest import needs
+
 # Even the mocked tests construct BigQueryBackend, whose import guard
-# needs the client library present. Without the [bigquery] extra the
-# whole module skips, and it skips as its full test count rather than
-# one collapsed module entry, so the summary always shows how many
-# tests the missing extra hides. A module-level importorskip would
-# report the same situation as a single skip, which once let a broken
-# fixture hide behind a green count.
-import importlib.util
-
-
-def _has_bigquery() -> bool:
-    # find_spec on a dotted name imports the parent package, which
-    # itself raises when the extra is absent; that must read as
-    # "not installed", never as a collection error.
-    try:
-        return importlib.util.find_spec("google.cloud.bigquery") is not None
-    except (ImportError, ValueError):
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not _has_bigquery(),
-    reason="BigQuery tests need the [bigquery] extra installed",
-)
+# needs the client library present. Without the [bigquery] extra each
+# test skips on its own, so the summary shows how many tests the missing
+# extra hides. A module-level importorskip would report the same
+# situation as a single skip, which once let a broken fixture hide
+# behind a green count.
+pytestmark = needs("google.cloud.bigquery")
 
 from cil_regionalization.config import Config
 

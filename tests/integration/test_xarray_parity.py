@@ -39,22 +39,29 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-xr = pytest.importorskip("xarray")
-
-# unweighted runs pool a level named gcm without weights on purpose
-pytestmark = pytest.mark.filterwarnings(
-    "ignore::cil_regionalization.stats.UnweightedModelWeightsWarning"
-)
-
-from cil_regionalization.pipelines.montecarlo import (  # noqa: E402
+from cil_regionalization.pipelines.montecarlo import (
     MonteCarloPipelineConfig,
     run_pipeline,
 )
-from tests.integration.test_montecarlo_pipeline import (  # noqa: E402,F401
+from tests.conftest import needs
+from tests.integration.test_montecarlo_pipeline import (  # noqa: F401
     SOURCE_VERSION,
     one_target_a_group,
     weights_dir,
 )
+
+try:
+    import xarray as xr
+except ImportError:  # each test skips on its own, by the mark below
+    xr = None
+
+pytestmark = [
+    needs("xarray"),
+    # unweighted runs pool a level named gcm without weights on purpose
+    pytest.mark.filterwarnings(
+        "ignore::cil_regionalization.stats.UnweightedModelWeightsWarning"
+    ),
+]
 
 LEVELS = {
     "batch": ["b0", "b1", "b2", "b3"],
