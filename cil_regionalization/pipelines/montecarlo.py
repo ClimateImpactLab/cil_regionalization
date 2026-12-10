@@ -2841,7 +2841,7 @@ def _load_leaves_document(path: Path) -> tuple[dict, str]:
         )
     raw = path.read_bytes()
     document = json.loads(raw)
-    if not document.get("complete") and document.get("refused", True) is not None:
+    if not document.get("complete") and document.get("refused") is not None:
         raise ValueError(
             f"the leaves manifest {path} records a run refused at a leaf. "
             f"{_refusal_said(document['refused'])} Its leaves are not all "
