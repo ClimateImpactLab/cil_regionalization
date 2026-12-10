@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A store run is refused at a declared member that is NaN in every cell, or whose subtracted variable is, and records the refusal and each leaf's outcome in its manifests, and a reduce over its leaves says the run was refused, at which leaf and why, where it said the run did not finish.
 - New: `[data] format = "zarr"` reads each leaf as a selection in the zarr store `[tree] store` names, with the variable `[data] subtract_col` names taken off it, and the dry run refuses from each store's own metadata what it can before any leaf is read, with each store recorded in both manifests.
 - `open_gdpcir_daily` names the `zarr` extra when xarray or zarr cannot be imported.
 - New: `[data] dropped_labels` names the coordinates of a NetCDF leaf that lie along the region or the time, one label a region or a year, and leaves them out, and with `[data] axis_values` set a label it does not name is refused with this key named.
