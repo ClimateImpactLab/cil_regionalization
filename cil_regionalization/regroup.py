@@ -8,6 +8,7 @@ the statistics are taken afterwards with `pooled_statistics`.
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Literal, Sequence
 
@@ -20,6 +21,8 @@ from cil_regionalization.statistics_input import refuse_statistics
 
 BASIS_COLUMN = "basis"
 WEIGHTS_COLUMN = "weights"
+
+logger = logging.getLogger(__name__)
 
 
 def target_basis(artifact: WeightsArtifact, weight: str) -> pd.DataFrame:
@@ -89,15 +92,15 @@ def _refuse_no_basis(basis: pd.DataFrame, by: list[str], reduced: pd.DataFrame):
 
 def _by_weights_where_none(
     basis: pd.DataFrame, by: list[str], reduced: pd.DataFrame
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, list[list]]:
     """``basis`` with each group of ``reduced`` none of whose targets has
     any basis measured by their weights, as `apply_weights` measures a
-    target fed by the area fallback alone. A group with no weight either
-    is left as it is. Raises if such a group's weights are not in
-    ``basis``."""
+    target fed by the area fallback alone, and those groups' ids. A
+    group with no weight either is left as it is. Raises if such a
+    group's weights are not in ``basis``."""
     none = _with_no_basis(basis, by, reduced)
     if not none.any():
-        return basis
+        return basis, []
     if WEIGHTS_COLUMN not in basis.columns:
         first = basis.loc[none, by].iloc[0].to_dict()
         raise ValueError(
@@ -106,13 +109,18 @@ def _by_weights_where_none(
             f"`target_basis` gives"
         )
     weights = basis[WEIGHTS_COLUMN].fillna(0.0).to_numpy(dtype="float64")
-    return basis.assign(
+    groups = sorted(
+        set(basis.loc[none, by].itertuples(index=False, name=None)),
+        key=lambda ids: tuple(str(v) for v in ids),
+    )
+    measured = basis.assign(
         **{
             BASIS_COLUMN: np.where(
                 none, weights, basis[BASIS_COLUMN].to_numpy(dtype="float64")
             )
         }
     )
+    return measured, [list(ids) for ids in groups]
 
 
 def regroup(
@@ -144,7 +152,9 @@ def regroup(
     target has a value and rests on all of itself. An extensive group
     none of whose targets has any basis is measured by their weights,
     the column 'weights' of `target_basis`, as `apply_weights` measures
-    a target fed by the area fallback alone. An intensive regroup
+    a target fed by the area fallback alone. The frame's attrs name such
+    groups under 'measured_by_weights', and a warning names them where
+    there are any. An intensive regroup
     refuses such a group, since a target's share of the fallback basis
     is in neither the raw column nor the per-destination weights, and a
     run of the tree straight to the level of the groups can measure it.
@@ -186,11 +196,12 @@ def regroup(
         c for c in reduced.columns if c not in id_fields + [value_col, SHARE_COLUMN]
     ]
     values = reduced[value_col].astype("float64")
+    measured: list[list] | None = None if basis is None else []
     if basis is not None:
         if kind == "intensive":
             _refuse_no_basis(basis, by, reduced)
         elif shared:
-            basis = _by_weights_where_none(basis, by, reduced)
+            basis, measured = _by_weights_where_none(basis, by, reduced)
         found = reduced[id_fields].merge(
             basis[id_fields + [BASIS_COLUMN]], on=id_fields, how="left"
         )[BASIS_COLUMN]
@@ -246,7 +257,7 @@ def regroup(
     else:
         sums[value_col] = sums["_wx"] / sums["_w"].where(sums["_w"] != 0.0)
     if kind == "extensive" and not shared:
-        return sums[keys + [value_col]]
+        return _naming(sums[keys + [value_col]], measured)
     if by_basis:
         total = sums["_basis"]
         behind = sums["_behind"] if shared else sums["_w"]
@@ -255,4 +266,25 @@ def regroup(
         sums[SHARE_COLUMN] = share.where(total != 0.0)
     else:
         sums[SHARE_COLUMN] = sums["_smallest"]
-    return sums[keys + [value_col, SHARE_COLUMN]]
+    return _naming(sums[keys + [value_col, SHARE_COLUMN]], measured)
+
+
+def _naming(frame: pd.DataFrame, measured: list[list] | None) -> pd.DataFrame:
+    """``frame`` with the groups measured by their weights in its attrs,
+    under 'measured_by_weights', and a warning that names them where
+    there are any. A regroup without a basis measures none and sets
+    nothing."""
+    if measured is None:
+        return frame
+    frame.attrs["measured_by_weights"] = {"count": len(measured), "ids": measured}
+    if measured:
+        one = len(measured) == 1
+        logger.warning(
+            "%d %s no basis and %s measured by %s weights (first: %s)",
+            len(measured),
+            "group has" if one else "groups have",
+            "is" if one else "are",
+            "its" if one else "their",
+            ", ".join(str(ids) for ids in measured[:3]),
+        )
+    return frame

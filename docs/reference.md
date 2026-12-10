@@ -722,7 +722,9 @@ else 1, over the group's whole basis. It is exactly 1 where every
 target has a value and rests on all of itself. An extensive group
 none of whose targets has any basis is measured by their weights,
 the column 'weights' of `target_basis`, as `apply_weights` measures
-a target fed by the area fallback alone. An intensive regroup
+a target fed by the area fallback alone. The frame's attrs name such
+groups under 'measured_by_weights', and a warning names them where
+there are any. An intensive regroup
 refuses such a group, since a target's share of the fallback basis
 is in neither the raw column nor the per-destination weights, and a
 run of the tree straight to the level of the groups can measure it.

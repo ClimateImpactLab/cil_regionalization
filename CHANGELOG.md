@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `apply_weights` names the targets of its output measured by their weights, whose rows carry no basis, in `TargetReport.by_weight`, and `regroup` names the groups it measures so in its frame's attrs under 'measured_by_weights' and in a warning, as a regroup's dry run does.
 - A leaf's identity holds `stats.time_col`, and `[data] level_coords`, `axis_values` and `dropped_labels` where a run sets them, so a reduce whose config gives another value of one is refused by name.
   Leaves aggregated before are refused by a reduce and have to be written again with stage `aggregate`.
 - A store run is refused at a declared member that is NaN in every cell, or whose subtracted variable is, and records the refusal and each leaf's outcome in its manifests, and a reduce over its leaves says the run was refused, at which leaf and why, where it said the run did not finish.
