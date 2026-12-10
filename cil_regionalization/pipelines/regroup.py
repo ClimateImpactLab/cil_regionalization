@@ -26,7 +26,11 @@ from pydantic import Field, model_validator
 from cil_regionalization import leaves as leaf_format
 from cil_regionalization.apply import NO_WEIGHT, ZERO_DENOMINATOR
 from cil_regionalization.config import _Strict
-from cil_regionalization.manifest import collect_package_versions
+from cil_regionalization.manifest import (
+    STATISTICS_MANIFEST_VERSION,
+    collect_package_versions,
+    file_record,
+)
 from cil_regionalization.model_weights import read_model_weights
 from cil_regionalization.pipelines.combine import (
     _LEAVES_KEYS,
@@ -49,6 +53,7 @@ from cil_regionalization.pipelines.montecarlo import (
     _read_toml,
     _refuse_short_window,
     _resolved,
+    _statistics_identity,
     _target_coverage,
     _verify_leaves,
     _windows,
@@ -63,6 +68,7 @@ from cil_regionalization.reduce import (
     get_backend,
 )
 from cil_regionalization.regroup import BASIS_COLUMN, WEIGHTS_COLUMN, target_basis
+from cil_regionalization.schema import raw_column
 from cil_regionalization.stats import _warn_if_unweighted_models, _window_label
 
 # why a regroup leaves a group out of a leaf, beside the run's own reasons
@@ -209,8 +215,9 @@ def _basis(
     aggregated with. A group none of whose targets has any basis takes
     their weights instead, the column 'weights' of `target_basis`, as
     `apply_weights` measures a target fed by the area fallback alone, so
-    its share is that of a run aggregated to the groups. Raises if
-    ``[weights]`` names others."""
+    its share is that of a run aggregated to the groups. The hash of the
+    weights and the leads of the groups measured so come with it. Raises
+    if ``[weights]`` names others."""
     aggregation = document["aggregation"]
     if cfg.weights.weight != aggregation["weight"]:
         raise ValueError(
@@ -235,10 +242,11 @@ def _basis(
     raw = np.array([float(of[ids]) for ids in targets.ids], dtype=np.float64)
     without = np.bincount(lead, weights=raw, minlength=len(lead))[lead] == 0.0
     if not without.any():
-        return tuple(raw.tolist()), sha256
+        return tuple(raw.tolist()), sha256, set()
     weight = dict(zip(ids_of, frame[WEIGHTS_COLUMN].tolist()))
     by_weight = np.array([float(weight[ids]) for ids in targets.ids], dtype=np.float64)
-    return tuple(np.where(without, by_weight, raw).tolist()), sha256
+    measured = set(lead[without].tolist())
+    return tuple(np.where(without, by_weight, raw).tolist()), sha256, measured
 
 
 def _plan(cfg: RegroupPipelineConfig) -> dict:
@@ -342,10 +350,10 @@ def _plan(cfg: RegroupPipelineConfig) -> dict:
             )
         )
 
-    basis, weights_sha256 = (
+    basis, weights_sha256, measured = (
         _basis(cfg, document, targets, lead)
         if cfg.weights is not None
-        else (None, None)
+        else (None, None, None)
     )
     if cfg.stats.time_reduction == "per_year":
         labels = [label for label, _, _ in windows]
@@ -400,6 +408,7 @@ def _plan(cfg: RegroupPipelineConfig) -> dict:
         "own_gone": own_gone,
         "zero_counted": zero_counted,
         "weights_sha256": weights_sha256,
+        "measured_by_weights": (group_ids(measured) if measured is not None else None),
         "model_weights": model_weights,
         "weight_level": weight_level,
     }
@@ -424,6 +433,9 @@ def _coverage(planned: dict, zero: list) -> tuple[dict, list[dict]]:
             MEMBER_LEFT_OUT: group_ids(planned["every_gone"]),
             **({ZERO_DENOMINATOR: []} if ZERO_DENOMINATOR in reasons else {}),
         },
+        # the groups this regroup measured by their weights, none
+        # without a basis
+        "measured_by_weights": planned["measured_by_weights"] or [],
     }
     members = [
         {
@@ -457,6 +469,7 @@ def _record(cfg: RegroupPipelineConfig, planned: dict) -> dict:
         "leaves_manifest": str(planned["path"]),
         "leaves_manifest_sha256": planned["sha256"],
         "aggregation_digest": document["aggregation_digest"],
+        "aggregation": document["aggregation"],
         "kind": planned["kind"],
         "value_col": document["aggregation"]["value_col"],
         "stem": document["stem"],
@@ -492,6 +505,16 @@ def run_regroup(
         f"{planned['n_targets']} targets into {planned['n_groups']} groups by "
         f"{planned['by']}"
     ]
+    measured = planned["measured_by_weights"]
+    if measured:
+        one = len(measured) == 1
+        lines.append(
+            f"regroup: {len(measured)} "
+            f"{'group has' if one else 'groups have'} no "
+            f"{raw_column(cfg.weights.weight)} basis and "
+            f"{'is' if one else 'are'} measured by {'its' if one else 'their'} "
+            f"weights (first: {', '.join(str(ids) for ids in measured[:3])})"
+        )
     lines += backend.describe(request)["text"]
     if dry_run:
         return RegroupPlan(tuple(lines))
@@ -535,9 +558,17 @@ def run_regroup(
     manifest_path = out / f"{cfg.output.stem}.manifest.json"
     _write_parquet(stats, stats_path)
     model_weights = planned["model_weights"]
+    record = _record(cfg, planned)
+    made = _statistics_identity(
+        {"regroup_digest": record["digest"]}, cfg.stats, model_weights, None
+    )
     manifest = {
+        "manifest_version": STATISTICS_MANIFEST_VERSION,
         "stage": "regroup",
-        "regroup": _record(cfg, planned),
+        "statistics": file_record(stats_path, out),
+        "regroup": record,
+        "statistics_identity": made,
+        "statistics_digest": leaf_format.canonical_digest(made),
         "leaves_verified": verify_leaves,
         "reduce": report,
         "sample_dims": cfg.stats.sample_dims,

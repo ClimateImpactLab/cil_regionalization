@@ -426,11 +426,25 @@ class TestAnIncomingShare:
         self, summation
     ):
         """As `apply_weights` measures a target fed by the area fallback
-        alone. It went red with NaN."""
+        alone, and the frame says so. It went red with NaN."""
         got = self._of(self._shared(), "extensive", self.NO_BASIS, summation)
+        assert got.attrs["measured_by_weights"] == {"count": 1, "ids": [["A"]]}
         got = got.set_index(self.KEYS)
         assert got.loc[self.AT, SHARE_COLUMN] == (1.0 * 0.5 + 3.0 * 1.0) / 4.0
         assert (got.drop(index=[self.AT])[SHARE_COLUMN] == 1.0).all()
+
+    def test_a_group_measured_by_its_weights_is_named_in_a_warning(self, caplog):
+        with caplog.at_level("WARNING"):
+            self._of(self._shared(), "extensive", self.NO_BASIS)
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert "1 group has no basis and is measured by its weights" in said
+        assert "['A']" in said
+
+    def test_with_a_basis_behind_every_group_the_frame_names_none(self, caplog):
+        with caplog.at_level("WARNING"):
+            got = self._of(self._shared(), "extensive", BASIS)
+        assert got.attrs["measured_by_weights"] == {"count": 0, "ids": []}
+        assert "measured by" not in caplog.text
 
     def test_a_group_with_no_basis_and_no_weights_is_refused(self):
         """A basis frame made without `target_basis` may lack them. It

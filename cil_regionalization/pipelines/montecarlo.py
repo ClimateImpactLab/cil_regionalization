@@ -131,7 +131,11 @@ from cil_regionalization.joins import (
     join_leaf,
     load_table,
 )
-from cil_regionalization.manifest import collect_package_versions
+from cil_regionalization.manifest import (
+    STATISTICS_MANIFEST_VERSION,
+    collect_package_versions,
+    file_record,
+)
 from cil_regionalization.model_weights import ModelWeights, read_model_weights
 from cil_regionalization.model_weights import _listed as _quoted_list
 from cil_regionalization.reduce import (
@@ -642,6 +646,16 @@ class StatsConfig(_Strict):
     # the count of models beside the count of samples is taken over.
     # Required wherever the statistics carry their counts.
     model_dims: Optional[list[str]] = None
+
+    def identity(self) -> dict:
+        """What the settings decide of the statistics, as plain values. A
+        setting left unset is not in it, and a file it names is not in
+        it by its path, since its hash goes beside it."""
+        return self.model_dump(
+            mode="json",
+            exclude_none=True,
+            exclude={"model_weights": True, "warming_levels": {"gmst"}},
+        )
 
     @model_validator(mode="before")
     @classmethod
@@ -1619,6 +1633,7 @@ def run_pipeline(
     readers = 1 if cfg.run.n_workers == 1 or len(groups) <= 1 else cfg.run.n_workers
     aggregate_threads = reader_threads(readers)
     leaves_document = None
+    identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
     job = {
         "reduce": stage == "all" and not by_blocks,
         "artifact_sha256": artifact_sha256,
@@ -1631,7 +1646,6 @@ def run_pipeline(
         targets = leaf_format.TargetTable.from_frame(
             artifact.frame, artifact.schema.id_fields
         )
-        identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
         # Nothing has been created under the output directory so far.
         # The config, the level names and the model weights are checked.
         leaves_document = _begin_leaves(
@@ -1762,7 +1776,9 @@ def run_pipeline(
             raise WorkerDied(f"{error} No statistics were written.{kept}") from None
     _log_memory("all leaves collected")
     if any(o.get("refused") is not None for o in outcomes):
-        _refused_run(cfg, plan, stage, leaves_document, outcomes, aggregate_threads)
+        _refused_run(
+            cfg, plan, stage, leaves_document, outcomes, aggregate_threads, identity
+        )
 
     failures = [o for o in outcomes if o["error"] is not None]
     if failures:
@@ -1884,11 +1900,32 @@ def run_pipeline(
             ),
         }
     else:
+        for o in outcomes:
+            written = o.pop("output_file", None)
+            if written is not None:
+                o["output"] = {
+                    "file": Path(o["output"]).relative_to(out_root).as_posix(),
+                    **written,
+                }
         of_leaves = {"leaves": outcomes}
+    made = _statistics_identity(
+        {
+            "aggregation_digest": leaf_format.canonical_digest(identity),
+            "leaves": _leaves_digest(plan),
+        },
+        cfg.stats,
+        model_weights,
+        None,
+    )
     manifest = {
+        "manifest_version": STATISTICS_MANIFEST_VERSION,
         **of_leaves,
         "n_leaves": len(outcomes),
         "stage": stage,
+        "statistics": file_record(plan.stats_path, out_root),
+        **_made_by(cfg, identity),
+        "statistics_identity": made,
+        "statistics_digest": leaf_format.canonical_digest(made),
         "leaves_manifest": (
             str(plan.leaves_manifest_path)
             if plan.leaves_manifest_path is not None
@@ -1919,7 +1956,7 @@ def run_pipeline(
         "years": None,
         "warming_levels": None,
         "target_coverage": targets,
-        "reduced": str(reduced_path) if reduced_path else None,
+        "reduced": file_record(reduced_path, out_root) if reduced_path else None,
         "model_weights": cfg.stats.model_weights,
         "model_weight_level": cfg.stats.model_weight_level,
         "model_weight_names": cfg.stats.model_weight_names,
@@ -1963,6 +2000,57 @@ def run_pipeline(
     )
 
 
+def _paths(cfg: MonteCarloPipelineConfig) -> dict:
+    """Where the weights and the tree were, recorded and never compared,
+    and the column the mass balance groups by, which gives each leaf's
+    mass balance record its meaning."""
+    return {
+        "paths": {
+            **(
+                {"weights_dir": cfg.weights.dir, "weights_stem": cfg.weights.stem}
+                if cfg.weights is not None
+                else {}
+            ),
+            "tree_root": cfg.tree.root,
+        },
+        "group_col": cfg.data.group_col,
+    }
+
+
+def _made_by(cfg: MonteCarloPipelineConfig, identity: dict) -> dict:
+    """What a statistics manifest says made the leaves, the identity with
+    its hash, and where the run read from."""
+    return {
+        "aggregation": identity,
+        "aggregation_digest": leaf_format.canonical_digest(identity),
+        **_paths(cfg),
+    }
+
+
+def _leaves_digest(plan: PipelinePlan) -> str:
+    """The hash of the leaves a run pools, in the order it pools them."""
+    return leaf_format.canonical_digest([list(leaf.values) for leaf in plan.leaves])
+
+
+def _statistics_identity(
+    made_by: dict, stats: StatsConfig, model_weights, warming
+) -> dict:
+    """What made a statistics file, as the hashes ``made_by`` gives of
+    what it was taken from, with the statistics settings and the hashes
+    of the files they name. The settings come from their own model, so a
+    setting added to it is in this with nothing to list."""
+    return {
+        **made_by,
+        "stats": stats.identity(),
+        **(
+            {"model_weights_sha256": model_weights.sha256}
+            if model_weights is not None
+            else {}
+        ),
+        **({"gmst_sha256": warming.table.sha256} if warming is not None else {}),
+    }
+
+
 def _store_record(cfg: MonteCarloPipelineConfig, stores) -> dict:
     """What a statistics manifest of a store run records of its stores,
     and nothing in a file run. ``stores`` are the records the dry run
@@ -1988,6 +2076,7 @@ def _leaf_targets(report, without_basis: int) -> dict:
             for reason, ids in report.left_out.items()
         },
         "n_without_basis": without_basis,
+        "by_weight": [list(key) for key in report.by_weight],
     }
 
 
@@ -2043,9 +2132,10 @@ def _say_once(outcomes: list[dict]) -> None:
 
 def _split_targets(outcomes: list[dict]) -> Optional[dict]:
     """The targets every leaf leaves out, by reason, with the basis the
-    shares are taken against, or None if no leaf was weighted. Each
-    outcome's ``target_coverage`` is rewritten in place to the targets
-    it leaves out that not every leaf does."""
+    shares are taken against and the targets any leaf measured by their
+    weights, or None if no leaf was weighted. Each outcome's
+    ``target_coverage`` is rewritten in place to the targets it leaves
+    out that not every leaf does."""
     reports = [
         o["target_coverage"] for o in outcomes if o.get("target_coverage") is not None
     ]
@@ -2074,11 +2164,15 @@ def _split_targets(outcomes: list[dict]) -> Optional[dict]:
             },
             "n_without_basis": report["n_without_basis"],
         }
+    # a target's basis is the weights', so a leaf with its data measures
+    # it as every other such leaf does
+    measured = {tuple(key) for report in reports for key in report["by_weight"]}
     return {
         "basis": reports[0]["basis"],
         "left_out": {
             reason: [list(key) for key in sorted(every[reason])] for reason in reasons
         },
+        "measured_by_weights": [list(key) for key in sorted(measured)],
     }
 
 
@@ -2086,10 +2180,11 @@ def _target_coverage(
     stats: pd.DataFrame, id_fields: list[str], common: dict, leaves: list[dict]
 ) -> dict:
     """What the manifest says of the targets. Those left out of every
-    pooled leaf, by reason, and those a statistic rests on part of, each
+    pooled leaf, by reason, those a statistic rests on part of, each
     with the smallest share of its statistics, taken from the statistics'
-    own column. A target that no statistic has a member behind rests on
-    nothing that is measured, and is listed with None."""
+    own column, and those measured by their weights, whose share is one
+    of their weights. A target that no statistic has a member behind
+    rests on nothing that is measured, and is listed with None."""
     left_out = {}
     for reason, ids in common["left_out"].items():
         extra = [{tuple(key) for key in leaf["left_out"][reason]} for leaf in leaves]
@@ -2112,9 +2207,11 @@ def _target_coverage(
         )
         for key, share in smallest.items()
     )
+    measured = common["measured_by_weights"]
     return {
         "basis": common["basis"],
         "left_out": left_out,
+        "measured_by_weights": {"count": len(measured), "ids": measured},
         "partial": {
             "count": len(partial),
             "smallest": min(
@@ -2473,15 +2570,24 @@ def _aggregation_identity(
 ) -> dict:
     """What decides the content of an aggregated leaf, apart from the
     leaf itself. It holds the hashes of the weights artifact and of the
-    join tables, and no path."""
+    join tables, and no path. A run without weights passes ``artifact``
+    None and its identity has no artifact key."""
     # A path says where something was, and the hashes say what it was.
     return {
         **_config_identity(cfg),
-        "artifact": {
-            "source_version": artifact.source_version,
-            "regions_version": artifact.regions_version,
-            "sha256": sha256,
-        },
+        **(
+            {
+                "artifact": {
+                    **_set(
+                        source_version=artifact.source_version,
+                        regions_version=artifact.regions_version,
+                    ),
+                    "sha256": sha256,
+                }
+            }
+            if artifact is not None
+            else {}
+        ),
         **(
             {
                 "join_tables": [
@@ -2496,32 +2602,66 @@ def _aggregation_identity(
 
 # Keys of the identity only a run that uses them has, so that the
 # identity of every other run is what it was.
-_OPTIONAL_IDENTITY = ("joins", "steps", "store", "subtract_col")
+_OPTIONAL_IDENTITY = (
+    "joins",
+    "steps",
+    "store",
+    "subtract_col",
+    "denominator_col",
+    "region_dim",
+    "region_labels",
+    "filename",
+    "subtract_filename",
+    "weight",
+    "region_col",
+    "level_coords",
+    "axis_values",
+    "dropped_labels",
+)
+
+
+def _set(**values) -> dict:
+    """``values`` without those that are None, so a key a config leaves
+    unset is not written. A reduce's check cannot tell None from an
+    absent key."""
+    return {key: value for key, value in values.items() if value is not None}
 
 
 def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
-    """The part of the identity that the config alone says."""
+    """The part of the identity that the config alone says. It covers
+    what decides what the output says, a name in it included, so it
+    holds stats.time_col, which the aggregate reads, and the NetCDF
+    declarations, which decide which columns a leaf holds. A key the
+    config leaves unset is not in it."""
     return {
-        "weight": cfg.weights.weight,
+        **({"weight": cfg.weights.weight} if cfg.weights is not None else {}),
         "kind": cfg.data.kind,
         "data_version": cfg.data.version,
         "data_format": cfg.data.format,
         "value_col": cfg.data.value_col,
-        "denominator_col": cfg.data.denominator_col,
-        "region_dim": cfg.data.region_dim,
-        "region_labels": cfg.data.region_labels,
         "policies": cfg.policies.model_dump(),
-        "filename": cfg.tree.filename,
-        "subtract_filename": cfg.tree.subtract_filename,
         "levels": list(cfg.tree.levels),
-        **({"joins": [j.identity() for j in cfg.join]} if cfg.join else {}),
-        **({"steps": [st.identity() for st in cfg.step]} if cfg.step else {}),
+        "time_col": cfg.stats.time_col,
+        **_set(
+            denominator_col=cfg.data.denominator_col,
+            region_dim=cfg.data.region_dim,
+            region_labels=cfg.data.region_labels,
+            filename=cfg.tree.filename,
+            subtract_filename=cfg.tree.subtract_filename,
+            # where a run without weights puts the region, by name
+            region_col=cfg.data.region_col,
+            # a coordinate, axis or label left undeclared is a column
+            axis_values=cfg.data.axis_values,
+            dropped_labels=cfg.data.dropped_labels,
+        ),
+        **({"level_coords": cfg.data.level_coords} if cfg.data.level_coords else {}),
+        **({"joins": [_set(**j.identity()) for j in cfg.join]} if cfg.join else {}),
+        **({"steps": [_set(**st.identity()) for st in cfg.step]} if cfg.step else {}),
         **(
             {
-                # what a level selects along decides what is read, where
-                # in a file run data.level_coords only checks
+                # what a level selects along decides what is read
                 "store": {"path": cfg.tree.store, "coords": _store_coords(cfg)},
-                "subtract_col": cfg.data.subtract_col,
+                **_set(subtract_col=cfg.data.subtract_col),
             }
             if cfg.tree.store is not None
             else {}
@@ -2576,6 +2716,7 @@ def _begin_leaves(
     document = {
         "complete": False,
         "format_version": leaf_format.FORMAT_VERSION,
+        "manifest_version": leaf_format.MANIFEST_VERSION,
         "stem": _leaves_stem(cfg),
         "targets_per_group": leaf_format.TARGETS_PER_GROUP,
         "targets": {
@@ -2602,12 +2743,7 @@ def _begin_leaves(
         **({"steps": _steps_record(cfg)} if cfg.step else {}),
         **({"stores": [store.record for store in plan.stores]} if plan.stores else {}),
         # recorded, and never compared
-        "paths": {
-            "weights_dir": cfg.weights.dir,
-            "weights_stem": cfg.weights.stem,
-            "tree_root": cfg.tree.root,
-        },
-        "group_col": cfg.data.group_col,
+        **_paths(cfg),
         "leaves": [
             {
                 "leaf": list(leaf.values),
@@ -2706,6 +2842,7 @@ def _refused_run(
     leaves_document: Optional[dict],
     outcomes: list[dict],
     threads: dict,
+    identity: dict,
 ) -> None:
     """Write the records of a run refused at a leaf, read them back, and
     raise with the message rendered from them. Each declared leaf's entry
@@ -2728,6 +2865,9 @@ def _refused_run(
             entry.update(outcome="failed", error=outcome["error"])
         else:
             entry["outcome"] = "aggregated"
+            written = outcome.get("leaf_file")
+            if written is not None:
+                entry.update(size=written["size"], sha256=written["sha256"])
         entries.append(entry)
     stores = [store.record for store in plan.stores]
     holder = None
@@ -2748,8 +2888,10 @@ def _refused_run(
         leaf_format.write_json(
             plan.manifest_path,
             {
+                "manifest_version": STATISTICS_MANIFEST_VERSION,
                 "refused": first["refused"],
                 "statistics": None,
+                **_made_by(cfg, identity),
                 "n_leaves": len(plan.leaves),
                 "stage": stage,
                 "leaves_manifest": str(holder) if holder is not None else None,
@@ -3356,9 +3498,28 @@ def _run_reduce(
     out_root.mkdir(parents=True, exist_ok=True)
     _write_parquet(stats, plan.stats_path)
     declared = {leaf.values for leaf in plan.leaves}
+    made = _statistics_identity(
+        {
+            "aggregation_digest": document["aggregation_digest"],
+            "leaves": _leaves_digest(plan),
+        },
+        cfg.stats,
+        model_weights,
+        warming,
+    )
     manifest = {
+        "manifest_version": STATISTICS_MANIFEST_VERSION,
         "n_leaves": len(entries),
         "stage": stage,
+        "statistics": file_record(plan.stats_path, out_root),
+        # what made the leaves, as their manifest says, which the config
+        # was checked against
+        "aggregation": document["aggregation"],
+        "aggregation_digest": document["aggregation_digest"],
+        "paths": document["paths"],
+        "group_col": document["group_col"],
+        "statistics_identity": made,
+        "statistics_digest": leaf_format.canonical_digest(made),
         "leaves_manifest": str(plan.leaves_manifest_path),
         "leaves_manifest_sha256": document_sha256,
         "leaves_left_out": [
@@ -3375,12 +3536,13 @@ def _run_reduce(
         "spatial_aggregation": "weighted",
         "kind": cfg.data.kind,
         "data_version": cfg.data.version,
-        "artifact_source_version": document["aggregation"]["artifact"][
+        # a version the weights do not declare is not in the identity
+        "artifact_source_version": document["aggregation"]["artifact"].get(
             "source_version"
-        ],
-        "artifact_regions_version": document["aggregation"]["artifact"][
+        ),
+        "artifact_regions_version": document["aggregation"]["artifact"].get(
             "regions_version"
-        ],
+        ),
         "sample_dims": cfg.stats.sample_dims,
         "windows": (
             []
@@ -3981,10 +4143,15 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
         if leaf_frame is None:
             leaf_frame = out_frame
         written = None
+        output_file = None
         if leaf.output_path is not None and artifact is None:
             # the labels follow the leaf's own columns in the file
             leaf.output_path.parent.mkdir(parents=True, exist_ok=True)
             _labelled(out_frame, labels).to_parquet(leaf.output_path, index=False)
+            output_file = {
+                "size": leaf.output_path.stat().st_size,
+                "sha256": leaf_format.file_sha256(leaf.output_path),
+            }
         elif leaf.output_path is not None:
             written = leaf_format.write_leaf(
                 leaf_frame,
@@ -4018,6 +4185,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                 **({"bounded": cells_bounded} if cells_bounded is not None else {}),
                 "mass_balance_rel_error": rel_error,
                 "output": str(leaf.output_path),
+                **({"output_file": output_file} if output_file is not None else {}),
                 "worker_peak_gb": round(_peak_rss_gb(), 2),
                 "error": None,
                 "leaf_file": written,
@@ -4079,6 +4247,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
             **({"bounded": cells_bounded} if cells_bounded is not None else {}),
             "mass_balance_rel_error": rel_error,
             "output": str(leaf.output_path) if leaf.output_path else None,
+            **({"output_file": output_file} if output_file is not None else {}),
             "worker_peak_gb": round(_peak_rss_gb(), 2),
             "error": None,
             "leaf_file": written,

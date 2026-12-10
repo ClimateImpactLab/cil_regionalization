@@ -1,8 +1,9 @@
 """The aggregation identity of a file run is what it was before zarr
-stores could be read, and a store run's holds what decides its read.
-Every leaf footer and leaves manifest holds a hash of the identity, so
-a key added to every run would set every leaf written before apart from
-its own config."""
+stores could be read, with the keys added since then on purpose, and a
+store run's holds what decides its read. Every leaf footer and leaves
+manifest holds a hash of the identity, so a key added to every run sets
+every leaf written before apart from its own config. stats.time_col was
+added so, and the reason is beside ADDED."""
 
 from __future__ import annotations
 
@@ -79,21 +80,51 @@ AGVAL = {
     "output": {"dir": "/nowhere/out"},
 }
 
-# what the two configs hashed to at 3579b9a, before stores were read
-PINNED = {
+# what the two configs hashed to from 3579b9a, before stores were read,
+# to 78a02a2
+BEFORE = {
     "FIXTURE": "54b71b58ceed11623bd985a1fa3284c4ac0340c7b8b5b9816d8f056a4f8bd902",
     "AGVAL": "bb5e94443f454fdd1157a09bab1a1c0447f7abca4ae2fffd4ec5958882027e9d",
 }
+# The keys the identity gained after 78a02a2. The aggregate reads
+# stats.time_col, so it is in every run's identity, and every hash moved
+# with it. data.level_coords, axis_values and dropped_labels decide which
+# columns a NetCDF leaf holds, so they are in the identity of a run that
+# sets them, as the agval config does.
+ADDED = ("time_col", "level_coords", "axis_values", "dropped_labels")
+# The keys the identity wrote on every run until 78a02a2, as None where
+# the config left them unset, and now writes only where it sets them.
+UNSET_LEFT_OUT = (
+    "denominator_col",
+    "region_dim",
+    "region_labels",
+    "filename",
+    "subtract_filename",
+)
+PINNED = {
+    "FIXTURE": "f93a332d88fae00de789c62df206dab875a9860d2d1ecedb3044703b7a0997d1",
+    "AGVAL": "532808f08115c18fd31ab560d869ba82586ffc94e728ae6d3e07ac9f92d58455",
+}
+
+
+def _identity(raw: dict) -> dict:
+    cfg = MonteCarloPipelineConfig.model_validate(copy.deepcopy(raw))
+    return _aggregation_identity(cfg, ARTIFACT, SHA)
 
 
 def _digest(raw: dict) -> str:
-    cfg = MonteCarloPipelineConfig.model_validate(copy.deepcopy(raw))
-    return canonical_digest(_aggregation_identity(cfg, ARTIFACT, SHA))
+    return canonical_digest(_identity(raw))
 
 
-def test_a_file_run_keeps_its_identity():
-    assert _digest(FIXTURE) == PINNED["FIXTURE"]
-    assert _digest(AGVAL) == PINNED["AGVAL"]
+def test_a_file_runs_identity_is_the_one_before_with_the_keys_added():
+    """Nothing moved but ADDED, and the keys of UNSET_LEFT_OUT that were
+    None. Putting those back as None gives the identity before."""
+    for name, raw in (("FIXTURE", FIXTURE), ("AGVAL", AGVAL)):
+        identity = _identity(raw)
+        before = {k: v for k, v in identity.items() if k not in ADDED}
+        before.update({k: None for k in UNSET_LEFT_OUT if k not in identity})
+        assert canonical_digest(before) == BEFORE[name]
+        assert canonical_digest(identity) == PINNED[name]
 
 
 def _store(**data) -> dict:
@@ -115,7 +146,7 @@ def _store(**data) -> dict:
 
 def test_a_store_run_holds_its_store_and_its_subtraction():
     identity = _config_identity(MonteCarloPipelineConfig.model_validate(_store()))
-    assert identity["filename"] is None
+    assert "filename" not in identity
     assert identity["store"] == {
         "path": "mortality_damages_{batch}.zarr",
         "coords": {"rcp": "rcp", "gcm": "gcm", "iam": "model", "ssp": "ssp"},

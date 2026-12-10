@@ -512,12 +512,17 @@ class TargetReport:
     none of those rows has a weight, and for "no data" when none of its
     weighted sources is in the data. A ratio's target is left out for
     "zero denominator" when its ``denominator`` sums to zero in every
-    row it has, a reason only a ratio's report carries."""
+    row it has, a reason only a ratio's report carries.
+
+    ``by_weight`` holds the targets of the output whose rows carry no
+    basis at all in the weights, which are measured by their weights
+    instead, so a share of 1 there is a whole share of the weights."""
 
     basis: str
     left_out: Mapping[str, tuple[tuple, ...]]
     partial: tuple[tuple[tuple, float], ...]
     denominator: str | None = None
+    by_weight: tuple[tuple, ...] = ()
 
     @property
     def counts(self) -> dict:
@@ -648,7 +653,7 @@ def apply_weights(
 
     raw = raw_column(weight)
     basis_col = raw if raw in artifact.frame.columns else wcol
-    weights_frame = _with_basis(
+    weights_frame, by_weight = _with_basis(
         artifact.frame[
             id_fields + source_keys + list(dict.fromkeys([wcol, basis_col]))
         ],
@@ -752,6 +757,7 @@ def apply_weights(
                 for key, share in partial.items()
             )
         ),
+        by_weight=tuple(sorted(by_weight & present)),
     )
     _say_targets(targets, len(requested))
 
@@ -821,21 +827,24 @@ def _ids(frame: pd.DataFrame, id_fields: list[str]) -> set[tuple]:
 
 def _with_basis(
     frame: pd.DataFrame, id_fields: list[str], wcol: str, basis_col: str
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, set[tuple]]:
     """``frame`` with each row's basis, its target's total basis and the
     number of its target's rows that carry basis, over every row of the
-    artifact. A target whose rows carry no basis at all, as rows of the
-    area fallback carry none of the raster's, is measured by its
-    weights instead."""
+    artifact, and the targets measured by their weights. A target whose
+    rows carry no basis at all, as rows of the area fallback carry none
+    of the raster's, is measured by its weights instead."""
     basis = frame[basis_col].fillna(0.0).astype("float64")
     keys = [frame[f] for f in id_fields]
     total = basis.groupby(keys, sort=False).transform("sum")
     by_weight = total == 0.0
+    measured: set[tuple] = set()
     if by_weight.any():
+        measured = _ids(frame.loc[by_weight.to_numpy()], id_fields)
         basis = basis.where(~by_weight, frame[wcol].fillna(0.0).astype("float64"))
         total = basis.groupby(keys, sort=False).transform("sum")
     rows = (basis > 0).groupby(keys, sort=False).transform("sum")
-    return frame.assign(_basis=basis, _total=total, _rows=rows.astype(np.int64))
+    framed = frame.assign(_basis=basis, _total=total, _rows=rows.astype(np.int64))
+    return framed, measured
 
 
 def _say_targets(targets: TargetReport, n_requested: int) -> None:

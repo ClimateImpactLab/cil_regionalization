@@ -19,6 +19,7 @@ Consequences:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -828,6 +829,58 @@ class TestIoRoundTrip:
         paths = write_result(result, str(tmp_path / "out"), "both")
         assert Path(paths["parquet"]).exists()
         assert Path(paths["csv"]).exists()
+
+    def test_a_local_write_says_its_version(
+        self, three_region_geoparquet, synthetic_raster, tmp_path
+    ):
+        from cil_regionalization.io import write_result
+        from cil_regionalization.manifest import WEIGHTS_MANIFEST_VERSION
+
+        result = _run(_cfg(three_region_geoparquet, synthetic_raster, tmp_path))
+        paths = write_result(result, str(tmp_path / "out"), "parquet")
+        manifest = json.loads(Path(paths["manifest"]).read_text())
+        assert manifest["manifest_version"] == WEIGHTS_MANIFEST_VERSION
+
+    def test_a_gs_write_records_the_hash_of_each_file(
+        self, three_region_geoparquet, synthetic_raster, tmp_path, monkeypatch
+    ):
+        """As a local write does. A gs:// write recorded none, and this
+        went red on that."""
+        import hashlib
+        import shutil
+        import sys
+        import types
+
+        from cil_regionalization.io import write_result
+
+        bucket = tmp_path / "bucket"
+
+        class GCSFileSystem:
+            def _local(self, uri: str) -> Path:
+                path = bucket / uri.removeprefix("gs://")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                return path
+
+            def put(self, local, uri):
+                shutil.copy(local, self._local(uri))
+
+            def open(self, uri, mode="rb"):
+                return open(self._local(uri), mode)
+
+        module = types.ModuleType("gcsfs")
+        module.GCSFileSystem = GCSFileSystem
+        monkeypatch.setitem(sys.modules, "gcsfs", module)
+
+        result = _run(_cfg(three_region_geoparquet, synthetic_raster, tmp_path))
+        paths = write_result(result, "gs://b/w", "both")
+        folder = bucket / "b" / "w"
+        manifest = json.loads((folder / "weights.manifest.json").read_text())
+        assert paths["parquet"] == "gs://b/w/weights.parquet"
+        for name in ("weights.parquet", "weights.csv"):
+            assert (
+                manifest["outputs"][name]
+                == hashlib.sha256((folder / name).read_bytes()).hexdigest()
+            )
 
 
 class TestCli:

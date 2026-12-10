@@ -54,21 +54,24 @@ def test_two_runs_differ_only_in_what_they_measured(weights_dir, tmp_path, monke
     raw = _leaves_cfg(weights_dir, tree, tmp_path / "out").model_dump()
     run_pipeline(MonteCarloPipelineConfig.model_validate(raw), stage="aggregate")
 
+    # One config, so one stem on both sides. The manifest names its
+    # statistics file, and each side's is read before the other's run
+    # writes over it.
     written: dict[str, list[dict]] = {"reduce": [], "all": []}
     for side, gb in (("a", 1.0), ("b", 2.0)):
         _reading(monkeypatch, gb)
         red = json.loads(json.dumps(raw))
-        red["output"].update(stem=f"reduced_{side}", leaves_stem="statistics")
+        red["output"].update(stem="reduced", leaves_stem="statistics")
         red["reduce"] = {"pandas": {"memory_gb": 1.0, "n_workers": 1}}
         run_pipeline(MonteCarloPipelineConfig.model_validate(red), stage="reduce")
         written["reduce"].append(
-            json.loads((tmp_path / "out" / f"reduced_{side}.manifest.json").read_text())
+            json.loads((tmp_path / "out" / "reduced.manifest.json").read_text())
         )
         whole = json.loads(json.dumps(raw))
-        whole["output"].update(stem=f"all_{side}", write_leaves=False)
+        whole["output"].update(stem="all", write_leaves=False)
         run_pipeline(MonteCarloPipelineConfig.model_validate(whole))
         written["all"].append(
-            json.loads((tmp_path / "out" / f"all_{side}.manifest.json").read_text())
+            json.loads((tmp_path / "out" / "all.manifest.json").read_text())
         )
 
     for stage, (a, b) in written.items():
@@ -134,8 +137,9 @@ def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
             _machine(m, other)
             for workers in (1, 2):
                 red = json.loads(json.dumps(raw))
+                # one stem on both sides, read before the other side's run
                 red["output"].update(
-                    stem=f"reduced_{workers}_{side}", leaves_stem="statistics"
+                    stem=f"reduced_{workers}", leaves_stem="statistics"
                 )
                 red["reduce"] = {
                     "pandas": {"targets_per_block": 1, "n_workers": workers}
@@ -144,7 +148,7 @@ def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
                     MonteCarloPipelineConfig.model_validate(red), stage="reduce"
                 )
             whole = json.loads(json.dumps(raw))
-            whole["output"].update(stem=f"all_{side}", write_leaves=False)
+            whole["output"].update(stem="all", write_leaves=False)
             run_pipeline(MonteCarloPipelineConfig.model_validate(whole))
             # built twice at one path, so the two configs hash alike
             build = tmp_path / "weights"
@@ -177,9 +181,9 @@ def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
             )
             store_out.rename(tmp_path / f"store_out_{side}")
         for what, stem in (
-            ("reduce with one worker", f"reduced_1_{side}"),
-            ("reduce with two workers", f"reduced_2_{side}"),
-            ("whole run", f"all_{side}"),
+            ("reduce with one worker", "reduced_1"),
+            ("reduce with two workers", "reduced_2"),
+            ("whole run", "all"),
         ):
             written.setdefault(what, []).append(
                 json.loads((tmp_path / "out" / f"{stem}.manifest.json").read_text())

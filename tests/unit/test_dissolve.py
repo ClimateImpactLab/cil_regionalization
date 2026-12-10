@@ -126,6 +126,31 @@ class TestPrepareTargetLayers:
         assert on_disk["levels"]["adm1"]["area_rel_diff"] <= 1e-6
         assert manifest["levels"]["adm1"]["n_units"] == 3
 
+    def test_each_level_file_by_its_size_and_hash(self, tmp_path):
+        """It went red with each file named by its path alone."""
+        import hashlib
+
+        from cil_regionalization.manifest import TARGETS_MANIFEST_VERSION
+
+        source = tmp_path / "combined.parquet"
+        _pieces().to_parquet(source)
+        prepare_target_layers(
+            source,
+            [LevelSpec("adm0", ("iso",), ("name1",))],
+            tmp_path / "targets",
+            version="synthetic-combined-v1",
+        )
+        on_disk = json.loads(
+            (tmp_path / "targets" / "targets.manifest.json").read_text()
+        )
+        level = tmp_path / "targets" / "adm0.parquet"
+        assert on_disk["manifest_version"] == TARGETS_MANIFEST_VERSION
+        assert on_disk["levels"]["adm0"]["size"] == level.stat().st_size
+        assert (
+            on_disk["levels"]["adm0"]["sha256"]
+            == hashlib.sha256(level.read_bytes()).hexdigest()
+        )
+
     def test_source_without_crs_rejected(self, tmp_path):
         source = tmp_path / "no_crs.parquet"
         bare = gpd.GeoDataFrame(

@@ -26,6 +26,27 @@ from cil_regionalization.config import Config
 from cil_regionalization.schema import OutputSchema
 
 
+# The version of each kind of document the package writes, under the key
+# "manifest_version". A document without the key was written before
+# versions. A number moves when what its document holds changes.
+#
+# The statistics manifest, of stage "all", "reduce", "combine" or
+# "regroup", and of a run refused at a leaf.
+# 1: what made the leaves under "aggregation" with its hash, beside
+# "paths" and "group_col", the statistics file under "statistics" by its
+# size and sha256, every other file it names in the same form, the
+# targets measured by their weights under "target_coverage", and what
+# made the statistics under "statistics_identity" with its hash
+STATISTICS_MANIFEST_VERSION = 1
+# The weights manifest.
+# 1: a gs:// write records each file's sha256 under "outputs", as a local
+# write does
+WEIGHTS_MANIFEST_VERSION = 1
+# The manifest of the target layers `prepare_target_layers` writes.
+# 1: each level's file by its size and sha256
+TARGETS_MANIFEST_VERSION = 1
+
+
 _TRACKED_PACKAGES: tuple[str, ...] = (
     "cil_regionalization",
     "geopandas",
@@ -88,8 +109,8 @@ class Manifest:
     # SHA256 of each written output file, keyed by filename, recorded by
     # the writer after the file lands. The fetch layer verifies a
     # downloaded weights file against this before loading it; a manifest
-    # without the entry (written before the field existed, or a GCS write)
-    # cannot be fetch-verified.
+    # without the entry (written before the field existed, or by a gs://
+    # write before manifest version 1) cannot be fetch-verified.
     outputs: dict[str, str] = field(default_factory=dict)
     fallback_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     # Per-case accounting of source units that could not flow through an
@@ -101,6 +122,7 @@ class Manifest:
     row_counts: dict[str, int] = field(default_factory=dict)
     timing_seconds: dict[str, float] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
+    manifest_version: int = WEIGHTS_MANIFEST_VERSION
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2, sort_keys=True, default=str)
@@ -116,6 +138,18 @@ def hash_config(cfg: Config) -> str:
     """Stable SHA256 of the validated config, in canonical JSON form."""
     payload = json.dumps(cfg.model_dump(mode="json"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def file_record(path: str | Path, folder: str | Path) -> dict:
+    """The file at ``path`` as a manifest in ``folder`` names it, by its
+    name relative to the folder, its size and its sha256, so the two can
+    be moved together and checked against each other."""
+    path = Path(path)
+    return {
+        "file": path.relative_to(folder).as_posix(),
+        "size": path.stat().st_size,
+        "sha256": hash_file(path),
+    }
 
 
 def hash_file(path: str | Path, chunk_size: int = 1 << 20) -> str:

@@ -2284,6 +2284,7 @@ class TestLeafFiles:
             "format_version",
             "group_col",
             "leaves",
+            "manifest_version",
             "package_versions",
             "paths",
             "profiles",
@@ -2352,7 +2353,8 @@ class TestLeafFiles:
         self, weights_dir, tmp_path
     ):
         """The identity holds the hashes of the weights artifact and no
-        path. The paths are recorded beside it."""
+        path, and of the statistics' settings only stats.time_col, which
+        the aggregate reads. The paths are recorded beside it."""
         from cil_regionalization.leaves import canonical_digest
 
         tree, out = tmp_path / "tree", tmp_path / "out"
@@ -2366,17 +2368,14 @@ class TestLeafFiles:
             "data_version": SOURCE_VERSION,
             "data_format": "parquet",
             "value_col": "value",
-            "denominator_col": None,
-            "region_dim": None,
-            "region_labels": None,
             "policies": {
                 "on_unmatched": "error",
                 "on_zero_weight": "error",
                 "on_absent_from_data": "error",
             },
             "filename": "damages.parquet",
-            "subtract_filename": None,
             "levels": ["kumquat", "zeppelin"],
+            "time_col": "year",
             "artifact": {
                 "source_version": SOURCE_VERSION,
                 "regions_version": "targets-v1",
@@ -3153,12 +3152,14 @@ class TestTargetCoverage:
                 "no weight": {"count": 0, "ids": []},
                 "no data": {"count": 0, "ids": []},
             },
+            "measured_by_weights": {"count": 0, "ids": []},
             "partial": {"count": 1, "smallest": share, "targets": [["T1", share]]},
         }
         leaves = _leaves_manifest(out)
         assert leaves["target_coverage"] == {
             "basis": "area_raw",
             "left_out": {"no weight": [], "no data": []},
+            "measured_by_weights": [],
         }
         by_leaf = {tuple(e["leaf"]): e["target_coverage"] for e in leaves["leaves"]}
         assert by_leaf["k0", "z1"] == {
@@ -4117,7 +4118,12 @@ class TestReduce:
             r"k0/z0 \(it spans 2050 to 2081\)",
         ):
             self._reduce(raw, stats={"windows": [[2050, 2051], [2060, 2070]]})
-        with pytest.raises(ValueError, match="'decade' is not a column"):
+        # the identity holds the name, so the reduce refuses it by name
+        # before it looks for the column
+        with pytest.raises(
+            ValueError,
+            match="aggregated with time_col = 'year' and the config has 'decade'",
+        ):
             self._reduce(raw, stats={"time_col": "decade"})
 
     def test_the_dry_run_says_what_it_would_do_and_touches_nothing(

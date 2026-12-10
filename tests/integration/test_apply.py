@@ -1081,6 +1081,43 @@ class TestTargetsAccounted:
         assert result.targets.partial == ((("T1",), 0.25),)
         assert result.targets.basis == "crop_raw"
 
+    @staticmethod
+    def _by_weight() -> WeightsArtifact:
+        """T1 has crop area. T2's units have weights and no crop area, as
+        a target fed by the area fallback alone has none."""
+        frame = pd.DataFrame(
+            {
+                "adm": ["T1", "T1", "T2", "T2"],
+                "unit_id": ["s1", "s2", "s3", "s4"],
+                "cropwt": [0.25, 0.75, 0.5, 0.5],
+                "crop_raw": [10.0, 30.0, np.nan, 0.0],
+            }
+        )
+        return _artifact(
+            frame,
+            id_fields=["adm"],
+            normalization="per_destination",
+            weight_names=["crop"],
+        )
+
+    def test_a_target_measured_by_its_weights_is_named(self):
+        """Its share is taken over its weights, and reads as whole. It
+        went red with no such list."""
+        result = self._apply(self._by_weight(), self._data(["s1", "s2", "s3"]))
+        shares = dict(zip(result.frame["adm"], result.frame["weight_share"]))
+        assert shares == {"T1": 1.0, "T2": 0.5}
+        assert result.targets.by_weight == (("T2",),)
+
+    def test_a_target_measured_by_its_weights_and_left_out_is_not_named(self):
+        """The list holds the targets of the output."""
+        result = self._apply(self._by_weight(), self._data(["s1", "s2"]))
+        assert result.targets.left_out["no data"] == (("T2",),)
+        assert result.targets.by_weight == ()
+
+    def test_with_a_basis_behind_every_target_none_is_named(self):
+        result = self._apply(self._crop(), self._data(["s1", "s2", "s3", "s4"]))
+        assert result.targets.by_weight == ()
+
     def test_a_whole_target_has_a_share_of_exactly_one(self):
         """Not a sum of shares that rounds to a bit below one."""
         frame = pd.DataFrame(

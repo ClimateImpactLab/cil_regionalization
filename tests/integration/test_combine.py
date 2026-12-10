@@ -472,6 +472,7 @@ class TestTheRecord:
                 == hashlib.sha256(path.read_bytes()).hexdigest()
             )
             assert entry["aggregation_digest"] == document["aggregation_digest"]
+            assert entry["aggregation"] == document["aggregation"]
             assert entry["kind"] == "extensive"
         assert "kumquat and zeppelin" in record["pairing"]
         assert "asserted and not checked" in record["pairing"]
@@ -480,6 +481,58 @@ class TestTheRecord:
         assert _manifest(tmp_path)["combine"]["digest"] != first
         _combine(_combine_raw(tmp_path, [("a", a), ("b", b)], op="difference"))
         assert _manifest(tmp_path)["combine"]["digest"] == first
+
+    def test_the_manifest_names_its_file_and_what_made_it(self, weights_dir, tmp_path):
+        """It went red with the statistics named by their stem alone."""
+        from cil_regionalization.leaves import canonical_digest
+        from cil_regionalization.manifest import STATISTICS_MANIFEST_VERSION
+
+        a = _leaves(tmp_path, "a", weights_dir)
+        b = _leaves(tmp_path, "b", weights_dir, scale=3.0, offset=5.0)
+        _combine(_combine_raw(tmp_path, [("a", a), ("b", b)], op="difference"))
+        manifest = _manifest(tmp_path)
+        stats = tmp_path / "combined" / "combined.parquet"
+        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION
+        assert manifest["statistics"] == {
+            "file": "combined.parquet",
+            "size": stats.stat().st_size,
+            "sha256": hashlib.sha256(stats.read_bytes()).hexdigest(),
+        }
+        identity = manifest["statistics_identity"]
+        assert identity["combine_digest"] == manifest["combine"]["digest"]
+        assert manifest["statistics_digest"] == canonical_digest(identity)
+
+    def test_a_target_one_run_measured_by_its_weights_is_named(
+        self, weights_dir, tmp_path
+    ):
+        """Its share in the result is one of its weights. It went red
+        with no such list."""
+        path = weights_dir / "weights.parquet"
+        frame = pd.read_parquet(path)
+        frame.loc[frame["target_id"] == "T2", "area_raw"] = 0.0
+        frame.to_parquet(path, index=False)
+        a = _leaves(tmp_path, "a", weights_dir)
+        b = _leaves(tmp_path, "b", weights_dir, scale=3.0, offset=5.0)
+        _combine(_combine_raw(tmp_path, [("a", a), ("b", b)], op="difference"))
+        assert _manifest(tmp_path)["target_coverage"]["measured_by_weights"] == {
+            "count": 1,
+            "ids": [["T2"]],
+        }
+
+    def test_leaves_written_before_that_list_are_refused(self, weights_dir, tmp_path):
+        """A combine cannot say which of their targets were measured by
+        their weights."""
+        a = _leaves(tmp_path, "a", weights_dir)
+        b = _leaves(tmp_path, "b", weights_dir, scale=3.0, offset=5.0)
+        document = json.loads(b.read_text())
+        del document["target_coverage"]["measured_by_weights"]
+        b.write_text(json.dumps(document))
+        with pytest.raises(
+            ValueError,
+            match="input 'b'.*before the leaves manifest named the targets "
+            "measured by their weights. Aggregate the run again",
+        ):
+            _combine(_combine_raw(tmp_path, [("a", a), ("b", b)], op="difference"))
 
 
 def test_the_cli_runs_a_combine_config(weights_dir, tmp_path, capsys):
