@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A leaf's identity holds `stats.time_col`, and `[data] level_coords`, `axis_values` and `dropped_labels` where a run sets them, so a reduce whose config gives another value of one is refused by name.
+  Leaves aggregated before are refused by a reduce and have to be written again with stage `aggregate`.
 - A store run is refused at a declared member that is NaN in every cell, or whose subtracted variable is, and records the refusal and each leaf's outcome in its manifests, and a reduce over its leaves says the run was refused, at which leaf and why, where it said the run did not finish.
 - New: `[data] format = "zarr"` reads each leaf as a selection in the zarr store `[tree] store` names, with the variable `[data] subtract_col` names taken off it, and the dry run refuses from each store's own metadata what it can before any leaf is read, with each store recorded in both manifests.
 - `open_gdpcir_daily` names the `zarr` extra when xarray or zarr cannot be imported.

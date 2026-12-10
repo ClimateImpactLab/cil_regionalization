@@ -2473,15 +2473,24 @@ def _aggregation_identity(
 ) -> dict:
     """What decides the content of an aggregated leaf, apart from the
     leaf itself. It holds the hashes of the weights artifact and of the
-    join tables, and no path."""
+    join tables, and no path. A run without weights passes ``artifact``
+    None and its identity has no artifact key."""
     # A path says where something was, and the hashes say what it was.
     return {
         **_config_identity(cfg),
-        "artifact": {
-            "source_version": artifact.source_version,
-            "regions_version": artifact.regions_version,
-            "sha256": sha256,
-        },
+        **(
+            {
+                "artifact": {
+                    **_set(
+                        source_version=artifact.source_version,
+                        regions_version=artifact.regions_version,
+                    ),
+                    "sha256": sha256,
+                }
+            }
+            if artifact is not None
+            else {}
+        ),
         **(
             {
                 "join_tables": [
@@ -2496,32 +2505,66 @@ def _aggregation_identity(
 
 # Keys of the identity only a run that uses them has, so that the
 # identity of every other run is what it was.
-_OPTIONAL_IDENTITY = ("joins", "steps", "store", "subtract_col")
+_OPTIONAL_IDENTITY = (
+    "joins",
+    "steps",
+    "store",
+    "subtract_col",
+    "denominator_col",
+    "region_dim",
+    "region_labels",
+    "filename",
+    "subtract_filename",
+    "weight",
+    "region_col",
+    "level_coords",
+    "axis_values",
+    "dropped_labels",
+)
+
+
+def _set(**values) -> dict:
+    """``values`` without those that are None, so a key a config leaves
+    unset is not written. A reduce's check cannot tell None from an
+    absent key."""
+    return {key: value for key, value in values.items() if value is not None}
 
 
 def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
-    """The part of the identity that the config alone says."""
+    """The part of the identity that the config alone says. It covers
+    what decides what the output says, a name in it included, so it
+    holds stats.time_col, which the aggregate reads, and the NetCDF
+    declarations, which decide which columns a leaf holds. A key the
+    config leaves unset is not in it."""
     return {
-        "weight": cfg.weights.weight,
+        **({"weight": cfg.weights.weight} if cfg.weights is not None else {}),
         "kind": cfg.data.kind,
         "data_version": cfg.data.version,
         "data_format": cfg.data.format,
         "value_col": cfg.data.value_col,
-        "denominator_col": cfg.data.denominator_col,
-        "region_dim": cfg.data.region_dim,
-        "region_labels": cfg.data.region_labels,
         "policies": cfg.policies.model_dump(),
-        "filename": cfg.tree.filename,
-        "subtract_filename": cfg.tree.subtract_filename,
         "levels": list(cfg.tree.levels),
-        **({"joins": [j.identity() for j in cfg.join]} if cfg.join else {}),
-        **({"steps": [st.identity() for st in cfg.step]} if cfg.step else {}),
+        "time_col": cfg.stats.time_col,
+        **_set(
+            denominator_col=cfg.data.denominator_col,
+            region_dim=cfg.data.region_dim,
+            region_labels=cfg.data.region_labels,
+            filename=cfg.tree.filename,
+            subtract_filename=cfg.tree.subtract_filename,
+            # where a run without weights puts the region, by name
+            region_col=cfg.data.region_col,
+            # a coordinate, axis or label left undeclared is a column
+            axis_values=cfg.data.axis_values,
+            dropped_labels=cfg.data.dropped_labels,
+        ),
+        **({"level_coords": cfg.data.level_coords} if cfg.data.level_coords else {}),
+        **({"joins": [_set(**j.identity()) for j in cfg.join]} if cfg.join else {}),
+        **({"steps": [_set(**st.identity()) for st in cfg.step]} if cfg.step else {}),
         **(
             {
-                # what a level selects along decides what is read, where
-                # in a file run data.level_coords only checks
+                # what a level selects along decides what is read
                 "store": {"path": cfg.tree.store, "coords": _store_coords(cfg)},
-                "subtract_col": cfg.data.subtract_col,
+                **_set(subtract_col=cfg.data.subtract_col),
             }
             if cfg.tree.store is not None
             else {}
@@ -3375,12 +3418,13 @@ def _run_reduce(
         "spatial_aggregation": "weighted",
         "kind": cfg.data.kind,
         "data_version": cfg.data.version,
-        "artifact_source_version": document["aggregation"]["artifact"][
+        # a version the weights do not declare is not in the identity
+        "artifact_source_version": document["aggregation"]["artifact"].get(
             "source_version"
-        ],
-        "artifact_regions_version": document["aggregation"]["artifact"][
+        ),
+        "artifact_regions_version": document["aggregation"]["artifact"].get(
             "regions_version"
-        ],
+        ),
         "sample_dims": cfg.stats.sample_dims,
         "windows": (
             []
