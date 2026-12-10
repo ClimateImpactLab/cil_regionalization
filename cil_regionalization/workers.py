@@ -27,6 +27,13 @@ class WorkerDied(RuntimeError):
     """A worker of a pool ended without handing back its task."""
 
 
+class StopAfterInFlight(Exception):
+    """Raised by ``on_result`` to stop a run. `run_in_waves` hands out no
+    more tasks, gives the results of the tasks in flight to ``on_result``
+    as they come back, and then raises it again, so every task handed
+    out has its result taken."""
+
+
 def run_in_waves(
     fn: Callable[[Any], Any],
     tasks: Sequence[Any],
@@ -45,10 +52,15 @@ def run_in_waves(
     ``per_worker`` tasks on average and at most a wave. No more tasks
     are handed out than there are workers, so a worker that dies raises
     `WorkerDied` naming by ``name`` every task in flight, and saying how
-    the workers ended."""
+    the workers ended. ``on_result`` stops the run by raising
+    `StopAfterInFlight`, which is raised again once the tasks in flight
+    are done."""
     wave = n_workers * per_worker
     context = multiprocessing.get_context()
+    stop = None
     for start in range(0, len(tasks), wave):
+        if stop is not None:
+            break
         batch = iter(tasks[start : start + wave])
         executor = ProcessPoolExecutor(
             max_workers=min(n_workers, len(tasks) - start),
@@ -65,7 +77,10 @@ def run_in_waves(
                 for future in done:
                     if not isinstance(future.exception(), BrokenProcessPool):
                         del out[future]
-                        on_result(future.result())
+                        try:
+                            on_result(future.result())
+                        except StopAfterInFlight as stopping:
+                            stop = stop or stopping
                 if any(future in out for future in done):
                     ended, _ = shut_down_broken(executor)
                     held = [name(task) for task in out.values()]
@@ -73,10 +88,13 @@ def run_in_waves(
                         f"{what}: a worker died with {_and(held)} in flight, "
                         f"{ended}. The run stopped there."
                     ) from None
-                for task in itertools.islice(batch, n_workers - len(out)):
-                    out[executor.submit(fn, task)] = task
+                if stop is None:
+                    for task in itertools.islice(batch, n_workers - len(out)):
+                        out[executor.submit(fn, task)] = task
         finally:
             executor.shutdown(wait=True, cancel_futures=True)
+    if stop is not None:
+        raise stop
 
 
 def _and(names: list[str]) -> str:

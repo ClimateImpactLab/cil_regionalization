@@ -1725,6 +1725,14 @@ and again when every leaf has succeeded. A run that would write a
 leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
 
+A store run is refused at a leaf whose value, or whose subtracted
+variable, is NaN in every cell. The leaves manifest then stays
+incomplete and records the refusal and each leaf's outcome,
+aggregated, refused, failed or not read. Under stage ``all`` the
+statistics manifest is written as well, with the refusal and no
+statistics. A reduce over such leaves says the run was refused, at
+which leaf and why.
+
 A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It
 holds no share, since a share is taken over the years of a window,
@@ -2087,6 +2095,14 @@ and again when every leaf has succeeded. A run that would write a
 leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
 
+A store run is refused at a leaf whose value, or whose subtracted
+variable, is NaN in every cell. The leaves manifest then stays
+incomplete and records the refusal and each leaf's outcome,
+aggregated, refused, failed or not read. Under stage ``all`` the
+statistics manifest is written as well, with the refusal and no
+statistics. A reduce over such leaves says the run was refused, at
+which leaf and why.
+
 A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It
 holds no share, since a share is taken over the years of a window,
@@ -2361,6 +2377,14 @@ manifest is written with ``"complete": false`` before the first leaf
 and again when every leaf has succeeded. A run that would write a
 leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
+
+A store run is refused at a leaf whose value, or whose subtracted
+variable, is NaN in every cell. The leaves manifest then stays
+incomplete and records the refusal and each leaf's outcome,
+aggregated, refused, failed or not read. Under stage ``all`` the
+statistics manifest is written as well, with the refusal and no
+statistics. A reduce over such leaves says the run was refused, at
+which leaf and why.
 
 A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It

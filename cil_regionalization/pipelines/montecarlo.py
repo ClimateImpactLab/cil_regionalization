@@ -176,7 +176,7 @@ from cil_regionalization.warming_levels import (
     members_that_join,
     read_gmst,
 )
-from cil_regionalization.workers import WorkerDied, run_in_waves
+from cil_regionalization.workers import StopAfterInFlight, WorkerDied, run_in_waves
 
 logger = logging.getLogger(__name__)
 
@@ -844,6 +844,14 @@ class PipelineOutputConfig(_Strict):
     and again when every leaf has succeeded. A run that would write a
     leaf another stem's manifest lists is refused, and ``write_reduced``
     is refused under stage ``reduce``.
+
+    A store run is refused at a leaf whose value, or whose subtracted
+    variable, is NaN in every cell. The leaves manifest then stays
+    incomplete and records the refusal and each leaf's outcome,
+    aggregated, refused, failed or not read. Under stage ``all`` the
+    statistics manifest is written as well, with the refusal and no
+    statistics. A reduce over such leaves says the run was refused, at
+    which leaf and why.
 
     A leaf's record lists the targets it leaves out and counts, in
     ``n_without_basis``, those with no basis in any of its years. It
@@ -1690,6 +1698,10 @@ def run_pipeline(
                 f"leaves manifest is left incomplete."
             )
         outcomes.append(outcome)
+        if outcome.get("refused") is not None:
+            # A leaf refused stops the run there. Beside the stop above,
+            # and not a copy of it, since this one writes its records.
+            raise StopAfterInFlight()
 
     def each(result) -> list[dict]:
         # a task of a store run hands back an outcome for each of its leaves
@@ -1697,9 +1709,12 @@ def run_pipeline(
 
     if cfg.run.n_workers == 1 or len(tasks) <= 1:
         _init_worker(*initargs)
-        for task in tasks:
-            for outcome in each(process(task)):
-                collect(outcome)
+        try:
+            for task in tasks:
+                for outcome in each(process(task)):
+                    collect(outcome)
+        except StopAfterInFlight:
+            pass
     else:
         # The artifact loads once per worker (initializer), not once per
         # task: shipping it in every task pickle made long-lived workers
@@ -1734,6 +1749,9 @@ def run_pipeline(
                 name=name,
                 what="pipeline",
             )
+        except StopAfterInFlight:
+            # the tasks in flight are done and collected
+            pass
         except WorkerDied as error:
             kept = (
                 " The leaf files written so far are kept, and the leaves "
@@ -1743,6 +1761,8 @@ def run_pipeline(
             )
             raise WorkerDied(f"{error} No statistics were written.{kept}") from None
     _log_memory("all leaves collected")
+    if any(o.get("refused") is not None for o in outcomes):
+        _refused_run(cfg, plan, stage, leaves_document, outcomes, aggregate_threads)
 
     failures = [o for o in outcomes if o["error"] is not None]
     if failures:
@@ -2679,6 +2699,126 @@ def _finish_leaves(
     )
 
 
+def _refused_run(
+    cfg: MonteCarloPipelineConfig,
+    plan: PipelinePlan,
+    stage: str,
+    leaves_document: Optional[dict],
+    outcomes: list[dict],
+    threads: dict,
+) -> None:
+    """Write the records of a run refused at a leaf, read them back, and
+    raise with the message rendered from them. Each declared leaf's entry
+    holds its outcome, aggregated, refused, failed or not read, and the
+    leaves manifest stays incomplete. The statistics manifest is written
+    at stage "all" although no statistics are, and holds the entries
+    itself where the run writes no leaves manifest."""
+    first = next(o for o in outcomes if o.get("refused") is not None)
+    by_leaf = {tuple(o["leaf"]): o for o in outcomes}
+    claimed = leaves_document["leaves"] if leaves_document is not None else None
+    entries = []
+    for i, leaf in enumerate(plan.leaves):
+        outcome = by_leaf.get(leaf.values)
+        entry = dict(claimed[i]) if claimed else {"leaf": list(leaf.values)}
+        if outcome is None:
+            entry["outcome"] = "not read"
+        elif outcome.get("refused") is not None:
+            entry.update(outcome="refused", refused=outcome["refused"])
+        elif outcome["error"] is not None:
+            entry.update(outcome="failed", error=outcome["error"])
+        else:
+            entry["outcome"] = "aggregated"
+        entries.append(entry)
+    stores = [store.record for store in plan.stores]
+    holder = None
+    if leaves_document is not None:
+        leaf_format.write_json(
+            plan.leaves_manifest_path,
+            {
+                **leaves_document,
+                "complete": False,
+                "refused": first["refused"],
+                "leaves": entries,
+                "package_versions": collect_package_versions(),
+            },
+        )
+        holder = plan.leaves_manifest_path
+    if stage != "aggregate":
+        plan.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        leaf_format.write_json(
+            plan.manifest_path,
+            {
+                "refused": first["refused"],
+                "statistics": None,
+                "n_leaves": len(plan.leaves),
+                "stage": stage,
+                "leaves_manifest": str(holder) if holder is not None else None,
+                "leaves_manifest_sha256": (
+                    leaf_format.file_sha256(holder) if holder is not None else None
+                ),
+                **({"leaves": entries} if holder is None else {}),
+                "weight": cfg.weights.weight,
+                "kind": cfg.data.kind,
+                "data_version": cfg.data.version,
+                "subtract_filename": cfg.tree.subtract_filename,
+                **_store_record(cfg, stores),
+                "excluded_leaves": [list(c) for c in cfg.tree.exclude],
+                "aggregate_threads": threads,
+                "package_versions": collect_package_versions(),
+            },
+        )
+        holder = holder or plan.manifest_path
+    # the message is the record's, as it was written
+    document = json.loads(holder.read_text())
+    raise ValueError(
+        f"pipeline: the run is refused. {_refusal_said(document['refused'])} Its "
+        f"manifest, {holder}, records {_outcomes_said(document['leaves'])}, and "
+        f"no statistics were written."
+    )
+
+
+def _refusal_said(record: dict) -> str:
+    """Why the run was refused at a leaf, from its ``refused`` record, the
+    cell of tree.exclude that leaves the leaf out, and how a cell with
+    "*" leaves out the whole member. It says nothing of the member's
+    other leaves, which the run has not read."""
+    years = f"{record['years']:,} year{'' if record['years'] == 1 else 's'}"
+    where = (
+        f"{record['variable']} in {record['store']} is NaN in all "
+        f"{record['cells']:,} cells, {record['regions']:,} regions in {years}"
+    )
+    if record["refusal"] == 18:
+        why = f"{where}. A declared member holds values, and this one holds none."
+    else:
+        why = (
+            f"{where}, and {record['value_col']} is not, so the difference "
+            f"would be NaN everywhere."
+        )
+    # The leaf's own cell is the least that works. Whether the rest of
+    # the member holds no values is the user's to know, since the reader
+    # has looked at this leaf alone.
+    return (
+        f"leaf {'/'.join(record['leaf'])}: {why} Leave the member out with "
+        f"tree.exclude, as the cell {json.dumps(record['leaf'])}. A value in a "
+        f'cell can also be "*", which stands for every value of its level, so '
+        f"where the whole member is known to hold no values it is left out "
+        f"everywhere by one cell."
+    )
+
+
+def _outcomes_said(entries: list[dict]) -> str:
+    """How many entries have each outcome, in the order aggregated,
+    refused, failed and not read, leaving out an outcome no entry has."""
+    counts = Counter(entry["outcome"] for entry in entries)
+    said = []
+    for outcome in ("aggregated", "refused", "failed", "not read"):
+        if counts[outcome]:
+            n = counts[outcome]
+            noun = f" {'leaf' if n == 1 else 'leaves'}" if not said else ""
+            said.append(f"{n:,}{noun} {outcome}")
+    return ", ".join(said[:-1]) + f" and {said[-1]}" if len(said) > 1 else said[0]
+
+
 def leaf_file_rows(entry: dict) -> int:
     """The rows a leaf file holds, by its leaves manifest entry. They
     are the rows that came out of its aggregation, ``rows_out``, and a
@@ -2689,8 +2829,9 @@ def leaf_file_rows(entry: dict) -> int:
 def _load_leaves_document(path: Path) -> tuple[dict, str]:
     """The leaves manifest and the SHA256 of its bytes. Raises if it is
     missing, as it is beside leaf files of the old layout, if the run
-    that wrote it did not finish, or if its layout version is not the
-    one this library reads."""
+    that wrote it was refused at a leaf or did not finish, or if its
+    layout version is not the one this library reads. A run refused at a
+    leaf is told apart by the refusal its manifest records."""
     if not path.exists():
         raise ValueError(
             f"stage 'reduce' reads the leaves manifest {path}, and it is not "
@@ -2700,6 +2841,13 @@ def _load_leaves_document(path: Path) -> tuple[dict, str]:
         )
     raw = path.read_bytes()
     document = json.loads(raw)
+    if not document.get("complete") and document.get("refused", True) is not None:
+        raise ValueError(
+            f"the leaves manifest {path} records a run refused at a leaf. "
+            f"{_refusal_said(document['refused'])} Its leaves are not all "
+            f"there, so they are not reduced. Aggregate again once the config "
+            f"leaves the member out."
+        )
     if not document.get("complete"):
         raise ValueError(
             f"the leaves manifest {path} is incomplete. The run that wrote "
@@ -3716,7 +3864,9 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
             return frame.drop(columns=[t.config.name for t in file_joins])
 
         if operands is not None:
-            frame = _store_leaf(*operands(), data_cfg, at_file)
+            frame = _store_leaf(
+                *operands(), data_cfg, at_file, leaf.values, stats_cfg.time_col
+            )
         else:
             frame = at_file(
                 _read_leaf(
@@ -3934,6 +4084,15 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
             "leaf_file": written,
             "frame": reduced,
         }
+    except _Refused as refusal:
+        return {
+            "leaf": list(leaf.values),
+            "path": str(leaf.path),
+            "error": None,
+            "refused": refusal.record,
+            "leaf_file": None,
+            "frame": None,
+        }
     except Exception as e:  # noqa: BLE001 - reported, not swallowed
         return {
             "leaf": list(leaf.values),
@@ -3944,16 +4103,61 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
         }
 
 
+class _Refused(Exception):
+    """A leaf at which the run is refused, with the refusal's record."""
+
+    def __init__(self, record: dict):
+        super().__init__(record)
+        self.record = record
+
+
 def _store_leaf(
     store: str,
     frame: pd.DataFrame,
     other: Optional[pd.DataFrame],
     data_cfg: DataConfig,
     at_file: Callable,
+    values: tuple[str, ...],
+    time_col: str,
 ) -> pd.DataFrame:
     """A store leaf's frame with the subtracted variable's taken off, row
     for row, each variable taken through ``at_file`` first. ``store``
-    names the store in a message."""
+    names the store in a message. Raises `_Refused` before anything is
+    done with the leaf if either variable is NaN in every cell, the
+    value first."""
+    value = data_cfg.value_col
+    # what is left of a store leaf's columns is its region
+    regions = frame.drop(
+        columns=[c for c in (value, time_col, data_cfg.denominator_col) if c in frame]
+    ).drop_duplicates()
+    shape = {
+        "store": store,
+        "cells": int(len(frame)),
+        "regions": int(len(regions)),
+        "years": int(frame[time_col].nunique()),
+    }
+    if frame[value].isna().all():
+        raise _Refused(
+            {
+                "leaf": list(values),
+                "refusal": 18,
+                "variable": value,
+                "nan_cells": int(len(frame)),
+                **shape,
+            }
+        )
+    if other is not None and other[value].isna().all():
+        raise _Refused(
+            {
+                "leaf": list(values),
+                "refusal": 19,
+                "variable": data_cfg.subtract_col,
+                "nan_cells": int(len(other)),
+                **shape,
+                "value_col": value,
+                "value_nan_cells": int(frame[value].isna().sum()),
+            }
+        )
     named = f"{data_cfg.value_col} in {store}"
     refuse_statistics(frame, source=named)
     frame = at_file(frame, named)
@@ -3992,6 +4196,9 @@ def _process_group(task: tuple) -> list[dict]:
         frames = functools.partial(_operands, read, held, i)
         outcome = _process_leaf((leaf, *rest), operands=frames)
         outcomes.append({**outcome, "task_leaves": len(group)})
+        if outcome.get("refused") is not None:
+            # the run stops at this leaf, so the rest of the task is not read
+            break
     return outcomes
 
 

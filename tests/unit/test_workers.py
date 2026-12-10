@@ -8,7 +8,12 @@ import time
 
 import pytest
 
-from cil_regionalization.workers import WorkerDied, how_workers_ended, run_in_waves
+from cil_regionalization.workers import (
+    StopAfterInFlight,
+    WorkerDied,
+    how_workers_ended,
+    run_in_waves,
+)
 
 
 def _setup() -> None:
@@ -55,6 +60,38 @@ def test_every_task_runs_once_on_new_workers_each_wave():
         {pid for task, pid in got if start <= task < start + 4} for start in (0, 4, 8)
     ]
     assert not waves[0] & waves[1] and not waves[1] & waves[2]
+
+
+def _slow_after_zero(task: int) -> int:
+    if task:
+        time.sleep(0.5)
+    return task
+
+
+def test_a_stop_takes_the_tasks_in_flight_and_hands_out_no_more():
+    """Task 0 comes back first and stops the run, with task 1 in flight on
+    the other worker. Task 1's result is still taken, and no other task
+    is handed out."""
+    got = []
+
+    def take(result):
+        got.append(result)
+        if result == 0:
+            raise StopAfterInFlight()
+
+    with pytest.raises(StopAfterInFlight):
+        run_in_waves(
+            _slow_after_zero,
+            list(range(10)),
+            n_workers=2,
+            per_worker=2,
+            initializer=_setup,
+            initargs=(),
+            on_result=take,
+            name=lambda task: f"task {task}",
+            what="test",
+        )
+    assert got == [0, 1]
 
 
 def test_a_worker_killed_stops_the_run_at_once_and_says_how():
