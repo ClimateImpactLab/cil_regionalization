@@ -2,12 +2,14 @@
 manifest beside it.
 
 The output directory is a local path or a `gs://` URI, which needs
-`gcsfs` from the `[bigquery]` extra. A local write records each frame
-file's SHA256 in the manifest, and a `gs://` write records none.
+`gcsfs` from the `[bigquery]` extra. The manifest records each frame
+file's SHA256, which a `gs://` write takes from the local file it
+uploads.
 """
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 
 from cil_regionalization.backends.base import WeightsResult
@@ -61,16 +63,20 @@ def _write_gcs(
 
     fs = gcsfs.GCSFileSystem()
     base = output_dir.rstrip("/") + "/"
-    if output_format in ("parquet", "both"):
-        p = base + f"{stem}.parquet"
-        with fs.open(p, "wb") as f:
-            result.frame.to_parquet(f, index=False)
-        paths["parquet"] = p
-    if output_format in ("csv", "both"):
-        p = base + f"{stem}.csv"
-        with fs.open(p, "w") as f:
-            result.frame.to_csv(f, index=False)
-        paths["csv"] = p
+    writers = {
+        "parquet": lambda path: result.frame.to_parquet(path, index=False),
+        "csv": lambda path: result.frame.to_csv(path, index=False),
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        # written here first, so the hash is of the bytes uploaded
+        for kind, write in writers.items():
+            if output_format not in (kind, "both"):
+                continue
+            local = Path(folder) / f"{stem}.{kind}"
+            write(local)
+            result.manifest.outputs[local.name] = hash_file(local)
+            fs.put(str(local), base + local.name)
+            paths[kind] = base + local.name
     p = base + f"{stem}.manifest.json"
     with fs.open(p, "w") as f:
         f.write(result.manifest.to_json())

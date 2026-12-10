@@ -38,6 +38,12 @@ from cil_regionalization.apply import DENOMINATOR_COLUMN, NUMERATOR_COLUMN, SHAR
 # basis in any year, where version 4 listed each target below a share of
 # 1 with its share
 FORMAT_VERSION = 5
+# The version of what the leaves manifest holds, under "manifest_version",
+# kept apart from FORMAT_VERSION, the layout of the leaf files, so that a
+# change to the manifest alone rewrites no leaf file.
+# 1: the targets measured by their weights under "target_coverage", and
+# the size and sha256 of each leaf a refused run aggregated
+MANIFEST_VERSION = 1
 # the versions a reader takes. Nothing read a version 4 record's list,
 # so a version 4 leaf is read as it is.
 READ_FORMATS = (4, 5)

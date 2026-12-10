@@ -115,9 +115,12 @@ def test_18_the_run_is_refused_at_the_member(weights_dir, tmp_path):
     assert not (out / "statistics.parquet").exists()
 
 
-def test_the_record_is_what_is_on_disk(weights_dir, tmp_path):
-    """A leaf is aggregated in the record when its leaf file is there,
-    and the message counts the record's entries."""
+def test_in_a_new_folder_a_leaf_is_aggregated_when_its_file_is_there(
+    weights_dir, tmp_path
+):
+    """In a folder no earlier run used, a leaf is aggregated in the
+    record when its leaf file is there, and the message counts the
+    record's entries."""
     message, out, _ = _run(weights_dir, tmp_path)
     leaves = _leaves(out)
     for entry in leaves["leaves"]:
@@ -129,6 +132,34 @@ def test_the_record_is_what_is_on_disk(weights_dir, tmp_path):
         f"{counts['aggregated']} leaves aggregated, {counts['refused']} refused "
         f"and {counts['not read']} not read"
     )
+
+
+def test_an_aggregated_leaf_names_the_file_this_run_wrote(weights_dir, tmp_path):
+    """By its size and sha256, so a file an earlier run left at the path
+    of a leaf this run did not read is told apart. It went red with no
+    hash in the entry."""
+    _, out, _ = _run(weights_dir, tmp_path)
+    for entry in _leaves(out)["leaves"]:
+        path = out / "leaves" / entry["file"]
+        if entry["outcome"] == "aggregated":
+            assert entry["size"] == path.stat().st_size
+            assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        else:
+            assert "size" not in entry and "sha256" not in entry
+
+
+def test_the_run_manifest_says_what_made_the_leaves(weights_dir, tmp_path):
+    """The identity the run was refused under, as the leaves manifest
+    holds it, and the version of the document."""
+    from cil_regionalization.manifest import STATISTICS_MANIFEST_VERSION
+
+    _, out, _ = _run(weights_dir, tmp_path)
+    manifest = json.loads((out / "statistics.manifest.json").read_text())
+    leaves = _leaves(out)
+    assert manifest["aggregation"] == leaves["aggregation"]
+    assert manifest["aggregation_digest"] == leaves["aggregation_digest"]
+    assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION
+    assert "statistics_identity" not in manifest
 
 
 def test_two_workers_finish_the_tasks_in_flight(weights_dir, tmp_path):

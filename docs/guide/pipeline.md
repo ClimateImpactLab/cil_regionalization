@@ -52,5 +52,20 @@ budget, set under [`[reduce.pandas]`](../reference.md#reducepandas).
 A manifest sits beside each statistics file and names what made the
 numbers. It holds the hash of the weights and of each joined table, the
 config and the model weight rows used. It also says how much of each
-target the data covered. Paths are recorded and never compared. Weights
-or a tree moved to another place are noted, not refused.
+target the data covered, and which targets had no basis of their own
+and were measured by their weights. Paths are recorded and never
+compared. Weights or a tree moved to another place are noted, not
+refused.
+
+The manifest names the statistics file by its size and SHA256, and
+every other file it names in the same way. A statistics file that does
+not hash to its record is not the file the manifest describes. That
+happens when a run stops between writing the two, or when a refused
+run's manifest sits beside an earlier run's statistics.
+
+Two hashes say what made the numbers. `aggregation_digest` covers
+everything that decides the leaves, such as the weights, the data, how
+the data is read, the levels and the policies. `statistics_digest` adds
+the statistics settings and the leaves pooled. Two statistics files
+with the same `statistics_digest` were made the same way. Each manifest
+says which version of its layout it is, under `manifest_version`.

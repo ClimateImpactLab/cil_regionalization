@@ -10,6 +10,7 @@ of their basis."""
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 from pathlib import Path
@@ -265,17 +266,28 @@ class TestAgainstACountryRun:
         both."""
         _without_basis(setup, ["A", "B"])
         states, tree = _aggregate(setup, kind)
-        got = _regroup(
+        result = _regroup(
             _regroup_cfg(
                 states,
                 setup["root"] / "regrouped",
                 weights={"dir": str(setup["states"]), "weight": "area"},
             )
-        ).stats
+        )
+        got = result.stats
         want = _direct(setup, kind, tree)
         pd.testing.assert_frame_equal(got, want, check_exact=True)
         shares = got.groupby("iso")["weight_share"].unique()
         assert shares.to_dict() == {"A": [1.0], "B": [0.75], "C": [1.0]}
+        # both routes name the two countries, in one key and one shape
+        named = {"count": 2, "ids": [["A"], ["B"]]}
+        regrouped = json.loads(Path(result.paths["manifest"]).read_text())
+        direct = json.loads(
+            (
+                setup["root"] / f"countries_{kind}" / "statistics.manifest.json"
+            ).read_text()
+        )
+        assert regrouped["target_coverage"]["measured_by_weights"] == named
+        assert direct["target_coverage"]["measured_by_weights"] == named
 
     def test_the_dry_run_says_which_countries_are_measured_by_weights(self, setup):
         _without_basis(setup, ["A", "B"])
@@ -290,6 +302,30 @@ class TestAgainstACountryRun:
             "regroup: 2 groups have no area_raw basis and are measured by "
             "their weights (first: ['A'], ['B'])"
         ) in plan.lines
+
+    def test_the_manifest_names_its_file_and_what_made_it(self, setup):
+        """It went red with the statistics named by their stem alone."""
+        from cil_regionalization.leaves import canonical_digest
+        from cil_regionalization.manifest import STATISTICS_MANIFEST_VERSION
+
+        states, _ = _aggregate(setup, "extensive")
+        out = setup["root"] / "regrouped"
+        result = _regroup(_regroup_cfg(states, out))
+        manifest = json.loads(Path(result.paths["manifest"]).read_text())
+        leaves = json.loads(
+            (states / "leaves" / "statistics.leaves.manifest.json").read_text()
+        )
+        stats = Path(result.paths["statistics"])
+        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION
+        assert manifest["statistics"] == {
+            "file": stats.name,
+            "size": stats.stat().st_size,
+            "sha256": hashlib.sha256(stats.read_bytes()).hexdigest(),
+        }
+        assert manifest["regroup"]["aggregation"] == leaves["aggregation"]
+        identity = manifest["statistics_identity"]
+        assert identity["regroup_digest"] == manifest["regroup"]["digest"]
+        assert manifest["statistics_digest"] == canonical_digest(identity)
 
     def test_without_a_basis_a_share_is_the_smallest_of_its_states(self, setup):
         states, _ = _aggregate(setup, "ratio")

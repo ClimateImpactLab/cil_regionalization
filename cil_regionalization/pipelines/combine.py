@@ -27,7 +27,11 @@ from pydantic import Field, model_validator
 
 from cil_regionalization import leaves as leaf_format
 from cil_regionalization.config import _Strict
-from cil_regionalization.manifest import collect_package_versions
+from cil_regionalization.manifest import (
+    STATISTICS_MANIFEST_VERSION,
+    collect_package_versions,
+    file_record,
+)
 from cil_regionalization.model_weights import read_model_weights
 from cil_regionalization.pipelines.montecarlo import (
     _PLAIN_MEDIAN_MEANING,
@@ -43,6 +47,7 @@ from cil_regionalization.pipelines.montecarlo import (
     _read_toml,
     _refuse_short_window,
     _resolved,
+    _statistics_identity,
     _verify_leaves,
     _windows,
     _target_coverage,
@@ -250,6 +255,12 @@ def _read_run(entry: CombineInput, sign: int) -> _Run:
         raise ValueError(
             f"input {entry.name!r}: {path} was written before each leaf "
             f"recorded its targets left out. Aggregate the run again."
+        )
+    if "measured_by_weights" not in document["target_coverage"]:
+        raise ValueError(
+            f"input {entry.name!r}: {path} was written before the leaves "
+            f"manifest named the targets measured by their weights. Aggregate "
+            f"the run again."
         )
     return _Run(entry.name, sign, path, document, sha256)
 
@@ -545,11 +556,18 @@ def _plan(cfg: CombinePipelineConfig):
         ),
         combine_drop=ordinals(common_drop),
     )
+    measured = {
+        tuple(key)
+        for run in runs
+        for key in run.document["target_coverage"]["measured_by_weights"]
+    }
     coverage_common = {
         "basis": _basis(runs),
         "left_out": {
             reason: [list(k) for k in sorted(ids)] for reason, ids in every_left.items()
         },
+        # a target one run measured by its weights is so in the result
+        "measured_by_weights": [list(k) for k in sorted(measured)],
     }
     coverage_members = [
         {
@@ -605,6 +623,7 @@ def _record(cfg: CombinePipelineConfig, planned: dict) -> dict:
             "leaves_manifest": str(run.path),
             "leaves_manifest_sha256": run.sha256,
             "aggregation_digest": run.document["aggregation_digest"],
+            "aggregation": run.document["aggregation"],
             "kind": run.kind,
             "value_col": run.document["aggregation"]["value_col"],
             "stem": run.document["stem"],
@@ -721,9 +740,17 @@ def run_combine(
     manifest_path = out / f"{cfg.output.stem}.manifest.json"
     _write_parquet(stats, stats_path)
     model_weights = planned["model_weights"]
+    record = _record(cfg, planned)
+    made = _statistics_identity(
+        {"combine_digest": record["digest"]}, cfg.stats, model_weights, None
+    )
     manifest = {
+        "manifest_version": STATISTICS_MANIFEST_VERSION,
         "stage": "combine",
-        "combine": _record(cfg, planned),
+        "statistics": file_record(stats_path, out),
+        "combine": record,
+        "statistics_identity": made,
+        "statistics_digest": leaf_format.canonical_digest(made),
         "members": [list(m) for m in planned["members"]],
         "n_members_forced": planned["reasons"],
         "leaves_verified": verify_leaves,

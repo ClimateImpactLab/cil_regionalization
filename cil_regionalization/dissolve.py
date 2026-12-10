@@ -25,7 +25,11 @@ import geopandas as gpd
 import pandas as pd
 import shapely
 
-from cil_regionalization.manifest import collect_package_versions, hash_file
+from cil_regionalization.manifest import (
+    TARGETS_MANIFEST_VERSION,
+    collect_package_versions,
+    hash_file,
+)
 
 
 def _planar_area(geometry: gpd.GeoSeries) -> pd.Series:
@@ -206,7 +210,8 @@ def prepare_target_layers(
 
     Returns the provenance manifest, also written to
     ``<out_dir>/targets.manifest.json``, with the source identity and
-    checksum, per-level counts and area accounting, the version label to
+    checksum, each level's file with its size and checksum, per-level
+    counts and area accounting, the version label to
     use as ``regions.version`` in weight configs, and package versions.
     Raises if only one of ``repair`` and ``repair_record`` is given, if
     the source has no CRS, if ``repair`` changes the number of features,
@@ -263,6 +268,7 @@ def prepare_target_layers(
         gdf = gdf.loc[keep].reset_index(drop=True)
 
     manifest: dict = {
+        "manifest_version": TARGETS_MANIFEST_VERSION,
         "source": str(source_path),
         "source_sha256": hash_file(source_path),
         "source_crs": str(gdf.crs),
@@ -290,6 +296,8 @@ def prepare_target_layers(
         layer.to_parquet(path, index=False)
         manifest["levels"][spec.name] = {
             "path": str(path),
+            "size": path.stat().st_size,
+            "sha256": hash_file(path),
             "key_columns": list(spec.key_columns),
             "name_columns": list(spec.name_columns),
             **asdict(report),

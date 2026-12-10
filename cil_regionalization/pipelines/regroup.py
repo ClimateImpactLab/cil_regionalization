@@ -26,7 +26,11 @@ from pydantic import Field, model_validator
 from cil_regionalization import leaves as leaf_format
 from cil_regionalization.apply import NO_WEIGHT, ZERO_DENOMINATOR
 from cil_regionalization.config import _Strict
-from cil_regionalization.manifest import collect_package_versions
+from cil_regionalization.manifest import (
+    STATISTICS_MANIFEST_VERSION,
+    collect_package_versions,
+    file_record,
+)
 from cil_regionalization.model_weights import read_model_weights
 from cil_regionalization.pipelines.combine import (
     _LEAVES_KEYS,
@@ -49,6 +53,7 @@ from cil_regionalization.pipelines.montecarlo import (
     _read_toml,
     _refuse_short_window,
     _resolved,
+    _statistics_identity,
     _target_coverage,
     _verify_leaves,
     _windows,
@@ -428,6 +433,9 @@ def _coverage(planned: dict, zero: list) -> tuple[dict, list[dict]]:
             MEMBER_LEFT_OUT: group_ids(planned["every_gone"]),
             **({ZERO_DENOMINATOR: []} if ZERO_DENOMINATOR in reasons else {}),
         },
+        # the groups this regroup measured by their weights, none
+        # without a basis
+        "measured_by_weights": planned["measured_by_weights"] or [],
     }
     members = [
         {
@@ -461,6 +469,7 @@ def _record(cfg: RegroupPipelineConfig, planned: dict) -> dict:
         "leaves_manifest": str(planned["path"]),
         "leaves_manifest_sha256": planned["sha256"],
         "aggregation_digest": document["aggregation_digest"],
+        "aggregation": document["aggregation"],
         "kind": planned["kind"],
         "value_col": document["aggregation"]["value_col"],
         "stem": document["stem"],
@@ -549,9 +558,17 @@ def run_regroup(
     manifest_path = out / f"{cfg.output.stem}.manifest.json"
     _write_parquet(stats, stats_path)
     model_weights = planned["model_weights"]
+    record = _record(cfg, planned)
+    made = _statistics_identity(
+        {"regroup_digest": record["digest"]}, cfg.stats, model_weights, None
+    )
     manifest = {
+        "manifest_version": STATISTICS_MANIFEST_VERSION,
         "stage": "regroup",
-        "regroup": _record(cfg, planned),
+        "statistics": file_record(stats_path, out),
+        "regroup": record,
+        "statistics_identity": made,
+        "statistics_digest": leaf_format.canonical_digest(made),
         "leaves_verified": verify_leaves,
         "reduce": report,
         "sample_dims": cfg.stats.sample_dims,

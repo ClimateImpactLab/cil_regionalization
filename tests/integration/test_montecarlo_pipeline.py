@@ -2284,6 +2284,7 @@ class TestLeafFiles:
             "format_version",
             "group_col",
             "leaves",
+            "manifest_version",
             "package_versions",
             "paths",
             "profiles",
@@ -3151,12 +3152,14 @@ class TestTargetCoverage:
                 "no weight": {"count": 0, "ids": []},
                 "no data": {"count": 0, "ids": []},
             },
+            "measured_by_weights": {"count": 0, "ids": []},
             "partial": {"count": 1, "smallest": share, "targets": [["T1", share]]},
         }
         leaves = _leaves_manifest(out)
         assert leaves["target_coverage"] == {
             "basis": "area_raw",
             "left_out": {"no weight": [], "no data": []},
+            "measured_by_weights": [],
         }
         by_leaf = {tuple(e["leaf"]): e["target_coverage"] for e in leaves["leaves"]}
         assert by_leaf["k0", "z1"] == {
