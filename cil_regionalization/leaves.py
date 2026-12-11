@@ -43,7 +43,8 @@ FORMAT_VERSION = 5
 # change to the manifest alone rewrites no leaf file.
 # 1: the targets measured by their weights under "target_coverage", and
 # the size and sha256 of each leaf a refused run aggregated
-MANIFEST_VERSION = 1
+# 2: under "units", as the statistics manifest of version 2 holds them
+MANIFEST_VERSION = 2
 # the versions a reader takes. Nothing read a version 4 record's list,
 # so a version 4 leaf is read as it is.
 READ_FORMATS = (4, 5)

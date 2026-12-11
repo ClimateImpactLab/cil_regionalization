@@ -1487,7 +1487,9 @@ combination of them, each at ``root/<v1>/.../<vN>/filename``.
 ``exclude`` takes cells out of those combinations. A cell has one
 value for each level, and ``"*"`` stands for every value of its
 level. ``subtract_filename`` names a sibling file whose values are
-taken off the leaf's, row for row. A declared leaf that is not on
+taken off the leaf's, row for row. Two NetCDF files have to state
+one unit of the value, and the run is refused at a leaf whose files
+state two, or one and none. A declared leaf that is not on
 disk fails the run before any work. A reduce may take fewer leaves
 than were aggregated, with a narrower ``expect`` or a longer
 ``exclude``, and its statistics then hold ``n_members`` whatever the
@@ -1733,7 +1735,8 @@ leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
 
 A store run is refused at a leaf whose value, or whose subtracted
-variable, is NaN in every cell. The leaves manifest then stays
+variable, is NaN in every cell, and a file run at a leaf whose two
+NetCDF files state different units. The leaves manifest then stays
 incomplete and records the refusal and each leaf's outcome,
 aggregated, refused, failed or not read. Under stage ``all`` the
 statistics manifest is written as well, with the refusal and no
@@ -1748,8 +1751,10 @@ is written, the statistics manifest names it by path and hash and
 keeps of each leaf only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
-under ``leaves``. Leaves are written in format version 5 and
-version 4 is read as well.
+under ``leaves``. A run that subtracts NetCDF files lists in
+both manifests, under ``units``, the units its leaves state, and a
+run that compares no units writes no such key. Leaves are written
+in format version 5 and version 4 is read as well.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2103,7 +2108,8 @@ leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
 
 A store run is refused at a leaf whose value, or whose subtracted
-variable, is NaN in every cell. The leaves manifest then stays
+variable, is NaN in every cell, and a file run at a leaf whose two
+NetCDF files state different units. The leaves manifest then stays
 incomplete and records the refusal and each leaf's outcome,
 aggregated, refused, failed or not read. Under stage ``all`` the
 statistics manifest is written as well, with the refusal and no
@@ -2118,8 +2124,10 @@ is written, the statistics manifest names it by path and hash and
 keeps of each leaf only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
-under ``leaves``. Leaves are written in format version 5 and
-version 4 is read as well.
+under ``leaves``. A run that subtracts NetCDF files lists in
+both manifests, under ``units``, the units its leaves state, and a
+run that compares no units writes no such key. Leaves are written
+in format version 5 and version 4 is read as well.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2386,7 +2394,8 @@ leaf another stem's manifest lists is refused, and ``write_reduced``
 is refused under stage ``reduce``.
 
 A store run is refused at a leaf whose value, or whose subtracted
-variable, is NaN in every cell. The leaves manifest then stays
+variable, is NaN in every cell, and a file run at a leaf whose two
+NetCDF files state different units. The leaves manifest then stays
 incomplete and records the refusal and each leaf's outcome,
 aggregated, refused, failed or not read. Under stage ``all`` the
 statistics manifest is written as well, with the refusal and no
@@ -2401,8 +2410,10 @@ is written, the statistics manifest names it by path and hash and
 keeps of each leaf only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
-under ``leaves``. Leaves are written in format version 5 and
-version 4 is read as well.
+under ``leaves``. A run that subtracts NetCDF files lists in
+both manifests, under ``units``, the units its leaves state, and a
+run that compares no units writes no such key. Leaves are written
+in format version 5 and version 4 is read as well.
 
 | key | type | default |
 | --- | --- | --- |

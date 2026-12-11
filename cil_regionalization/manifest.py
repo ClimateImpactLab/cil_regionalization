@@ -37,7 +37,11 @@ from cil_regionalization.schema import OutputSchema
 # size and sha256, every other file it names in the same form, the
 # targets measured by their weights under "target_coverage", and what
 # made the statistics under "statistics_identity" with its hash
-STATISTICS_MANIFEST_VERSION = 1
+# 2: under "units", the units a file run's leaves state, where the run
+# subtracts NetCDF files and so compares them. A run that compares no
+# units writes no key, so from version 2 an absent key means nothing was
+# compared, and below it that nothing was recorded.
+STATISTICS_MANIFEST_VERSION = 2
 # The weights manifest.
 # 1: a gs:// write records each file's sha256 under "outputs", as a local
 # write does

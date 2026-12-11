@@ -219,7 +219,9 @@ class TreeConfig(_Strict):
     ``exclude`` takes cells out of those combinations. A cell has one
     value for each level, and ``"*"`` stands for every value of its
     level. ``subtract_filename`` names a sibling file whose values are
-    taken off the leaf's, row for row. A declared leaf that is not on
+    taken off the leaf's, row for row. Two NetCDF files have to state
+    one unit of the value, and the run is refused at a leaf whose files
+    state two, or one and none. A declared leaf that is not on
     disk fails the run before any work. A reduce may take fewer leaves
     than were aggregated, with a narrower ``expect`` or a longer
     ``exclude``, and its statistics then hold ``n_members`` whatever the
@@ -860,7 +862,8 @@ class PipelineOutputConfig(_Strict):
     is refused under stage ``reduce``.
 
     A store run is refused at a leaf whose value, or whose subtracted
-    variable, is NaN in every cell. The leaves manifest then stays
+    variable, is NaN in every cell, and a file run at a leaf whose two
+    NetCDF files state different units. The leaves manifest then stays
     incomplete and records the refusal and each leaf's outcome,
     aggregated, refused, failed or not read. Under stage ``all`` the
     statistics manifest is written as well, with the refusal and no
@@ -875,8 +878,10 @@ class PipelineOutputConfig(_Strict):
     keeps of each leaf only what its own run knows, the rows its window
     means came to and the peak memory of its worker, under
     ``leaf_runs``. A run that writes no leaves keeps each leaf's record
-    under ``leaves``. Leaves are written in format version 5 and
-    version 4 is read as well."""
+    under ``leaves``. A run that subtracts NetCDF files lists in
+    both manifests, under ``units``, the units its leaves state, and a
+    run that compares no units writes no such key. Leaves are written
+    in format version 5 and version 4 is read as well."""
 
     dir: str = Field(min_length=1)
     write_leaves: bool = False
@@ -1799,11 +1804,12 @@ def run_pipeline(
             f"were written."
         )
     _say_once(outcomes)
+    units = _units_stated(outcomes)
 
     files = {tuple(o["leaf"]): o.pop("leaf_file") for o in outcomes}
     common = _split_targets(outcomes)
     if leaves_document is not None:
-        _finish_leaves(plan, leaves_document, outcomes, files, common)
+        _finish_leaves(plan, leaves_document, outcomes, files, common, units)
         if not by_blocks:
             # the second pass prints it
             print(_unlisted_report(plan.leaves_manifest_path.parent), flush=True)
@@ -1976,6 +1982,7 @@ def run_pipeline(
             cfg, model_weights, [o["leaf"] for o in outcomes]
         ),
         "subtract_filename": cfg.tree.subtract_filename,
+        **({"units": units} if units is not None else {}),
         **_store_record(cfg, [store.record for store in plan.stores]),
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": aggregate_threads,
@@ -2128,6 +2135,23 @@ def _say_once(outcomes: list[dict]) -> None:
                 len(rest),
                 listed_in,
             )
+
+
+def _units_stated(outcomes: list[dict]) -> Optional[dict]:
+    """The distinct units the leaves state, by variable, sorted with None
+    last, taken off the outcomes, or None where no leaf compared units.
+    A leaf's two files state one unit or the run is refused, so each
+    leaf adds one, and more than one means leaves in different units."""
+    stated: dict[str, set] = {}
+    for outcome in outcomes:
+        for variable, unit in (outcome.pop("units", None) or {}).items():
+            stated.setdefault(variable, set()).add(unit)
+    if not stated:
+        return None
+    return {
+        variable: sorted(units, key=lambda u: (u is None, u or ""))
+        for variable, units in stated.items()
+    }
 
 
 def _split_targets(outcomes: list[dict]) -> Optional[dict]:
@@ -2773,10 +2797,12 @@ def _finish_leaves(
     outcomes: list[dict],
     files: dict,
     common: Optional[dict],
+    units: Optional[dict] = None,
 ) -> None:
     """Write the leaves manifest again, complete, with the accounting
     of every leaf in plan order. ``common`` is what `_split_targets`
-    found every leaf shares, and ``outcomes`` hold what each adds."""
+    found every leaf shares, ``outcomes`` hold what each adds, and
+    ``units`` are those `_units_stated` found, written where not None."""
     by_leaf = {tuple(o["leaf"]): o for o in outcomes}
     schema = files[plan.leaves[0].values]["schema"]
     profiles: list[dict] = []
@@ -2826,6 +2852,7 @@ def _finish_leaves(
             **document,
             "complete": True,
             "target_coverage": common,
+            **({"units": units} if units is not None else {}),
             "leaves": entries,
             "schema": schema,
             "rows_per_group": rows_per_group.tolist(),
@@ -2920,10 +2947,23 @@ def _refused_run(
 
 
 def _refusal_said(record: dict) -> str:
-    """Why the run was refused at a leaf, from its ``refused`` record, the
-    cell of tree.exclude that leaves the leaf out, and how a cell with
-    "*" leaves out the whole member. It says nothing of the member's
-    other leaves, which the run has not read."""
+    """Why the run was refused at a leaf, from its ``refused`` record, and
+    what to do. For a member with no values that is the cell of
+    tree.exclude that leaves the leaf out, and how a cell with "*" leaves
+    out the whole member. It says nothing of the member's other leaves,
+    which the run has not read. For two files in two units it is to state
+    one, since leaving out values that may be right is no remedy for a
+    unit written two ways."""
+    if record["refusal"] == 34:
+        stated = (record["units"], record["subtract_units"])
+        said = ["no unit" if u is None else repr(u) for u in stated]
+        return (
+            f"leaf {'/'.join(record['leaf'])}: {record['variable']} is in "
+            f"{said[0]} in {record['file']} and in {said[1]} in "
+            f"{record['subtract_file']}. A difference needs one unit, and no "
+            f"setting can treat two units as the same. Run it again once both "
+            f"files state the same units."
+        )
     years = f"{record['years']:,} year{'' if record['years'] == 1 else 's'}"
     where = (
         f"{record['variable']} in {record['store']} is NaN in all "
@@ -2984,11 +3024,20 @@ def _load_leaves_document(path: Path) -> tuple[dict, str]:
     raw = path.read_bytes()
     document = json.loads(raw)
     if not document.get("complete") and document.get("refused") is not None:
+        record = document["refused"]
+        again = (
+            # the record is printed as written, and only the aggregate
+            # writes it again, so a reduce run again meets the same one
+            " The leaves manifest is written only by the aggregate. Once both "
+            "files state the same units, aggregate the run again and then "
+            "reduce it."
+            if record["refusal"] == 34
+            else " Aggregate again once the config leaves the member out."
+        )
         raise ValueError(
             f"the leaves manifest {path} records a run refused at a leaf. "
-            f"{_refusal_said(document['refused'])} Its leaves are not all "
-            f"there, so they are not reduced. Aggregate again once the config "
-            f"leaves the member out."
+            f"{_refusal_said(record)} Its leaves are not all there, so they "
+            f"are not reduced.{again}"
         )
     if not document.get("complete"):
         raise ValueError(
@@ -3589,6 +3638,7 @@ def _run_reduce(
             cfg, model_weights, [entry["leaf"] for entry in entries]
         ),
         "subtract_filename": cfg.tree.subtract_filename,
+        **({"units": document["units"]} if "units" in document else {}),
         **_store_record(cfg, document.get("stores")),
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": document.get("aggregate_threads"),
@@ -3839,10 +3889,11 @@ def _read_leaf(
     Raises for a NetCDF leaf if the artifact keys its sources by more
     than one column, and for a file that holds statistics, since a
     difference, an aggregation or a window mean has to be taken of
-    draws."""
-    frame = _read_leaf_file(path, data_cfg, artifact, joined, labels, time_col)
+    draws. Gives back the frame, and the units each NetCDF variable
+    states, or None for a format that states none."""
+    frame, units = _read_leaf_file(path, data_cfg, artifact, joined, labels, time_col)
     refuse_statistics(frame, source=str(path))
-    return frame
+    return frame, units
 
 
 def _read_leaf_file(
@@ -3852,15 +3903,15 @@ def _read_leaf_file(
     joined: frozenset[str] = frozenset(),
     labels: Optional[dict] = None,
     time_col: Optional[str] = None,
-) -> pd.DataFrame:
-    """The rows of the file at ``path``, as `_read_leaf` gives them
-    before it looks for statistics."""
+) -> tuple[pd.DataFrame, Optional[dict]]:
+    """The rows of the file at ``path`` and the units its variables
+    state, as `_read_leaf` gives them before it looks for statistics."""
     if data_cfg.format == "parquet":
-        return pd.read_parquet(path)
+        return pd.read_parquet(path), None
     if data_cfg.format == "csv":
-        return pd.read_csv(path)
+        return pd.read_csv(path), None
     # netcdf: lazy import so the extra stays optional for parquet users.
-    from cil_regionalization.netcdf_io import read_netcdf_leaf
+    from cil_regionalization.netcdf_io import _read_netcdf_leaf
 
     if artifact is not None:
         source_keys = list(artifact.schema.source_units.key_columns)
@@ -3876,7 +3927,7 @@ def _read_leaf_file(
     variables = [data_cfg.value_col]
     if data_cfg.denominator_col is not None and data_cfg.denominator_col not in joined:
         variables.append(data_cfg.denominator_col)
-    return read_netcdf_leaf(
+    return _read_netcdf_leaf(
         path,
         variables=variables,
         region_dim=data_cfg.region_dim,
@@ -3902,17 +3953,36 @@ def _subtract_leaf(
     prepare: Optional[Callable[[pd.DataFrame], pd.DataFrame]] = None,
     labels: Optional[dict] = None,
     time_col: Optional[str] = None,
+    units: Optional[dict] = None,
+    leaf_path: Optional[Path] = None,
 ) -> pd.DataFrame:
     """``frame`` with the values of the file at ``path`` taken off, row
     for row, in a float64 value column. ``prepare`` takes the file
     through what the leaf went through before the difference. In the
     projection trees this is the scenario file minus its histclim
-    sibling, before any weighting. Raises if the two files differ in
+    sibling, before any weighting. ``units`` are those the leaf's own
+    file at ``leaf_path`` states, and the run is refused at the leaf,
+    by `_Refused`, where this file states another unit of the value,
+    none against one included. Raises if the two files differ in
     columns, if a key repeats in either, or if a row of either has no
     match in the other. They are one projection under two climates, so
     a row in one alone means the other is incomplete.
     """
-    other = _read_leaf(path, data_cfg, artifact, joined, labels, time_col)
+    other, other_units = _read_leaf(path, data_cfg, artifact, joined, labels, time_col)
+    value = data_cfg.value_col
+    if units is not None and other_units is not None:
+        if units[value] != other_units[value]:
+            raise _Refused(
+                {
+                    "leaf": list((labels or {}).values()),
+                    "refusal": 34,
+                    "variable": value,
+                    "file": str(leaf_path),
+                    "units": units[value],
+                    "subtract_file": str(path),
+                    "subtract_units": other_units[value],
+                }
+            )
     if prepare is not None:
         other = prepare(other)
     return _subtract_frames(frame, other, data_cfg, f"subtract file {path}")
@@ -4025,17 +4095,18 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                 _add_counts(bounded, took)
             return frame.drop(columns=[t.config.name for t in file_joins])
 
+        units = None
         if operands is not None:
             frame = _store_leaf(
                 *operands(), data_cfg, at_file, leaf.values, stats_cfg.time_col
             )
         else:
-            frame = at_file(
-                _read_leaf(
-                    leaf.path, data_cfg, artifact, joined, labels, stats_cfg.time_col
-                ),
-                leaf.path,
+            frame, units = _read_leaf(
+                leaf.path, data_cfg, artifact, joined, labels, stats_cfg.time_col
             )
+            frame = at_file(frame, leaf.path)
+        # the units the leaf's two files both state, where they were compared
+        compared = None
         if leaf.subtract_path is not None:
             frame = _subtract_leaf(
                 frame,
@@ -4046,7 +4117,11 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                 prepare=lambda other: at_file(other, leaf.subtract_path),
                 labels=labels,
                 time_col=stats_cfg.time_col,
+                units=units,
+                leaf_path=leaf.path,
             )
+            if units is not None:
+                compared = {data_cfg.value_col: units[data_cfg.value_col]}
         for name in labels:
             if name in frame.columns:
                 raise ValueError(
@@ -4183,6 +4258,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                 "said": said,
                 **({"join_missing": join_missing} if join_missing is not None else {}),
                 **({"bounded": cells_bounded} if cells_bounded is not None else {}),
+                **({"units": compared} if compared is not None else {}),
                 "mass_balance_rel_error": rel_error,
                 "output": str(leaf.output_path),
                 **({"output_file": output_file} if output_file is not None else {}),
@@ -4245,6 +4321,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
             "said": said,
             **({"join_missing": join_missing} if join_missing is not None else {}),
             **({"bounded": cells_bounded} if cells_bounded is not None else {}),
+            **({"units": compared} if compared is not None else {}),
             "mass_balance_rel_error": rel_error,
             "output": str(leaf.output_path) if leaf.output_path else None,
             **({"output_file": output_file} if output_file is not None else {}),
