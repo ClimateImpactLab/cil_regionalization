@@ -117,7 +117,12 @@ The artifact written as ``{stem}.parquet`` and
 ``{stem}.manifest.json`` in ``output_dir``, a local directory or a
 ``gs://`` prefix. The schema is rebuilt from the column roles the
 manifest records. Raises if the manifest does not record them, as
-a manifest from an older version of the package does not.
+a manifest from an older version of the package does not. Raises
+too, before the table is read, unless the table hashes to the
+sha256 the manifest records under its own name, ``{stem}.parquet``.
+A build writes the table and then the manifest, each in place, so
+one that stops between the two leaves a table beside a manifest
+that describes another.
 
 #### `WeightsArtifact.from_table`
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `WeightsArtifact.load` refuses a weights table whose sha256 is not the one its manifest records.
 - A reduce refuses a leaf file whose footer names a different leaf.
 - Every manifest says its version under `manifest_version` and names each file it describes by its size and sha256, a weights write to gs:// as a local one does, and a statistics manifest says what made its leaves under `aggregation`, what made its statistics under `statistics_identity` with one hash `statistics_digest`, and which targets were measured by their weights.
   A reader of `reduced`, or of a leaf's `output` in a run without weights, finds the file under `file`, relative to the manifest's folder, and a combine refuses leaves written before this, which have to be aggregated again.

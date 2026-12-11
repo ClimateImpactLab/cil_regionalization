@@ -28,6 +28,7 @@ from tests.integration.test_montecarlo_pipeline import (
 from tests.integration.test_weight_share_statistics import (
     TestSharePerStatistic as _Shares,
 )
+from tests.integration.weights_tables import write_table
 
 
 @pytest.fixture
@@ -288,7 +289,7 @@ def _without_basis(weights_dir: Path, target: str) -> None:
     path = weights_dir / "weights.parquet"
     frame = pd.read_parquet(path)
     frame.loc[frame["target_id"] == target, "area_raw"] = 0.0
-    frame.to_parquet(path, index=False)
+    write_table(weights_dir, frame)
 
 
 class TestTargetsMeasuredByTheirWeights:

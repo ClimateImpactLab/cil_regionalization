@@ -32,6 +32,7 @@ from tests.integration.test_montecarlo_pipeline import (
     _pipeline_cfg,
     _weights_artifact,
 )
+from tests.integration.weights_tables import write_table
 
 YEARS = [2050, 2051, 2080, 2081]
 
@@ -145,7 +146,7 @@ def _artifact_copy(weights: Path, out: Path, *, zero=None, normalization=None):
         u2 = frame["unit_id"] == "u2"
         frame.loc[mine, ["areawt", "area_raw"]] = 0.0
         frame.loc[u2 & ~mine, "areawt"] = 1.0
-        frame.to_parquet(path, index=False)
+        write_table(out, frame)
     if normalization is not None:
         path = out / "weights.manifest.json"
         manifest = json.loads(path.read_text())
@@ -521,7 +522,7 @@ class TestTheRecord:
         path = weights_dir / "weights.parquet"
         frame = pd.read_parquet(path)
         frame.loc[frame["target_id"] == "T2", "area_raw"] = 0.0
-        frame.to_parquet(path, index=False)
+        write_table(weights_dir, frame)
         a = _leaves(tmp_path, "a", weights_dir)
         b = _leaves(tmp_path, "b", weights_dir, scale=3.0, offset=5.0)
         _combine(_combine_raw(tmp_path, [("a", a), ("b", b)], op="difference"))
