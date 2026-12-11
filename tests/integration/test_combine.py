@@ -28,6 +28,7 @@ from cil_regionalization.pipelines.montecarlo import (
 )
 from tests.integration.test_montecarlo_pipeline import (
     _LEVELS,
+    _exchange_entries,
     _pipeline_cfg,
     _weights_artifact,
 )
@@ -419,6 +420,16 @@ class TestRefusals:
         stats = tmp_path / "b" / "b.manifest.json"
         with pytest.raises(ValueError, match=r"is not a leaves manifest"):
             _combine(_combine_raw(tmp_path, [("a", a), ("b", stats)]))
+
+    def test_a_leaf_file_written_for_another_leaf_is_refused(
+        self, weights_dir, tmp_path
+    ):
+        """Two entries of one run name each other's files. It went red
+        with a combination taking a file as the leaf its entry names."""
+        a, b = self._two(tmp_path, weights_dir)
+        _exchange_entries(b, 0, 1)
+        with pytest.raises(ValueError, match=r"its footer says it was written for"):
+            _combine(_combine_raw(tmp_path, [("a", a), ("b", b)]))
 
     def test_an_incomplete_leaves_manifest_is_refused(self, weights_dir, tmp_path):
         a, b = self._two(tmp_path, weights_dir)

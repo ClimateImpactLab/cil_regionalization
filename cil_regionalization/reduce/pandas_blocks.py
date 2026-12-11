@@ -1144,7 +1144,11 @@ def _combined_member(
             Path(run.root) / part.file,
             first,
             stop,
-            expect={**run.footer, "rows": part.rows},
+            expect={
+                **run.footer,
+                "rows": part.rows,
+                "levels": dict(zip(request.level_names, leaf.levels)),
+            },
             columns=read,
         )
         failed_opens += failed
@@ -1254,7 +1258,11 @@ def _pool_block(block: tuple[int, int]) -> dict:
                 root / leaf.file,
                 first,
                 stop,
-                expect={**request.footer, "rows": leaf.rows},
+                expect={
+                    **request.footer,
+                    "rows": leaf.rows,
+                    "levels": dict(zip(request.level_names, leaf.levels)),
+                },
                 columns=read,
             )
             failed_opens += failed

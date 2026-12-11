@@ -644,6 +644,7 @@ class TestReadGroups:
             "n_targets": 5,
             "target_digest": _targets().digest,
             "aggregation_digest": "abc",
+            "levels": {"kumquat": "k0", "zeppelin": "z1"},
             "rows": rows,
             **changed,
         }
@@ -653,7 +654,10 @@ class TestReadGroups:
         path, _ = _write(
             _leaf() if frame is None else frame,
             tmp_path,
-            identity={"aggregation_digest": "abc"},
+            identity={
+                "aggregation_digest": "abc",
+                "levels": {"kumquat": "k0", "zeppelin": "z1"},
+            },
         )
         return path
 
@@ -687,6 +691,56 @@ class TestReadGroups:
             leaves.read_groups(
                 self._file(tmp_path), 0, 1, expect=self._expect(**changed)
             )
+
+    def test_a_file_written_for_another_leaf_is_refused(self, tmp_path):
+        """Its footer names its leaf by level, and the manifest's entry
+        names another. It went red with the levels left out of the
+        check."""
+        expect = self._expect(levels={"kumquat": "k0", "zeppelin": "z2"})
+        path = tmp_path / "k0" / "leaf.aggregated.parquet"
+        with pytest.raises(ValueError) as refused:
+            leaves.read_groups(self._file(tmp_path), 0, 1, expect=expect)
+        assert str(refused.value) == (
+            f"leaf {path}: its footer says it was written for kumquat 'k0' and "
+            f"zeppelin 'z1', and the leaves manifest lists it for kumquat 'k0' and "
+            f"zeppelin 'z2'. No setting reduces a file as a leaf its footer does "
+            f"not name. Aggregate the run again to write its leaf files."
+        )
+
+    @pytest.mark.parametrize(
+        "held, said",
+        [
+            (
+                {"kumquat": "k0", "zep": "z1"},
+                "says it was written for kumquat 'k0' and zep 'z1'",
+            ),
+            (None, "names no leaf"),
+            ({}, "names no leaf"),
+        ],
+        ids=["other_keys", "no_levels", "empty_levels"],
+    )
+    def test_a_footer_is_said_by_what_it_holds(self, tmp_path, held, said):
+        """By its own keys, and plainly where it holds none. It went red
+        with the footer's leaf built from the manifest's level names, as
+        None/None."""
+        identity = {"aggregation_digest": "abc"}
+        if held is not None:
+            identity["levels"] = held
+        path, _ = _write(_leaf(), tmp_path, identity=identity)
+        with pytest.raises(ValueError) as refused:
+            leaves.read_groups(path, 0, 1, expect=self._expect())
+        assert f"leaf {path}: its footer {said}, and the leaves manifest lists it " in (
+            str(refused.value)
+        )
+
+    def test_a_level_that_is_not_text_is_said_and_not_a_type_error(self, tmp_path):
+        """Both sides are written the same way. It went red with a
+        TypeError raised while the refusal was built."""
+        expect = self._expect(levels={"kumquat": "k0", "zeppelin": 1})
+        with pytest.raises(
+            ValueError, match=r"lists it for kumquat 'k0' and zeppelin 1\."
+        ):
+            leaves.read_groups(self._file(tmp_path), 0, 1, expect=expect)
 
     def test_a_file_with_other_rows_than_the_manifest_is_refused(self, tmp_path):
         with pytest.raises(ValueError, match="has 15 rows and the leaves manifest"):

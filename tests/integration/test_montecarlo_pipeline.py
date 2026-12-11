@@ -2183,6 +2183,17 @@ def _leaves_manifest(out: Path, stem: str = "statistics") -> dict:
     return json.loads((out / "leaves" / f"{stem}.leaves.manifest.json").read_text())
 
 
+def _exchange_entries(path: Path, first: int, second: int) -> None:
+    """Give two entries of the leaves manifest at ``path`` each other's
+    file, with everything the manifest says of it, so each entry's size,
+    rows and sha256 are those of the file it now names."""
+    document = json.loads(path.read_text())
+    a, b = document["leaves"][first], document["leaves"][second]
+    for key in set(a) - {"leaf"}:
+        a[key], b[key] = b[key], a[key]
+    path.write_text(json.dumps(document))
+
+
 def _poison(tree: Path) -> pd.DataFrame:
     """Give one leaf a unit the weights do not know, so it fails, and
     return what it held."""
@@ -3999,6 +4010,27 @@ class TestReduce:
         path.write_text(json.dumps({**document, "aggregation_digest": "0" * 64}))
         with pytest.raises(ValueError, match="its footer has aggregation_digest"):
             self._reduce(raw)
+        assert not (out / "again.parquet").exists()
+
+    def test_a_leaf_file_written_for_another_leaf_is_refused(
+        self, weights_dir, tmp_path
+    ):
+        """Two entries name each other's files, so the size, the rows and
+        the sha256 of each agree with the file it names, verified or
+        not. Only the footer says which leaf a file holds. It went red
+        with the reduce taking a file as the leaf its entry names."""
+        raw, _, out = self._aggregated(weights_dir, tmp_path)
+        _exchange_entries(out / "leaves" / "statistics.leaves.manifest.json", 0, 1)
+        held = out / "leaves" / "k0" / "z1" / "damages.aggregated.parquet"
+        said = (
+            f"leaf {held}: its footer says it was written for kumquat 'k0' and "
+            f"zeppelin 'z1', and the leaves manifest lists it for kumquat 'k0' and "
+            f"zeppelin 'z0'. No setting reduces a file as a leaf its footer does "
+            f"not name. Aggregate the run again to write its leaf files."
+        )
+        for verify_leaves in (False, True):
+            with pytest.raises(ValueError, match=re.escape(said)):
+                self._reduce(raw, verify_leaves=verify_leaves)
         assert not (out / "again.parquet").exists()
 
     def test_a_leaf_changed_in_place_passes_unless_the_leaves_are_verified(

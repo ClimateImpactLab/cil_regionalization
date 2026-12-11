@@ -570,6 +570,34 @@ _FOOTER_CHECKED = (
 )
 
 
+def _another_leaf(path, footer: dict, levels: dict) -> str | None:
+    """Why the leaf file at ``path``, whose footer is ``footer``, is not
+    the leaf ``levels`` names, or None if it is. The footer is said by
+    what it holds, by its own level names, and as naming no leaf where
+    it holds none."""
+    held = footer.get("levels")
+    if held == levels:
+        return None
+    if not held:
+        footer_said = "names no leaf"
+    elif isinstance(held, dict):
+        footer_said = f"says it was written for {_leaf_said(held)}"
+    else:
+        footer_said = f"holds {held!r} under levels"
+    return (
+        f"leaf {path}: its footer {footer_said}, and the leaves manifest lists "
+        f"it for {_leaf_said(levels)}. No setting reduces a file as a leaf its "
+        f"footer does not name. Aggregate the run again to write its leaf files."
+    )
+
+
+def _leaf_said(levels: dict) -> str:
+    """A leaf's levels in words, each level by its name and its value as
+    written, so a value that is not text is shown as it is."""
+    said = [f"{level} {value!r}" for level, value in levels.items()]
+    return ", ".join(said[:-1]) + f" and {said[-1]}" if len(said) > 1 else said[0]
+
+
 def read_groups(
     path: str | Path,
     first: int,
@@ -584,11 +612,14 @@ def read_groups(
     of opens that failed before the one that worked.
 
     The file is checked against ``expect`` before anything is read. The
-    footer has to agree with it on the layout and the two digests, the
-    file has to have the groups and the rows it says, and the ordinals of
-    each group read have to lie in that group's range. An `OSError` is
-    tried again, up to ``attempts`` opens in all. A file that is wrong is
-    not tried again.
+    footer has to agree with it on the layout, the two digests and the
+    leaf, given under "levels" as each level's value, the file has to
+    have the groups and the rows it says, and the ordinals of each group
+    read have to lie in that group's range. The footer is the only part
+    of a file that says which leaf it holds, since a manifest whose
+    entries name each other's files gives each its own size, rows and
+    sha256. An `OSError` is tried again, up to ``attempts`` opens in
+    all. A file that is wrong is not tried again.
     """
     failed = 0
     while True:
@@ -617,6 +648,9 @@ def _read_groups(path, first, stop, expect, columns) -> pa.Table:
                 f"leaf {path}: its footer has {key} = {footer.get(key)!r} "
                 f"and the leaves manifest has {expect[key]!r}"
             )
+    refused = _another_leaf(path, footer, expect["levels"])
+    if refused is not None:
+        raise ValueError(refused)
     per_group = expect["targets_per_group"]
     n_groups = -(-expect["n_targets"] // per_group)
     if metadata.num_row_groups != n_groups:
