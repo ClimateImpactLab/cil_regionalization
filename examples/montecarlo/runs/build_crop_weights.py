@@ -13,7 +13,10 @@ map whole). Regions with zero area for a crop get a NaN weight and a
 ``nan`` method marker: the coverage machinery classifies them as
 zero-weight sources, the run declares ``on_zero_weight = "skip"``, and
 targets with no cropland for the crop come out absent rather than
-zero. Each crop therefore has its own set of covered units.
+zero. Each crop therefore has its own set of covered units. Each
+manifest records the sha256 of its table under ``outputs``, as a build
+of the library does, since `WeightsArtifact.load` refuses a table its
+manifest does not hash.
 
 Run once from anywhere that sees the repos; the inputs are small.
 """
@@ -26,6 +29,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from cil_regionalization.manifest import hash_file
+
 
 def _cil(path: str) -> Path:
     """A /project/cil path, refused if it is not there."""
@@ -35,11 +40,11 @@ def _cil(path: str) -> Path:
     raise FileNotFoundError(path)
 
 
-WEIGHTS = _cil(
+WEIGHTS = (
     "/project/cil/home_dirs/scadavidsanchez/repos/"
     "climate-and-damages-aggregations/data/weights"
 )
-CSV = _cil(
+CSV = (
     "/project/cil/gcp/estimation/agriculture/Data/1_raw/3_cropped_area/"
     "agglomerated-world-new-hierid-crop-weights.csv"
 )
@@ -47,8 +52,10 @@ CROPS = ["cassava", "corn", "rice", "sorghum", "soy", "wheat"]
 ADMS = ["adm1", "adm2"]
 
 
-def build(adm: str, areas: pd.DataFrame, csv_sha: str) -> None:
-    base_dir = WEIGHTS / f"ir_{adm}_full"
+def build(
+    adm: str, areas: pd.DataFrame, csv_sha: str, weights: Path, csv: Path
+) -> None:
+    base_dir = weights / f"ir_{adm}_full"
     frame = pd.read_parquet(base_dir / "weights.parquet")
     base_manifest = json.loads((base_dir / "weights.manifest.json").read_text())
     id_fields = base_manifest["id_fields"]
@@ -57,7 +64,7 @@ def build(adm: str, areas: pd.DataFrame, csv_sha: str) -> None:
     missing = merged["hierid"][merged[CROPS[0]].isna()].unique()
     if len(missing):
         raise ValueError(
-            f"{len(missing)} source units have no row in {CSV}: {sorted(missing)[:10]}"
+            f"{len(missing)} source units have no row in {csv}: {sorted(missing)[:10]}"
         )
 
     for crop in CROPS:
@@ -77,10 +84,11 @@ def build(adm: str, areas: pd.DataFrame, csv_sha: str) -> None:
         out["croparea_method"] = "native"
         out.loc[zero, "croparea_method"] = "nan"
 
-        target = WEIGHTS / f"ir_{adm}_croparea_{crop}"
+        target = weights / f"ir_{adm}_croparea_{crop}"
         target.mkdir(parents=True, exist_ok=True)
         out.to_parquet(target / "weights.parquet", index=False)
         manifest = {
+            "outputs": {"weights.parquet": hash_file(target / "weights.parquet")},
             "id_fields": id_fields,
             "source_key_columns": ["hierid"],
             "weight_names": ["croparea"],
@@ -89,7 +97,7 @@ def build(adm: str, areas: pd.DataFrame, csv_sha: str) -> None:
             "regions_version": base_manifest["regions_version"],
             "extra": {
                 "crop": crop,
-                "weight_source": str(CSV),
+                "weight_source": str(csv),
                 "weight_source_sha256": csv_sha,
                 "built_from": str(base_dir),
                 "allocation": "region crop area split across straddled "
@@ -113,12 +121,13 @@ def build(adm: str, areas: pd.DataFrame, csv_sha: str) -> None:
 
 
 def main() -> int:
-    csv_sha = hashlib.sha256(CSV.read_bytes()).hexdigest()
-    areas = pd.read_csv(CSV, usecols=["hierid"] + CROPS)
+    weights, csv = _cil(WEIGHTS), _cil(CSV)
+    csv_sha = hashlib.sha256(csv.read_bytes()).hexdigest()
+    areas = pd.read_csv(csv, usecols=["hierid"] + CROPS)
     if areas["hierid"].duplicated().any():
-        raise ValueError(f"{CSV} has duplicated hierid rows")
+        raise ValueError(f"{csv} has duplicated hierid rows")
     for adm in ADMS:
-        build(adm, areas, csv_sha)
+        build(adm, areas, csv_sha, weights, csv)
     return 0
 
 
