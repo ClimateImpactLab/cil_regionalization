@@ -187,6 +187,92 @@ class TestFetchRoundTrip:
             )
 
 
+def _served_as(tmp_path: Path, name: str, recorded: str) -> _Server:
+    """A record whose table is the file ``name``, beside a manifest of
+    the same stem that records it as ``recorded``."""
+    parquet, manifest = _artifact_bytes(tmp_path)
+    document = json.loads(manifest)
+    document["outputs"] = {recorded: document["outputs"]["weights.parquet"]}
+    stem = name.removesuffix(".parquet")
+    return _Server(
+        {name: parquet, f"{stem}.manifest.json": json.dumps(document).encode()}
+    )
+
+
+class TestTheNameItsManifestRecords:
+    """A table is cached under the name its manifest records for it, and
+    the manifest, as the record holds it, beside it under the same stem.
+    `WeightsArtifact.load` then checks the table under its own name."""
+
+    @staticmethod
+    def _fetch(server: _Server, cache: Path):
+        return fetch_weights(
+            "adm1",
+            record=RECORD_ID,
+            base_url=server.base_url,
+            parquet="ir_adm1_per_source.parquet",
+            manifest="ir_adm1_per_source.manifest.json",
+            cache_dir=cache,
+        )
+
+    @pytest.mark.parametrize(
+        "recorded",
+        ["ir_adm1_per_source.parquet", "weights.parquet"],
+        ids=["the_record_s_name", "the_name_a_build_wrote"],
+    )
+    def test_the_table_keeps_the_name_its_manifest_records(self, tmp_path, recorded):
+        """The record names the table ir_adm1_per_source.parquet, and its
+        manifest either that or weights.parquet, the name a build under
+        the default stem writes. It went red with every table cached as
+        weights.parquet."""
+        server = _served_as(tmp_path, "ir_adm1_per_source.parquet", recorded)
+        cache = tmp_path / "cache"
+        try:
+            assert len(self._fetch(server, cache).frame) == 3
+        finally:
+            server.stop()
+        folder = Path(list_cached(cache)[0]["path"])
+        stem = recorded.removesuffix(".parquet")
+        assert sorted(p.name for p in folder.iterdir()) == [
+            f"{stem}.manifest.json",
+            recorded,
+        ]
+        # the copy the cache holds is read with no network
+        assert len(self._fetch(server, cache).frame) == 3
+
+    def test_a_copy_cached_under_another_name_than_its_manifest_records_is_refused(
+        self, tmp_path
+    ):
+        """An earlier version cached every table as weights.parquet and
+        kept the manifest as the record holds it. It went red with that
+        copy loaded."""
+        parquet, manifest = _artifact_bytes(tmp_path)
+        document = json.loads(manifest)
+        document["outputs"] = {
+            "ir_adm1_per_source.parquet": document["outputs"]["weights.parquet"]
+        }
+        folder = tmp_path / "cache" / f"record-{RECORD_ID}" / "adm1"
+        folder.mkdir(parents=True)
+        (folder / "weights.parquet").write_bytes(parquet)
+        (folder / "weights.manifest.json").write_text(json.dumps(document))
+        server = _served_as(
+            tmp_path, "ir_adm1_per_source.parquet", "ir_adm1_per_source.parquet"
+        )
+        try:
+            with pytest.raises(FetchError) as refused:
+                self._fetch(server, tmp_path / "cache")
+            assert str(refused.value) == (
+                f"cached artifact at {folder} holds weights.parquet, and its "
+                f"manifest records the table as 'ir_adm1_per_source.parquet', so "
+                f"it cannot be checked under its own name. Clear it with "
+                f"clear_cache() or 'cilreg cache clear' and fetch it again."
+            )
+            assert clear_cache(tmp_path / "cache", name="adm1") == 1
+            assert len(self._fetch(server, tmp_path / "cache").frame) == 3
+        finally:
+            server.stop()
+
+
 class TestFailurePaths:
     def test_unknown_name_lists_known(self, tmp_path, monkeypatch):
         monkeypatch.delenv("CIL_REGIONALIZATION_REGISTRY", raising=False)

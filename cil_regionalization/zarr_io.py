@@ -323,7 +323,9 @@ def _checked(ds, name, picked, selections, declared: Declared):
             said = [repr(str(u)) if u is not None else "no unit" for u in units]
             refusals.append(
                 f"{value} is in {said[0]} and {other} in {said[1]} in {name}. A "
-                f"difference needs one unit."
+                f"difference needs one unit, and no setting can treat two units "
+                f"as the same. Run it again once both variables state the same "
+                f"units."
             )
 
     selected: dict[str, str] = {}

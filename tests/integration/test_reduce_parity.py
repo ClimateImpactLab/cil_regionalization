@@ -180,7 +180,12 @@ def build_request(
             root / file,
             targets=targets,
             value_col="value",
-            identity={"aggregation_digest": "synthetic"},
+            # the leaf's levels, as the aggregate writes them, which the
+            # read checks against the request's
+            identity={
+                "aggregation_digest": "synthetic",
+                "levels": {"model": model, "draw": draw},
+            },
             targets_per_group=2,
         )
         schema = written.schema

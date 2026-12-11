@@ -23,6 +23,7 @@ and raises if it fails. A run over a subset of the sources names them in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -37,6 +38,7 @@ from cil_regionalization.backends.base import WeightsResult
 from cil_regionalization.config import GridConfig, SourceUnitPolicies
 from cil_regionalization.grid import GRID_SOURCE_PATTERN as _GRID_SOURCE
 from cil_regionalization.grid import GridSpec
+from cil_regionalization.manifest import hash_file
 from cil_regionalization.schema import (
     GRID_CELLS,
     OutputSchema,
@@ -126,18 +128,20 @@ class WeightsArtifact:
         ``{stem}.manifest.json`` in ``output_dir``, a local directory or a
         ``gs://`` prefix. The schema is rebuilt from the column roles the
         manifest records. Raises if the manifest does not record them, as
-        a manifest from an older version of the package does not."""
+        a manifest from an older version of the package does not. Raises
+        too, before the table is read, unless the table hashes to the
+        sha256 the manifest records under its own name, ``{stem}.parquet``.
+        A build writes the table and then the manifest, each in place, so
+        one that stops between the two leaves a table beside a manifest
+        that describes another."""
         base = str(output_dir).rstrip("/")
         if base.startswith("gs://"):
             import gcsfs
 
             fs = gcsfs.GCSFileSystem()
-            with fs.open(f"{base}/{stem}.parquet", "rb") as f:
-                frame = pd.read_parquet(f)
             with fs.open(f"{base}/{stem}.manifest.json", "r") as f:
                 manifest = json.load(f)
         else:
-            frame = pd.read_parquet(Path(base) / f"{stem}.parquet")
             manifest = json.loads((Path(base) / f"{stem}.manifest.json").read_text())
 
         missing = [
@@ -156,6 +160,12 @@ class WeightsArtifact:
                 f"was written by an older version of this package. "
                 f"Regenerate the weights with the current version."
             )
+        _check_table(base, stem, manifest)
+        if base.startswith("gs://"):
+            with fs.open(f"{base}/{stem}.parquet", "rb") as f:
+                frame = pd.read_parquet(f)
+        else:
+            frame = pd.read_parquet(Path(base) / f"{stem}.parquet")
         if manifest.get("source_mode") == "grid":
             source_units = GRID_CELLS
         else:
@@ -344,6 +354,45 @@ class WeightsArtifact:
             regions_version=regions_version,
             source_version=source,
         )
+
+
+def _check_table(base: str, stem: str, manifest: dict) -> None:
+    """Raise unless the table ``{stem}.parquet`` in ``base`` hashes to
+    the sha256 ``manifest`` records for it under that name. A sha256 the
+    manifest records under another name is not one for this table."""
+    outputs = manifest.get("outputs") or {}
+    recorded = outputs.get(f"{stem}.parquet")
+    if recorded is None:
+        raise ValueError(
+            f"weights manifest {base}/{stem}.manifest.json records no sha256 for "
+            f"{stem}.parquet (outputs: {sorted(outputs)}), so the table beside it "
+            f"cannot be checked. No setting loads a table its manifest does not "
+            f"hash. Build the weights again, and the manifest records it."
+        )
+    table = f"{base}/{stem}.parquet"
+    found = _sha256_of(table)
+    if found != recorded:
+        raise ValueError(
+            f"weights table {table} hashes to {found}, and its manifest "
+            f"{base}/{stem}.manifest.json records {recorded} for it. No setting "
+            f"loads a table its manifest does not describe. Write the table and "
+            f"its manifest again together, by building the weights or by "
+            f"fetching them."
+        )
+
+
+def _sha256_of(location: str) -> str:
+    """The sha256 of the file at ``location``, a local path or a gs://
+    URI, read a chunk at a time."""
+    if not location.startswith("gs://"):
+        return hash_file(location)
+    import gcsfs
+
+    digest = hashlib.sha256()
+    with gcsfs.GCSFileSystem().open(location, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _read_table(path: str | os.PathLike, string_cols: list[str]) -> pd.DataFrame:

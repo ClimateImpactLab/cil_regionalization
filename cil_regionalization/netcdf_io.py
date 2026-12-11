@@ -97,6 +97,35 @@ def read_netcdf_leaf(
     histclim" gives the reasoning, and the Mexico example in
     examples/rates shows the subtraction.
     """
+    return _read_netcdf_leaf(
+        path,
+        variables=variables,
+        region_dim=region_dim,
+        region_col=region_col,
+        region_labels=region_labels,
+        kind=kind,
+        level_coords=level_coords,
+        axis_values=axis_values,
+        time_dim=time_dim,
+        dropped_labels=dropped_labels,
+    )[0]
+
+
+def _read_netcdf_leaf(
+    path: str | Path,
+    *,
+    variables: Sequence[str],
+    region_dim: str,
+    region_col: str,
+    region_labels: str | None = None,
+    kind: str | None = None,
+    level_coords: dict[str, tuple[str, str | None]] | None = None,
+    axis_values: dict[str, str] | None = None,
+    time_dim: str | None = None,
+    dropped_labels: Sequence[str] | None = None,
+) -> tuple[pd.DataFrame, dict[str, str | None]]:
+    """`read_netcdf_leaf`'s frame, and the units attribute each of
+    ``variables`` states, as text, or None where it states none."""
     xr = _import_xarray()
     variables = list(variables)
     with xr.open_dataset(path) as ds:
@@ -146,7 +175,10 @@ def read_netcdf_leaf(
             ds = _dropped_labels(ds, path, dropped_labels, region_dim, time_dim)
         if axis_values is not None:
             ds = _checked_axes(ds, path, axis_values, variables, region_dim, time_dim)
-        return _leaf_frame(ds, variables, region_dim, region_col)
+        units = {v: ds[v].attrs.get("units") for v in variables}
+        return _leaf_frame(ds, variables, region_dim, region_col), {
+            v: None if u is None else str(u) for v, u in units.items()
+        }
 
 
 def _leaf_frame(ds, variables: list[str], region_dim: str, region_col: str):

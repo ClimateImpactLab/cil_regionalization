@@ -18,10 +18,13 @@ raises, so no unverified file lands in the cache under its final name.
 The cache is ``~/.cache/cil_regionalization``, or
 ``$XDG_CACHE_HOME/cil_regionalization``, unless the ``cache_dir``
 argument or ``CIL_REGIONALIZATION_CACHE`` names another. It holds one
-directory per record and artifact, with the ``weights.parquet`` and
-``weights.manifest.json`` that `WeightsArtifact.load` reads. A cached
-artifact is checked against its cached manifest on every use, and a
-corrupt one raises instead of loading. ``list_cached`` and
+directory per record and artifact. The table keeps the name its
+manifest records for it, and the manifest, as the record holds it, is
+beside it under the same stem, so `WeightsArtifact.load` checks the
+table under its own name. A cached artifact is checked against its
+cached manifest on every use, and a corrupt one raises instead of
+loading, as does one whose table has another name than its manifest
+records. ``list_cached`` and
 ``clear_cache``, or ``cilreg cache list|clear``, show and remove the
 cached weight artifacts.
 """
@@ -231,16 +234,46 @@ def _verify_transport(path: Path, file_meta: dict[str, Any]) -> None:
         )
 
 
-def _manifest_sha256(manifest: dict[str, Any], parquet_name: str) -> str:
+def _recorded_name(manifest: dict[str, Any], parquet_name: str) -> str:
+    """The name ``manifest`` records the record's table under, the
+    record's own name for it or else weights.parquet, the name a build
+    under the default stem writes."""
     outputs = manifest.get("outputs") or {}
     for key in (parquet_name, "weights.parquet"):
         if key in outputs:
-            return outputs[key]
+            return key
     raise FetchError(
         "the artifact's manifest records no output checksum for "
         f"{parquet_name!r} (outputs: {sorted(outputs)}); it was written "
         "before output checksums existed and cannot be fetch-verified"
     )
+
+
+def _manifest_sha256(manifest: dict[str, Any], parquet_name: str) -> str:
+    return manifest["outputs"][_recorded_name(manifest, parquet_name)]
+
+
+def _cached_stem(target: Path, entry: RegistryEntry) -> str | None:
+    """The stem of the copy of ``entry`` cached in ``target``, or None if
+    none is. Raises for a table cached under another name than its
+    manifest records, which cannot be checked under its own name."""
+    for name in dict.fromkeys((entry.parquet, "weights.parquet")):
+        stem = name.removesuffix(".parquet")
+        manifest = target / f"{stem}.manifest.json"
+        if not ((target / name).exists() and manifest.exists()):
+            continue
+        # an earlier version cached every table as weights.parquet and
+        # kept the manifest as the record holds it
+        recorded = _recorded_name(json.loads(manifest.read_text()), entry.parquet)
+        if recorded != name:
+            raise FetchError(
+                f"cached artifact at {target} holds {name}, and its manifest "
+                f"records the table as {recorded!r}, so it cannot be checked "
+                f"under its own name. Clear it with clear_cache() or 'cilreg "
+                f"cache clear' and fetch it again."
+            )
+        return stem
+    return None
 
 
 def _verify_content(parquet: Path, manifest: dict[str, Any], parquet_name: str) -> None:
@@ -308,20 +341,19 @@ def fetch_weights(
 
     cache = Path(cache_dir) if cache_dir is not None else default_cache_dir()
     target = _artifact_cache_dir(entry, cache)
-    parquet_path = target / "weights.parquet"
-    manifest_path = target / "weights.manifest.json"
 
-    if not refresh and parquet_path.exists() and manifest_path.exists():
-        cached_manifest = json.loads(manifest_path.read_text())
+    stem = None if refresh else _cached_stem(target, entry)
+    if stem is not None:
+        cached_manifest = json.loads((target / f"{stem}.manifest.json").read_text())
         expected = _manifest_sha256(cached_manifest, entry.parquet)
-        actual = _sha256(parquet_path)
+        actual = _sha256(target / f"{stem}.parquet")
         if actual != expected:
             raise ChecksumMismatchError(
                 f"cached artifact at {target} fails verification "
                 f"(sha256 {actual}, manifest records {expected}); clear it "
                 f"with clear_cache() or 'cilreg cache clear' and refetch"
             )
-        return WeightsArtifact.load(target)
+        return WeightsArtifact.load(target, stem=stem)
 
     files = _record_files(entry)
     for wanted in (entry.parquet, entry.manifest):
@@ -339,20 +371,23 @@ def fetch_weights(
         _verify_transport(manifest_tmp, meta)
         manifest_doc = json.loads(manifest_tmp.read_text())
         # Fail before the large download if the manifest cannot verify it.
-        _manifest_sha256(manifest_doc, entry.parquet)
+        name = _recorded_name(manifest_doc, entry.parquet)
+        stem = name.removesuffix(".parquet")
 
         meta = files[entry.parquet]
         _download(meta["links"]["self"], parquet_tmp, expected_size=meta.get("size"))
         _verify_transport(parquet_tmp, meta)
         _verify_content(parquet_tmp, manifest_doc, entry.parquet)
 
-        parquet_tmp.replace(parquet_path)
-        manifest_tmp.replace(manifest_path)
+        # the table under the name its manifest records, and the manifest
+        # as the record holds it
+        parquet_tmp.replace(target / name)
+        manifest_tmp.replace(target / f"{stem}.manifest.json")
     finally:
         manifest_tmp.unlink(missing_ok=True)
         parquet_tmp.unlink(missing_ok=True)
 
-    return WeightsArtifact.load(target)
+    return WeightsArtifact.load(target, stem=stem)
 
 
 # the published SMME climate model weights, doi:10.5281/zenodo.22003542
@@ -420,8 +455,9 @@ def list_cached(cache_dir: str | Path | None = None) -> list[dict[str, Any]]:
         return out
     for record_dir in sorted(cache.glob("record-*")):
         for artifact_dir in sorted(p for p in record_dir.iterdir() if p.is_dir()):
-            parquet = artifact_dir / "weights.parquet"
-            if not parquet.exists():
+            # a weights table's folder holds its manifest, and a model
+            # weights folder none
+            if not any(artifact_dir.glob("*.manifest.json")):
                 continue
             out.append(
                 {

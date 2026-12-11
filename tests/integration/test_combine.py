@@ -28,9 +28,11 @@ from cil_regionalization.pipelines.montecarlo import (
 )
 from tests.integration.test_montecarlo_pipeline import (
     _LEVELS,
+    _exchange_entries,
     _pipeline_cfg,
     _weights_artifact,
 )
+from tests.integration.weights_tables import write_table
 
 YEARS = [2050, 2051, 2080, 2081]
 
@@ -144,7 +146,7 @@ def _artifact_copy(weights: Path, out: Path, *, zero=None, normalization=None):
         u2 = frame["unit_id"] == "u2"
         frame.loc[mine, ["areawt", "area_raw"]] = 0.0
         frame.loc[u2 & ~mine, "areawt"] = 1.0
-        frame.to_parquet(path, index=False)
+        write_table(out, frame)
     if normalization is not None:
         path = out / "weights.manifest.json"
         manifest = json.loads(path.read_text())
@@ -420,6 +422,16 @@ class TestRefusals:
         with pytest.raises(ValueError, match=r"is not a leaves manifest"):
             _combine(_combine_raw(tmp_path, [("a", a), ("b", stats)]))
 
+    def test_a_leaf_file_written_for_another_leaf_is_refused(
+        self, weights_dir, tmp_path
+    ):
+        """Two entries of one run name each other's files. It went red
+        with a combination taking a file as the leaf its entry names."""
+        a, b = self._two(tmp_path, weights_dir)
+        _exchange_entries(b, 0, 1)
+        with pytest.raises(ValueError, match=r"its footer says it was written for"):
+            _combine(_combine_raw(tmp_path, [("a", a), ("b", b)]))
+
     def test_an_incomplete_leaves_manifest_is_refused(self, weights_dir, tmp_path):
         a, b = self._two(tmp_path, weights_dir)
         document = json.loads(b.read_text())
@@ -510,7 +522,7 @@ class TestTheRecord:
         path = weights_dir / "weights.parquet"
         frame = pd.read_parquet(path)
         frame.loc[frame["target_id"] == "T2", "area_raw"] = 0.0
-        frame.to_parquet(path, index=False)
+        write_table(weights_dir, frame)
         a = _leaves(tmp_path, "a", weights_dir)
         b = _leaves(tmp_path, "b", weights_dir, scale=3.0, offset=5.0)
         _combine(_combine_raw(tmp_path, [("a", a), ("b", b)], op="difference"))

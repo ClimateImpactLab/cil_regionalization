@@ -39,6 +39,7 @@ from cil_regionalization.regions import RegionSet
 from cil_regionalization.regroup import regroup, target_basis
 from cil_regionalization.stats import pooled_statistics
 from cil_regionalization.weights import from_config_list
+from tests.integration.weights_tables import write_table
 
 SOURCE_VERSION = "units-v1"
 LEVELS = {"kumquat": ["k0", "k1"], "zeppelin": ["z0", "z1", "z2"]}
@@ -209,7 +210,7 @@ def _without_basis(setup, isos: list[str]) -> None:
         path = setup[name] / "weights.parquet"
         frame = pd.read_parquet(path)
         frame.loc[frame["iso"].isin(isos), "area_raw"] = 0.0
-        frame.to_parquet(path, index=False)
+        write_table(setup[name], frame)
 
 
 def _regroup_cfg(leaves_dir: Path, out: Path, **extra) -> dict:

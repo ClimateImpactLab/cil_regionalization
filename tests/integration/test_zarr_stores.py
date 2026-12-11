@@ -885,7 +885,9 @@ class TestDryRun:
         _, plan = _one_store(weights_dir, tmp_path, ds)
         assert (
             "deaths is in '2019 USD' and histclim_deaths in '2015 USD' in "
-            "damages_batch0.zarr. A difference needs one unit." in _refusal(plan)
+            "damages_batch0.zarr. A difference needs one unit, and no setting "
+            "can treat two units as the same. Run it again once both variables "
+            "state the same units." in _refusal(plan)
         )
 
     def test_16_units_on_one_variable_only(self, weights_dir, tmp_path):
@@ -894,7 +896,9 @@ class TestDryRun:
         _, plan = _one_store(weights_dir, tmp_path, ds)
         assert (
             "deaths is in '2019 USD' and histclim_deaths in no unit in "
-            "damages_batch0.zarr. A difference needs one unit." in _refusal(plan)
+            "damages_batch0.zarr. A difference needs one unit, and no setting "
+            "can treat two units as the same. Run it again once both variables "
+            "state the same units." in _refusal(plan)
         )
 
     def test_22_units_with_a_percent_sign(self, weights_dir, tmp_path):
