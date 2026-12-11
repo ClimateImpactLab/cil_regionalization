@@ -16,6 +16,8 @@ come along as columns and pass through like any other dimension.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 
@@ -35,6 +37,40 @@ def _import_xarray():
             "pip install 'cil_regionalization[netcdf]'"
         ) from e
     return xarray
+
+
+def leaf_structure(
+    paths: Sequence[str | Path],
+    *,
+    time_dim: str,
+    spans: Sequence[tuple[float, float]],
+    region_labels: str | None = None,
+) -> str:
+    """A sha256 of what decides the rows a reduce keeps of a leaf read
+    from ``paths``: each file's dimensions other than ``time_dim`` with
+    their sizes, the values of their index coordinates, the values of
+    ``time_dim`` inside ``spans``, and the region labels. Years outside
+    every span do not enter it, since a reduce keeps no row of them. No
+    value of a data variable is read but the labels."""
+    xr = _import_xarray()
+    digest = hashlib.sha256()
+    for path in paths:
+        with xr.open_dataset(path) as ds:
+            sizes = sorted(
+                (str(k), int(v)) for k, v in ds.sizes.items() if k != time_dim
+            )
+            digest.update(json.dumps(sizes).encode())
+            for name in sorted(map(str, ds.indexes)):
+                values = ds.indexes[name]
+                if name == time_dim:
+                    values = [
+                        v for v in values if any(lo <= v <= hi for lo, hi in spans)
+                    ]
+                digest.update(json.dumps([name, [str(v) for v in values]]).encode())
+            if region_labels is not None and region_labels in ds.variables:
+                labels = [str(v) for v in ds[region_labels].values.tolist()]
+                digest.update(json.dumps(labels).encode())
+    return digest.hexdigest()
 
 
 def read_netcdf_leaf(

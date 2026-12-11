@@ -536,6 +536,7 @@ def _planned_from(
     cfg: RegroupPipelineConfig,
     leaves_from: MonteCarloPipelineConfig,
     backend,
+    read_every_leaf: bool,
 ) -> list[str]:
     """What a regroup of the leaves ``leaves_from`` writes would say of
     itself, planned by this module's own code from a leaves manifest the
@@ -568,7 +569,7 @@ def _planned_from(
         return _said(cfg, _plan_of(cfg, path, document, None, targets), backend)
 
     try:
-        return _planned_lines(planning, plan_with)
+        return _planned_lines(planning, plan_with, read_every_leaf)
     except _PlanRefused as refused:
         for line in refused.lines:
             print(line, flush=True)
@@ -584,21 +585,30 @@ def run_regroup(
     dry_run: bool = False,
     verify_leaves: bool = False,
     leaves_from: Optional[MonteCarloPipelineConfig] = None,
+    read_every_leaf: bool = False,
 ) -> RegroupPlan | PipelineResult:
     """The statistics of the groups of the run ``cfg`` names, or under
     ``dry_run`` what would be regrouped and how the blocks are sized.
     Nothing is written if a check fails. A dry run given ``leaves_from``,
     the pipeline config whose aggregate writes the leaves ``cfg`` names,
-    plans the regroup from a leaf of it before they are written."""
-    if leaves_from is not None and not dry_run:
+    plans the regroup from a leaf of it before they are written, and
+    ``read_every_leaf`` reads every leaf's structure for it as well."""
+    if (leaves_from is not None or read_every_leaf) and not dry_run:
         raise ValueError(
-            "leaves_from goes with dry_run. A regroup run reads the leaves "
-            "its config names, and nothing else."
+            "leaves_from and read_every_leaf go with dry_run. A regroup run "
+            "reads the leaves its config names, and nothing else."
+        )
+    if read_every_leaf and leaves_from is None:
+        raise ValueError(
+            "read_every_leaf reads the leaves leaves_from would write, so it "
+            "goes with leaves_from"
         )
     backend = get_backend(cfg.reduce)
     _check_methods_supported(cfg, backend)
     if leaves_from is not None:
-        return RegroupPlan(tuple(_planned_from(cfg, leaves_from, backend)))
+        return RegroupPlan(
+            tuple(_planned_from(cfg, leaves_from, backend, read_every_leaf))
+        )
     planned = _plan(cfg)
     request, document = planned["request"], planned["document"]
     lines = _said(cfg, planned, backend)
@@ -709,13 +719,20 @@ def main(args: argparse.Namespace) -> int:
             if getattr(args, "leaves_from", None) is not None
             else None
         )
-        plan = run_regroup(cfg, dry_run=True, leaves_from=leaves_from)
+        plan = run_regroup(
+            cfg,
+            dry_run=True,
+            leaves_from=leaves_from,
+            read_every_leaf=getattr(args, "read_every_leaf", False),
+        )
         print(plan.summary())
         return 0
-    if getattr(args, "leaves_from", None) is not None:
+    if getattr(args, "leaves_from", None) is not None or getattr(
+        args, "read_every_leaf", False
+    ):
         raise SystemExit(
-            "--leaves-from goes with --dry-run. A regroup run reads the "
-            "leaves its config names, and nothing else."
+            "--leaves-from and --read-every-leaf go with --dry-run. A regroup "
+            "run reads the leaves its config names, and nothing else."
         )
     result = run_regroup(cfg, verify_leaves=args.verify_leaves)
     print(

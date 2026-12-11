@@ -12,7 +12,8 @@ it requires ``regions.keep`` to limit them. `--legacy-csv` also writes
 ``weights_legacy.csv`` in the legacy layout.
 
 ``cilreg pipeline <pipeline.toml> [--dry-run] [--verify-leaves]
-[--stage all|aggregate|reduce] [--leaves-from <pipeline.toml>]`` runs the Monte Carlo pipeline, as
+[--stage all|aggregate|reduce] [--read-every-leaf] [--leaves-from
+<pipeline.toml>]`` runs the Monte Carlo pipeline, as
 `python -m cil_regionalization.pipelines.montecarlo` does, which applies
 weights per leaf and then takes statistics.
 
@@ -105,6 +106,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="with --stage reduce, hash every leaf file against the leaves "
         "manifest first; reads every byte of every leaf",
+    )
+    pp.add_argument(
+        "--read-every-leaf",
+        action="store_true",
+        help="with --dry-run, read the structure of every leaf's sources to "
+        "plan the reduce's blocks from each, which opens every leaf's files",
     )
     pp.add_argument(
         "--leaves-from",
@@ -205,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
             + (["--dry-run"] if args.dry_run else [])
             + ["--stage", args.stage]
             + (["--verify-leaves"] if args.verify_leaves else [])
+            + (["--read-every-leaf"] if args.read_every_leaf else [])
             + (["--leaves-from", args.leaves_from] if args.leaves_from else [])
         )
         return pipeline_main(argv_out)

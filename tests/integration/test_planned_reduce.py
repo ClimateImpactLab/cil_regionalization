@@ -18,6 +18,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import pytest
 
+from cil_regionalization.pipelines import montecarlo
 from cil_regionalization.pipelines.montecarlo import (
     MonteCarloPipelineConfig,
     _load_leaves_document,
@@ -185,8 +186,173 @@ class TestThePlan:
         assert lines[-1] == (
             "  reduce: the dry run does not refuse on it. Under "
             "stats.time_reduction = 'per_year' a leaf may hold part of its "
-            "window, so its rows inside it need not be this leaf's."
+            "window, so its rows inside it need not be this leaf's. With "
+            "--read-every-leaf it reads the structure of every leaf's sources "
+            "and refuses where the plan is still refused."
         )
+        before = _paths(tmp_path)
+        with pytest.raises(
+            ValueError,
+            match=r"^--read-every-leaf gives no verdict: the structure of 6 of the "
+            r"6 leaves cannot be read without their values, since only a NetCDF "
+            r"leaf's or a store's can, so the plan is not confirmed\.$",
+        ):
+            run_pipeline(cfg, dry_run=True, read_every_leaf=True)
+        assert _paths(tmp_path) == before
+
+    def test_read_every_leaf_goes_with_a_dry_run(self, weights_dir, tmp_path):
+        raw, _ = pipeline_tests.TestPooledYears._raw(weights_dir, tmp_path)
+        cfg = MonteCarloPipelineConfig.model_validate(raw)
+        for kwargs in ({}, {"stage": "reduce", "dry_run": True}):
+            with pytest.raises(ValueError, match="read_every_leaf reads the leaves"):
+                run_pipeline(cfg, read_every_leaf=True, **kwargs)
+
+
+class TestEveryLeafRead:
+    """A NetCDF tree in which one leaf lacks a region the others hold, so
+    its leaves are of two structures."""
+
+    @staticmethod
+    def _cfg(
+        weights_dir, tmp_path, memory_gb=1.0, time_reduction="pooled"
+    ) -> MonteCarloPipelineConfig:
+        xr = pytest.importorskip("xarray")
+        tree = _netcdf_tree(tmp_path / "tree")
+        for name in ("damages.nc4", "histclim.nc4"):
+            path = tree / "k1" / "z2" / name
+            with xr.open_dataset(path) as ds:
+                one = ds.isel(spatial_thing=[0]).load()
+            one.to_netcdf(path)
+        raw = _netcdf_raw(weights_dir, tree, tmp_path / "out", write_leaves=True)
+        raw["policies"] = {"on_absent_from_data": "skip"}
+        raw["stats"]["time_reduction"] = time_reduction
+        if time_reduction == "per_year":
+            del raw["stats"]["windows"]
+            raw["stats"]["years"] = [2050, 2081]
+        raw["reduce"] = {"pandas": {"memory_gb": memory_gb}}
+        return MonteCarloPipelineConfig.model_validate(raw)
+
+    def test_each_leaf_is_planned_as_its_structure(self, weights_dir, tmp_path):
+        """With every leaf read the plan is the reduce's, where every leaf
+        as the first is not. It went red with no way to read every leaf."""
+        cfg = self._cfg(weights_dir, tmp_path)
+        as_first = run_pipeline(cfg, dry_run=True).summary().splitlines()
+        before = _paths(tmp_path)
+        read = (
+            run_pipeline(cfg, dry_run=True, read_every_leaf=True).summary().splitlines()
+        )
+        assert _paths(tmp_path) == before
+        said = next(i for i, line in enumerate(read) if _SAID.fullmatch(line))
+        assert read[said + 1 : said + 3] == [
+            "  reduce: read the structure of every leaf's sources, 2 in all by what "
+            "a reduce keeps of a leaf: its regions, its other axes and its years "
+            "inside the windows. Each leaf is planned as the leaf of its structure "
+            "aggregated here.",
+            "  reduce: aggregated a leaf of 1 more structures here, and wrote none",
+        ]
+        run_pipeline(cfg)
+        assert read[said + 3 :] == _reduce_lines(cfg)
+        assert _planned(as_first) != _reduce_lines(cfg)
+
+    def test_more_structures_than_the_bound_give_no_verdict(
+        self, weights_dir, tmp_path, monkeypatch
+    ):
+        """A leaf planned with no rows would make the plan too small, a
+        false pass, so a check that cannot judge fails instead. It went
+        red with those leaves counted as holding no rows."""
+        monkeypatch.setattr(montecarlo, "STRUCTURES_AGGREGATED", 1)
+        cfg = self._cfg(weights_dir, tmp_path)
+        before = _paths(tmp_path)
+        with pytest.raises(
+            ValueError,
+            match=r"^--read-every-leaf gives no verdict: the leaves are of 2 "
+            r"structures, more than the 1 a dry run aggregates a leaf of, so the "
+            r"plan is not confirmed\.$",
+        ):
+            run_pipeline(cfg, dry_run=True, read_every_leaf=True)
+        assert _paths(tmp_path) == before
+
+    def test_a_per_year_plan_read_over_every_leaf_is_refused_on(
+        self, weights_dir, tmp_path
+    ):
+        cfg = self._cfg(
+            weights_dir, tmp_path, memory_gb=_TOO_SMALL, time_reduction="per_year"
+        )
+        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
+        assert lines[-1].startswith("  reduce: the dry run does not refuse on it.")
+        before = _paths(tmp_path)
+        with pytest.raises(ValueError, match="the run is refused before any leaf"):
+            run_pipeline(cfg, dry_run=True, read_every_leaf=True)
+        assert _paths(tmp_path) == before
+
+
+class TestStoreRuns:
+    """A store run reads its leaves' structure from the stores, at no
+    cost, so it plans from every leaf's structure and refuses on it."""
+
+    @staticmethod
+    def _cfg(weights_dir, tmp_path, memory_gb=1.0) -> MonteCarloPipelineConfig:
+        pytest.importorskip("zarr")
+        from .test_zarr_stores import _dataset
+        from .test_zarr_stores import _raw as _store_raw
+        from .zarr_stores import write_store
+
+        root = tmp_path / "stores"
+        for batch in (0, 1):
+            write_store(root / f"damages_batch{batch}.zarr", _dataset(batch))
+        raw = _store_raw(
+            weights_dir,
+            root,
+            tmp_path / "out",
+            expect={
+                "batch": ["batch0", "batch1"],
+                "rcp": ["rcp45", "rcp85"],
+                "gcm": ["g0", "g1", "g2"],
+                "iam": ["IIASA GDP", "OECD Env-Growth"],
+            },
+        )
+        raw["stats"]["time_reduction"] = "pooled"
+        raw["reduce"] = {"pandas": {"memory_gb": memory_gb}}
+        return MonteCarloPipelineConfig.model_validate(raw)
+
+    def test_the_plan_is_read_from_the_stores_and_is_the_reduce_s(
+        self, weights_dir, tmp_path
+    ):
+        """It went red with nothing planned before the leaves were
+        written."""
+        cfg = self._cfg(weights_dir, tmp_path)
+        before = _paths(tmp_path)
+        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
+        assert _paths(tmp_path) == before
+        read = next(i for i, line in enumerate(lines) if "in all by what" in line)
+        assert lines[read].startswith(
+            "  reduce: read the structure of every leaf's sources, 2 in all"
+        )
+        assert lines[read + 1] == (
+            "  reduce: aggregated a leaf of 1 more structures here, and wrote none"
+        )
+        run_pipeline(cfg)
+        assert lines[read + 2 :] == _reduce_lines(cfg)
+
+    def test_a_budget_the_reduce_refuses_is_refused_from_the_stores(
+        self, weights_dir, tmp_path
+    ):
+        cfg = self._cfg(weights_dir, tmp_path, memory_gb=_TOO_SMALL)
+        before = _paths(tmp_path)
+        with pytest.raises(ValueError, match="the run is refused before any leaf"):
+            run_pipeline(cfg, dry_run=True)
+        assert _paths(tmp_path) == before
+
+    def test_more_stores_than_the_bound_are_planned_as_the_first(
+        self, weights_dir, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(montecarlo, "STRUCTURES_AGGREGATED", 1)
+        cfg = self._cfg(weights_dir, tmp_path)
+        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
+        assert (
+            "  reduce: the leaves are of 2 structures, more than the 1 a dry run "
+            "aggregates a leaf of, so every leaf is planned as the first"
+        ) in lines
 
 
 class TestTheLayout:
@@ -303,10 +469,13 @@ memory_gb = 1
             ["--dry-run", "--leaves-from", str(cfg_path)],
             "--leaves-from goes with a regroup config",
         ),
+        (["--read-every-leaf"], "--read-every-leaf goes with --dry-run"),
     ):
         with pytest.raises(SystemExit):
             main([str(cfg_path), *argv])
         assert said in capsys.readouterr().err
     assert main([str(cfg_path), "--dry-run"]) == 0
     assert "reduce: planned from leaf k0/z0" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="--read-every-leaf gives no verdict"):
+        main([str(cfg_path), "--dry-run", "--read-every-leaf"])
     assert not out.exists()

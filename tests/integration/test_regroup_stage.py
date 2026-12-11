@@ -636,6 +636,8 @@ class TestPlannedBeforeTheLeaves:
         run, cfg, _ = self._configs(setup)
         with pytest.raises(ValueError, match="with dry_run. A regroup run reads"):
             run_regroup(cfg, leaves_from=run)
+        with pytest.raises(ValueError, match="goes with leaves_from"):
+            run_regroup(cfg, dry_run=True, read_every_leaf=True)
 
     def test_a_per_year_regroup_says_the_refusal_and_does_not_refuse_on_it(self, setup):
         """The regroup's own reduction decides whether the plan from one
