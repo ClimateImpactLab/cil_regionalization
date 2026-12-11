@@ -405,33 +405,52 @@ class WrittenLeaf:
         }
 
 
-def write_leaf(
+@dataclass(frozen=True)
+class LaidOutLeaf:
+    """A leaf's table as `write_leaf` writes it, with the bounds of its
+    row groups and what the leaves manifest records of it."""
+
+    table: pa.Table
+    bounds: list[int]
+    rows_per_group: list[int]
+    schema: list[dict]
+    profile: dict
+
+    def record(self) -> dict:
+        """The leaves manifest's record of the leaf, with no size and no
+        sha256, since nothing was written to have them."""
+        return {
+            "rows_per_group": self.rows_per_group,
+            "size": None,
+            "sha256": None,
+            "schema": self.schema,
+            "profile": self.profile,
+        }
+
+
+def lay_out_leaf(
     frame: pd.DataFrame,
-    path: str | Path,
     *,
     targets: TargetTable,
     value_col: str,
     identity: dict,
     targets_per_group: int = TARGETS_PER_GROUP,
-) -> WrittenLeaf:
-    """Write one aggregated leaf and return what was written, for the
-    leaves manifest.
+) -> LaidOutLeaf:
+    """One aggregated leaf as `write_leaf` would write it, with nothing
+    written.
 
     ``frame`` is what `apply_weights` returned, its 'weight_share' with
     it, which is a column of the leaf and not one of its dimensions. A
     ratio's leaf is its ``parts``, so it holds its 'numerator' and
     'denominator' too, and its rows whose denominator sums to zero. The
-    file has an int32 `ORDINAL_COLUMN` first, then the columns of
+    table has an int32 `ORDINAL_COLUMN` first, then the columns of
     ``frame`` in their order. Row group g holds ordinals
     ``g * targets_per_group`` up to the next multiple and is empty where
     the leaf has none of them. ``identity`` goes into the footer with
-    the layout. The file is written under a temporary name and renamed,
-    so a file under ``path`` is always whole. Raises if the value column
-    or the share is missing or not float64, or a row names a target the
-    table does not have. Raises too if one part of a ratio is there
-    without the other.
+    the layout. Raises if the value column or the share is missing or
+    not float64, or a row names a target the table does not have.
+    Raises too if one part of a ratio is there without the other.
     """
-    path = Path(path)
     if ORDINAL_COLUMN in frame.columns:
         raise ValueError(
             f"the leaf already has a column named {ORDINAL_COLUMN!r}, which "
@@ -501,24 +520,56 @@ def write_leaf(
     bounds = np.searchsorted(
         ordinals, np.arange(n_groups + 1, dtype=np.int64) * targets_per_group
     )
-    rows = np.diff(bounds).tolist()
+    return LaidOutLeaf(
+        table=table,
+        bounds=bounds.tolist(),
+        rows_per_group=np.diff(bounds).tolist(),
+        schema=[
+            {"name": name, "arrow": str(array.type), "pandas": dtype}
+            for name, array, dtype in zip(names, arrays, pandas_dtypes)
+        ],
+        profile=_profile(frame, dimensions),
+    )
 
+
+def write_leaf(
+    frame: pd.DataFrame,
+    path: str | Path,
+    *,
+    targets: TargetTable,
+    value_col: str,
+    identity: dict,
+    targets_per_group: int = TARGETS_PER_GROUP,
+) -> WrittenLeaf:
+    """Write one aggregated leaf, laid out by `lay_out_leaf`, and return
+    what was written, for the leaves manifest. The file is written under
+    a temporary name and renamed, so a file under ``path`` is always
+    whole."""
+    path = Path(path)
+    laid = lay_out_leaf(
+        frame,
+        targets=targets,
+        value_col=value_col,
+        identity=identity,
+        targets_per_group=targets_per_group,
+    )
+    table, rows = laid.table, laid.rows_per_group
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _temporary(path)
     try:
         with pq.ParquetWriter(
             tmp,
-            schema,
+            table.schema,
             compression="snappy",
             # the value is stored plain; a dictionary of floats that are
             # nearly all distinct only adds to the file
             use_dictionary=[
                 name
-                for name in names
+                for name in table.column_names
                 if name not in (value_col, NUMERATOR_COLUMN, DENOMINATOR_COLUMN)
             ],
         ) as writer:
-            for start, n in zip(bounds[:-1].tolist(), rows):
+            for start, n in zip(laid.bounds[:-1], rows):
                 # Its own length as the row group size. Left to the
                 # default, a group above 1,048,576 rows is split in two
                 # and every later group index shifts.
@@ -530,7 +581,7 @@ def write_leaf(
         if written != rows:
             raise RuntimeError(
                 f"leaf {path}: {len(written)} row groups were written where "
-                f"{n_groups} were laid out"
+                f"{len(rows)} were laid out"
             )
         size, sha256 = tmp.stat().st_size, file_sha256(tmp)
         _replace(tmp, path)
@@ -541,11 +592,8 @@ def write_leaf(
         rows_per_group=rows,
         size=size,
         sha256=sha256,
-        schema=[
-            {"name": name, "arrow": str(array.type), "pandas": dtype}
-            for name, array, dtype in zip(names, arrays, pandas_dtypes)
-        ],
-        profile=_profile(frame, dimensions),
+        schema=laid.schema,
+        profile=laid.profile,
     )
 
 

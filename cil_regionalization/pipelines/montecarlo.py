@@ -1545,6 +1545,132 @@ _PLAIN_MEDIAN_MEANING = (
 )
 
 
+@dataclass(frozen=True)
+class _Aggregation:
+    """What a run aggregates its leaves with, made before its first leaf
+    is read and before anything is written. ``start`` is the leaves
+    manifest `_begin_leaves` writes, or None for a run that writes no
+    leaves."""
+
+    artifact: Optional["WeightsArtifact"]
+    artifact_sha256: Optional[dict]
+    model_weights: Optional[ModelWeights]
+    join_records: list
+    groups: list
+    threads: dict
+    identity: dict
+    targets: Optional[leaf_format.TargetTable]
+    start: Optional[dict]
+    common_task: tuple
+    initargs: tuple
+
+
+def _aggregation(
+    cfg: MonteCarloPipelineConfig,
+    plan: PipelinePlan,
+    stage: Stage,
+    by_blocks: bool,
+) -> _Aggregation:
+    """What a run at ``stage`` aggregates its leaves with. Raises if the
+    tree's level names and the weights' id fields collide, or a join is
+    refused."""
+    artifact, artifact_sha256 = (
+        _load_artifact(cfg.weights.dir, cfg.weights.stem)
+        if cfg.weights is not None
+        else (None, None)
+    )
+    _check_level_names(
+        cfg.tree.levels,
+        list(artifact.schema.id_fields) if artifact is not None else [],
+    )
+    model_weights = _model_weights(cfg) if stage != "aggregate" else None
+    join_records, join_tables = (
+        _joins_checked(cfg, plan, artifact) if cfg.join else ([], [])
+    )
+
+    # a store run reads the leaves of one chunk of its value together
+    groups = (
+        _store_groups(cfg, plan)
+        if cfg.tree.store is not None
+        else [(leaf,) for leaf in plan.leaves]
+    )
+    # as many processes read as there are workers, or the parent alone
+    readers = 1 if cfg.run.n_workers == 1 or len(groups) <= 1 else cfg.run.n_workers
+    threads = reader_threads(readers)
+    identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
+    job = {
+        "reduce": stage == "all" and not by_blocks,
+        "artifact_sha256": artifact_sha256,
+        "join_sha256": [t.sha256 for t in join_tables],
+        "joined": frozenset(j.name for j in cfg.join),
+        "steps": list(enumerate(cfg.step, 1)),
+        "leaf_file": None,
+    }
+    targets = start = None
+    if plan.leaves_manifest_path is not None:
+        targets = leaf_format.TargetTable.from_frame(
+            artifact.frame, artifact.schema.id_fields
+        )
+        start = _leaves_start(cfg, plan, targets, identity, threads, join_records)
+        job["leaf_file"] = {
+            # read here and sent along, because a worker that is spawned
+            # imports the module afresh
+            "targets_per_group": start["targets_per_group"],
+            "target_digest": targets.digest,
+            "aggregation": identity,
+            "aggregation_digest": start["aggregation_digest"],
+        }
+    common_task = (
+        cfg.tree.levels,
+        cfg.data,
+        cfg.weights.weight if cfg.weights is not None else None,
+        cfg.policies,
+        cfg.stats,
+        job,
+    )
+    initargs = (
+        cfg.weights.dir if cfg.weights is not None else None,
+        cfg.weights.stem if cfg.weights is not None else None,
+        model_weights,
+        readers,
+        list(cfg.join),
+        _computed_with(cfg),
+    )
+    return _Aggregation(
+        artifact=artifact,
+        artifact_sha256=artifact_sha256,
+        model_weights=model_weights,
+        join_records=join_records,
+        groups=groups,
+        threads=threads,
+        identity=identity,
+        targets=targets,
+        start=start,
+        common_task=common_task,
+        initargs=initargs,
+    )
+
+
+def _tasks(
+    cfg: MonteCarloPipelineConfig, plan: PipelinePlan, setup: _Aggregation
+) -> tuple[list, Callable, Callable]:
+    """The tasks of a run, one a group of ``setup``, with the function
+    that takes one and the one that names it. A store run's task holds
+    what to read, and the read is the task's own."""
+    if cfg.tree.store is None:
+        return (
+            [(leaf, *setup.common_task) for (leaf,) in setup.groups],
+            _process_leaf,
+            (lambda task: "/".join(task[0].values)),
+        )
+    read = _group_read(cfg, plan, setup.artifact)
+    return (
+        [(group, *setup.common_task, read(group)) for group in setup.groups],
+        _process_group,
+        _group_name,
+    )
+
+
 def run_pipeline(
     cfg: MonteCarloPipelineConfig,
     *,
@@ -1614,79 +1740,17 @@ def run_pipeline(
         # what the stores hold outside their hierarchy, said once
         print(line.strip(), flush=True)
 
-    artifact, artifact_sha256 = (
-        _load_artifact(cfg.weights.dir, cfg.weights.stem)
-        if cfg.weights is not None
-        else (None, None)
-    )
-    _check_level_names(
-        cfg.tree.levels,
-        list(artifact.schema.id_fields) if artifact is not None else [],
-    )
-    model_weights = _model_weights(cfg) if stage != "aggregate" else None
-    join_records, join_tables = (
-        _joins_checked(cfg, plan, artifact) if cfg.join else ([], [])
-    )
-
-    # a store run reads the leaves of one chunk of its value together
-    groups = (
-        _store_groups(cfg, plan)
-        if cfg.tree.store is not None
-        else [(leaf,) for leaf in plan.leaves]
-    )
-    # as many processes read as there are workers, or the parent alone
-    readers = 1 if cfg.run.n_workers == 1 or len(groups) <= 1 else cfg.run.n_workers
-    aggregate_threads = reader_threads(readers)
+    setup = _aggregation(cfg, plan, stage, by_blocks)
+    artifact, artifact_sha256 = setup.artifact, setup.artifact_sha256
+    model_weights, join_records = setup.model_weights, setup.join_records
+    groups, aggregate_threads, identity = setup.groups, setup.threads, setup.identity
     leaves_document = None
-    identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
-    job = {
-        "reduce": stage == "all" and not by_blocks,
-        "artifact_sha256": artifact_sha256,
-        "join_sha256": [t.sha256 for t in join_tables],
-        "joined": frozenset(j.name for j in cfg.join),
-        "steps": list(enumerate(cfg.step, 1)),
-        "leaf_file": None,
-    }
-    if plan.leaves_manifest_path is not None:
-        targets = leaf_format.TargetTable.from_frame(
-            artifact.frame, artifact.schema.id_fields
-        )
+    if setup.start is not None:
         # Nothing has been created under the output directory so far.
         # The config, the level names and the model weights are checked.
-        leaves_document = _begin_leaves(
-            cfg, plan, targets, identity, aggregate_threads, join_records
-        )
-        job["leaf_file"] = {
-            # read here and sent along, because a worker that is spawned
-            # imports the module afresh
-            "targets_per_group": leaves_document["targets_per_group"],
-            "target_digest": targets.digest,
-            "aggregation": identity,
-            "aggregation_digest": leaves_document["aggregation_digest"],
-        }
-    common_task = (
-        cfg.tree.levels,
-        cfg.data,
-        cfg.weights.weight if cfg.weights is not None else None,
-        cfg.policies,
-        cfg.stats,
-        job,
-    )
-    if cfg.tree.store is None:
-        tasks = [(leaf, *common_task) for (leaf,) in groups]
-        process, name = _process_leaf, (lambda task: "/".join(task[0].values))
-    else:
-        read = _group_read(cfg, plan, artifact)
-        tasks = [(group, *common_task, read(group)) for group in groups]
-        process, name = _process_group, _group_name
-    initargs = (
-        cfg.weights.dir if cfg.weights is not None else None,
-        cfg.weights.stem if cfg.weights is not None else None,
-        model_weights,
-        readers,
-        list(cfg.join),
-        _computed_with(cfg),
-    )
+        leaves_document = _begin_leaves(plan, setup.start, setup.targets)
+    tasks, process, name = _tasks(cfg, plan, setup)
+    initargs = setup.initargs
     # the log states which code ran: an editable install picks up
     # whatever is on disk at launch, so the file path plus this marker
     # ties a run to a pipeline build
@@ -2723,7 +2787,7 @@ def _claimed_elsewhere(leaves_dir: Path, own: Path, files: list[str]) -> None:
             )
 
 
-def _begin_leaves(
+def _leaves_start(
     cfg: MonteCarloPipelineConfig,
     plan: PipelinePlan,
     targets: leaf_format.TargetTable,
@@ -2731,13 +2795,11 @@ def _begin_leaves(
     threads: dict,
     join_records: Sequence[dict] = (),
 ) -> dict:
-    """Write the target table and the leaves manifest of this stem,
-    marked incomplete, and return the manifest. It lists the leaf files
-    the run is about to write, so that no run under another stem writes
-    over them, even if this one is killed."""
-    path = plan.leaves_manifest_path
-    leaves_dir = path.parent
-    document = {
+    """The leaves manifest of this stem as `_begin_leaves` writes it,
+    marked incomplete, listing the leaf files the run is about to
+    write."""
+    leaves_dir = plan.leaves_manifest_path.parent
+    return {
         "complete": False,
         "format_version": leaf_format.FORMAT_VERSION,
         "manifest_version": leaf_format.MANIFEST_VERSION,
@@ -2776,6 +2838,17 @@ def _begin_leaves(
             for leaf in plan.leaves
         ],
     }
+
+
+def _begin_leaves(
+    plan: PipelinePlan, document: dict, targets: leaf_format.TargetTable
+) -> dict:
+    """Write the target table and ``document``, the leaves manifest of
+    this stem as `_leaves_start` gives it, and return it. It lists the
+    leaf files the run is about to write, so that no run under another
+    stem writes over them, even if this one is killed."""
+    path = plan.leaves_manifest_path
+    leaves_dir = path.parent
     files = [entry["file"] for entry in document["leaves"]]
     if leaves_dir.exists():
         _claimed_elsewhere(leaves_dir, path, files)
@@ -2799,10 +2872,26 @@ def _finish_leaves(
     common: Optional[dict],
     units: Optional[dict] = None,
 ) -> None:
-    """Write the leaves manifest again, complete, with the accounting
-    of every leaf in plan order. ``common`` is what `_split_targets`
-    found every leaf shares, ``outcomes`` hold what each adds, and
-    ``units`` are those `_units_stated` found, written where not None."""
+    """Write the leaves manifest again, complete, as `_complete_leaves`
+    gives it."""
+    leaf_format.write_json(
+        plan.leaves_manifest_path,
+        _complete_leaves(plan, document, outcomes, files, common, units),
+    )
+
+
+def _complete_leaves(
+    plan: PipelinePlan,
+    document: dict,
+    outcomes: list[dict],
+    files: dict,
+    common: Optional[dict],
+    units: Optional[dict] = None,
+) -> dict:
+    """The leaves manifest, complete, with the accounting of every leaf
+    in plan order. ``common`` is what `_split_targets` found every leaf
+    shares, ``outcomes`` hold what each adds, and ``units`` are those
+    `_units_stated` found, written where not None."""
     by_leaf = {tuple(o["leaf"]): o for o in outcomes}
     schema = files[plan.leaves[0].values]["schema"]
     profiles: list[dict] = []
@@ -2846,20 +2935,17 @@ def _finish_leaves(
         document = {**document, "joins": _with_missing(document["joins"], entries)}
     if "steps" in document:
         document = {**document, "steps": _with_bounded(document["steps"], entries)}
-    leaf_format.write_json(
-        plan.leaves_manifest_path,
-        {
-            **document,
-            "complete": True,
-            "target_coverage": common,
-            **({"units": units} if units is not None else {}),
-            "leaves": entries,
-            "schema": schema,
-            "rows_per_group": rows_per_group.tolist(),
-            "profiles": profiles,
-            "package_versions": collect_package_versions(),
-        },
-    )
+    return {
+        **document,
+        "complete": True,
+        "target_coverage": common,
+        **({"units": units} if units is not None else {}),
+        "leaves": entries,
+        "schema": schema,
+        "rows_per_group": rows_per_group.tolist(),
+        "profiles": profiles,
+        "package_versions": collect_package_versions(),
+    }
 
 
 def _refused_run(
