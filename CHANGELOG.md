@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A dry run of stage "all" or "aggregate" plans the reduce's blocks from a leaf it aggregates and writes nothing of, and at stage "all" refuses a plan the reduce would refuse, in the time of one leaf rather than after the aggregate.
+- A reduce's plan says what its largest row group needs of the memory a worker has.
 - A file run refuses to subtract two files whose units differ, and records the units of its values in both manifests.
 - `WeightsArtifact.load` refuses a weights table whose sha256 is not the one its manifest records.
   Every weights folder `examples/montecarlo/runs/build_crop_weights.py` wrote records no sha256 and has to be built again. The leaves aggregated with one of them have to be aggregated again.

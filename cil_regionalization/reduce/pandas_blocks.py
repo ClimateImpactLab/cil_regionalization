@@ -186,6 +186,12 @@ def kept_share(request: ReduceRequest) -> float:
     return kept / total if total else 0.0
 
 
+def unit_needs(rows_per_group, share: float, row_bytes: float) -> np.ndarray:
+    """The bytes each row group is planned to take, its rows kept at
+    ``share`` and counted as ``row_bytes`` a row."""
+    return np.asarray(rows_per_group, dtype=np.float64) * share * row_bytes
+
+
 def choose_blocks(
     rows_per_group, share: float, bytes_per_worker: float, row_bytes: float
 ) -> list[tuple[int, int]]:
@@ -195,7 +201,7 @@ def choose_blocks(
     nothing, so the empty groups before the first that holds rows are
     left out, and a later empty group joins the block before it.
     Raises if one group alone does not fit."""
-    need = np.asarray(rows_per_group, dtype=np.float64) * share * row_bytes
+    need = unit_needs(rows_per_group, share, row_bytes)
     if len(need) and need.max() > bytes_per_worker:
         raise _TooSmall(float(need.max()))
     blocks: list[tuple[int, int]] = []
@@ -308,17 +314,19 @@ class PandasBlocks(ReduceBackend):
                 "groups_in_largest_block": max((b - a for a, b in blocks), default=0),
             }
         per_worker = self.options.memory_gb * 1e9 / n_workers
+        # the row groups between two starts go into a block whole
+        units = (
+            np.asarray(request.rows_per_group, dtype=np.float64)
+            if starts is None
+            else np.add.reduceat(
+                np.asarray(request.rows_per_group, dtype=np.float64), starts
+            )
+        )
         try:
             if starts is None:
-                blocks = choose_blocks(
-                    request.rows_per_group, share, per_worker, row_bytes
-                )
+                blocks = choose_blocks(units, share, per_worker, row_bytes)
             else:
-                # the row groups between two starts go into a block whole
                 bounds = np.append(starts, len(kept)).tolist()
-                units = np.add.reduceat(
-                    np.asarray(request.rows_per_group, dtype=np.float64), starts
-                )
                 blocks = [
                     (bounds[a], bounds[b])
                     for a, b in choose_blocks(units, share, per_worker, row_bytes)
@@ -337,11 +345,13 @@ class PandasBlocks(ReduceBackend):
                 f"smallest budget that runs with {n_workers} workers is "
                 f"{needed:.3g} GB."
             ) from None
+        needs = unit_needs(units, share, row_bytes)
         return {
             "by": "estimate",
             "blocks": blocks,
             "n_workers": max(1, min(n_workers, len(blocks))),
             "per_worker_gb": per_worker / 1e9,
+            "largest_unit_gb": float(needs.max()) / 1e9 if len(needs) else 0.0,
             "share": share,
             "row_bytes": row_bytes,
             "rows_in_largest_block": int(
@@ -369,6 +379,17 @@ class PandasBlocks(ReduceBackend):
                 f"reduce: pandas, {self.options.memory_gb:g} GB over "
                 f"{plan['n_workers']} workers, "
                 f"{plan['per_worker_gb']:.3g} GB a worker"
+            )
+            largest = (
+                f"the largest row group, of {per_group} "
+                f"{'target' if per_group == 1 else 'targets'},"
+                if request.regroup is None
+                else "the largest block that splits no group of targets"
+            )
+            margin = (
+                f"  {largest} needs {plan['largest_unit_gb']:.3g} GB of the "
+                f"{plan['per_worker_gb']:.3g} GB a worker has, "
+                f"{plan['largest_unit_gb'] / plan['per_worker_gb']:.2f} of it"
             )
             allowed = (
                 (["each dimension of a leaf"] if request.dimensions else [])
@@ -420,6 +441,7 @@ class PandasBlocks(ReduceBackend):
             "kept_share": plan["share"],
             "text": [
                 budget,
+                *([] if declared else [margin]),
                 f"  {n_blocks} blocks of up to "
                 f"{plan['groups_in_largest_block'] * per_group} targets and "
                 f"{plan['rows_in_largest_block']:,} rows",

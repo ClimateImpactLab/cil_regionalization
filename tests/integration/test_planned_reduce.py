@@ -1,0 +1,312 @@
+"""A dry run of stage "all" or "aggregate" plans the blocks of the
+reduce from a leaf it aggregates and writes nothing of, by the reduce's
+own code, so a budget the reduce refuses is refused before the
+aggregate runs.
+
+The plan from one leaf rests on a leaf's rows depending on its source's
+structure and its weights and not on its values, and the tests of
+`TestTheLayout` pin that.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import pyarrow.parquet as pq
+import pytest
+
+from cil_regionalization.pipelines.montecarlo import (
+    MonteCarloPipelineConfig,
+    _load_leaves_document,
+    _model_weights,
+    _reduce_request,
+    get_backend,
+    resolve_plan,
+    run_pipeline,
+)
+
+from . import test_montecarlo_pipeline as pipeline_tests
+from .test_file_units import _raw as _netcdf_raw
+from .test_file_units import _tree as _netcdf_tree
+from .test_montecarlo_pipeline import (
+    _LEVELS,
+    SOURCE_VERSION,
+    _build_tree,
+    _leaves_cfg,
+    _weights_artifact,
+)
+
+
+@pytest.fixture
+def weights_dir(tmp_path: Path) -> Path:
+    return _weights_artifact(tmp_path, ["T1", "T2"])
+
+
+@pytest.fixture(autouse=True)
+def one_target_a_group(monkeypatch):
+    """Two targets make two row groups."""
+    from cil_regionalization import leaves
+
+    monkeypatch.setattr(leaves, "TARGETS_PER_GROUP", 1)
+
+
+_SAID = re.compile(
+    r"  reduce: planned from leaf k0/z0, aggregated here in [0-9.]+ s and not "
+    r"written\. The plan takes every leaf to hold these 2 targets and these "
+    r"rows inside the windows\. The reduce plans again from the leaves the "
+    r"aggregate writes\."
+)
+_TOO_SMALL = 1e-9
+
+
+def _paths(root: Path) -> dict:
+    """Every path under ``root``, a file by its sha256 and a folder by
+    None, so a folder made empty counts as a write too."""
+    return {
+        str(p.relative_to(root)): (
+            hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+        )
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def _reduce_lines(cfg: MonteCarloPipelineConfig) -> list[str]:
+    """The lines the reduce plans its blocks with, from the leaves the
+    run wrote, as a dry run's summary shows them."""
+    plan = resolve_plan(cfg, "reduce")
+    document, _ = _load_leaves_document(plan.leaves_manifest_path)
+    request, _ = _reduce_request(cfg, plan, document, _model_weights(cfg))
+    return [
+        f"  {line.strip()}"
+        for line in get_backend(cfg.reduce).describe(request)["text"]
+    ]
+
+
+def _planned(lines: list[str]) -> list[str]:
+    """The lines a dry run gave after the one that says which leaf it
+    planned from."""
+    said = next(i for i, line in enumerate(lines) if _SAID.fullmatch(line))
+    return lines[said + 1 :]
+
+
+class TestThePlan:
+    def test_the_dry_run_plans_the_blocks_the_reduce_plans_and_writes_nothing(
+        self, weights_dir, tmp_path
+    ):
+        """It went red with the blocks planned only once the leaves are
+        written."""
+        raw, _ = pipeline_tests.TestPooledYears._raw(weights_dir, tmp_path)
+        cfg = MonteCarloPipelineConfig.model_validate(raw)
+        before = _paths(tmp_path)
+        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
+        assert _paths(tmp_path) == before
+        planned = _planned(lines)
+        run_pipeline(cfg)
+        assert planned == _reduce_lines(cfg)
+
+    def test_a_budget_the_reduce_refuses_is_refused_before_any_leaf_is_written(
+        self, weights_dir, tmp_path
+    ):
+        """The same refusal the reduce gives once the leaves are written.
+        It went red with the dry run refusing nothing."""
+        raw, out = pipeline_tests.TestPooledYears._raw(
+            weights_dir, tmp_path, memory_gb=_TOO_SMALL
+        )
+        cfg = MonteCarloPipelineConfig.model_validate(raw)
+        before = _paths(tmp_path)
+        with pytest.raises(
+            ValueError,
+            match=r"^pipeline: the run is refused before any leaf is written, "
+            r"since its reduce refuses the blocks: \[reduce.pandas\] memory_gb = "
+            r"1e-09 gives each of 1 workers",
+        ) as refused:
+            run_pipeline(cfg, dry_run=True)
+        assert _paths(tmp_path) == before
+        reason = str(refused.value).split("refuses the blocks: ", 1)[1]
+        with pytest.raises(ValueError) as after:
+            run_pipeline(cfg)
+        assert str(after.value).startswith(reason)
+        assert (out / "leaves").exists()
+
+    def test_stage_aggregate_says_the_reduce_refuses_and_does_not_refuse(
+        self, weights_dir, tmp_path
+    ):
+        """A later reduce may be given another config. It went red with
+        nothing said of the reduce."""
+        raw, _ = pipeline_tests.TestPooledYears._raw(
+            weights_dir, tmp_path, memory_gb=_TOO_SMALL
+        )
+        cfg = MonteCarloPipelineConfig.model_validate(raw)
+        before = _paths(tmp_path)
+        lines = (
+            run_pipeline(cfg, dry_run=True, stage="aggregate").summary().splitlines()
+        )
+        assert _paths(tmp_path) == before
+        assert lines[-1].startswith(
+            "  reduce: a stage 'reduce' with this config refuses these blocks: "
+            "[reduce.pandas] memory_gb = 1e-09 gives each of 1 workers"
+        )
+
+    def test_stage_aggregate_with_no_budget_says_the_blocks_are_not_planned(
+        self, weights_dir, tmp_path
+    ):
+        tree, out = tmp_path / "tree", tmp_path / "out"
+        _build_tree(tree, _LEVELS)
+        lines = (
+            run_pipeline(
+                _leaves_cfg(weights_dir, tree, out), dry_run=True, stage="aggregate"
+            )
+            .summary()
+            .splitlines()
+        )
+        assert lines[-1].startswith(
+            "  reduce: the blocks are not planned: reducing leaves by blocks "
+            "needs a memory budget"
+        )
+
+    def test_per_year_says_the_refusal_and_does_not_refuse_on_it(
+        self, weights_dir, tmp_path
+    ):
+        """Under per_year a leaf may hold part of its window, so the plan
+        from one leaf is not the reduce's. It went red with nothing said
+        of the reduce."""
+        raw, _ = pipeline_tests.TestPerYear._raw(
+            weights_dir, tmp_path, memory_gb=_TOO_SMALL
+        )
+        cfg = MonteCarloPipelineConfig.model_validate(raw)
+        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
+        assert lines[-2].startswith(
+            "  reduce: with every leaf as this one, the plan is refused: "
+            "[reduce.pandas] memory_gb = 1e-09"
+        )
+        assert lines[-1] == (
+            "  reduce: the dry run does not refuse on it. Under "
+            "stats.time_reduction = 'per_year' a leaf may hold part of its "
+            "window, so its rows inside it need not be this leaf's."
+        )
+
+
+class TestTheLayout:
+    """A leaf's rows depend on its source's structure and its weights,
+    not on its values, since the reader keeps every row, NaN included.
+    The plan from one leaf is exact by this. Each test fails if a reader
+    drops a row for its value."""
+
+    @staticmethod
+    def _layouts(out: Path) -> set:
+        document = json.loads(
+            (out / "leaves" / "statistics.leaves.manifest.json").read_text()
+        )
+        layouts = set()
+        for entry in document["leaves"]:
+            meta = pq.ParquetFile(out / "leaves" / entry["file"]).metadata
+            groups = tuple(
+                meta.row_group(g).num_rows for g in range(meta.num_row_groups)
+            )
+            layouts.add(
+                (
+                    groups,
+                    entry["rows_out"],
+                    entry["rows_zero_denominator"],
+                    entry["profile"],
+                )
+            )
+        return layouts
+
+    def test_a_parquet_leaf_with_no_value_in_places_keeps_its_rows(
+        self, weights_dir, tmp_path
+    ):
+        import pandas as pd
+
+        tree, out = tmp_path / "tree", tmp_path / "out"
+        _build_tree(tree, _LEVELS)
+        for leaf, unit, year in (("k0/z1", "u1", None), ("k1/z0", "u2", 2050)):
+            path = tree / leaf / "damages.parquet"
+            frame = pd.read_parquet(path)
+            at = frame["unit_id"] == unit
+            if year is not None:
+                at &= frame["year"] == year
+            frame.loc[at, "value"] = float("nan")
+            frame.to_parquet(path, index=False)
+        run_pipeline(_leaves_cfg(weights_dir, tree, out), stage="aggregate")
+        assert len(self._layouts(out)) == 1
+
+    def test_a_netcdf_leaf_with_no_value_in_places_keeps_its_rows(
+        self, weights_dir, tmp_path
+    ):
+        xr = pytest.importorskip("xarray")
+        tree = _netcdf_tree(tmp_path / "tree")
+        for leaf, region, year in (("k0/z1", 0, None), ("k1/z0", 1, 2050)):
+            for name in ("damages.nc4", "histclim.nc4"):
+                path = tree / leaf / name
+                with xr.open_dataset(path) as ds:
+                    held = ds.load()
+                at = held["spatial_thing"] == held["spatial_thing"].values[region]
+                if year is not None:
+                    at = at & (held["year"] == year)
+                held["value"] = held["value"].where(~at)
+                held.to_netcdf(path)
+        out = tmp_path / "out"
+        raw = _netcdf_raw(weights_dir, tree, out, write_leaves=True)
+        run_pipeline(MonteCarloPipelineConfig.model_validate(raw), stage="aggregate")
+        assert len(self._layouts(out)) == 1
+
+
+def test_the_command_line_refuses_each_option_where_it_reads_nothing(
+    weights_dir, tmp_path, capsys
+):
+    from cil_regionalization.pipelines.montecarlo import main
+
+    tree, out = tmp_path / "tree", tmp_path / "out"
+    _build_tree(tree, _LEVELS)
+    cfg_path = tmp_path / "pipeline.toml"
+    cfg_path.write_text(
+        f"""
+[weights]
+dir = "{weights_dir}"
+weight = "area"
+
+[tree]
+root = "{tree}"
+levels = ["kumquat", "zeppelin"]
+filename = "damages.parquet"
+
+[tree.expect]
+kumquat = ["k0", "k1"]
+zeppelin = ["z0", "z1", "z2"]
+
+[data]
+kind = "extensive"
+version = "{SOURCE_VERSION}"
+
+[stats]
+sample_dims = ["kumquat", "zeppelin"]
+time_col = "year"
+quantile_method = "linear"
+summation = "fast"
+time_reduction = "pooled"
+windows = [[2050, 2051]]
+
+[output]
+dir = "{out}"
+write_leaves = true
+
+[reduce.pandas]
+memory_gb = 1
+"""
+    )
+    for argv, said in (
+        (
+            ["--dry-run", "--leaves-from", str(cfg_path)],
+            "--leaves-from goes with a regroup config",
+        ),
+    ):
+        with pytest.raises(SystemExit):
+            main([str(cfg_path), *argv])
+        assert said in capsys.readouterr().err
+    assert main([str(cfg_path), "--dry-run"]) == 0
+    assert "reduce: planned from leaf k0/z0" in capsys.readouterr().out
+    assert not out.exists()
