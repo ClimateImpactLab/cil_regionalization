@@ -1554,7 +1554,8 @@ class _Aggregation:
     """What a run aggregates its leaves with, made before its first leaf
     is read and before anything is written. ``start`` is the leaves
     manifest `_begin_leaves` writes, or None for a run that writes no
-    leaves."""
+    leaves. ``join_tables`` is empty except in a dry run, which
+    aggregates its leaf in this process with the tables it checked."""
 
     artifact: Optional["WeightsArtifact"]
     artifact_sha256: Optional[dict]
@@ -1567,6 +1568,7 @@ class _Aggregation:
     start: Optional[dict]
     common_task: tuple
     initargs: tuple
+    join_tables: tuple = ()
 
 
 def _aggregation(
@@ -1579,8 +1581,9 @@ def _aggregation(
 ) -> _Aggregation:
     """What a run at ``stage`` aggregates its leaves with. Under
     ``lay_out_only`` a leaf is laid out and nothing of it is written,
-    as a dry run aggregates one. Raises if the tree's level names and
-    the weights' id fields collide, or a join is refused."""
+    as a dry run aggregates one, and the join tables are kept for it.
+    Raises if the tree's level names and the weights' id fields
+    collide, or a join is refused."""
     artifact, artifact_sha256 = (
         _load_artifact(cfg.weights.dir, cfg.weights.stem)
         if cfg.weights is not None
@@ -1657,6 +1660,7 @@ def _aggregation(
         start=start,
         common_task=common_task,
         initargs=initargs,
+        join_tables=tuple(join_tables) if lay_out_only else (),
     )
 
 
@@ -1727,8 +1731,13 @@ def run_pipeline(
         _check_methods_supported(cfg, backend)
         warming = _warming_levels(cfg, plan)
     if dry_run:
-        notes = _blocks_planned(cfg, plan, stage, by_blocks, warming, read_every_leaf)
-        if cfg.join:
+        notes, setup = _blocks_planned(
+            cfg, plan, stage, by_blocks, warming, read_every_leaf
+        )
+        if cfg.join and setup is not None:
+            # checked once, by the setup the leaf was aggregated with
+            notes = notes + _join_notes(setup.join_records)
+        elif cfg.join:
             artifact = (
                 _load_artifact(cfg.weights.dir, cfg.weights.stem)[0]
                 if cfg.weights is not None
@@ -3552,7 +3561,7 @@ class _LeafPlanning:
             for i, group in enumerate(self.setup.groups)
             for leaf in group
         }
-        _init_worker(*self.setup.initargs)
+        _init_worker(*self.setup.initargs, loaded=self.setup)
         started = time.monotonic()
         self.aggregated = self._aggregate(self.tasks[0])
         self.seconds = time.monotonic() - started
@@ -3751,16 +3760,18 @@ def _blocks_planned(
     by_blocks: bool,
     warming: Optional[WarmingLevels],
     read_every_leaf: bool,
-) -> list[str]:
+) -> tuple[list[str], Optional[_Aggregation]]:
     """What a dry run of stage 'all' or 'aggregate' says of the blocks a
     reduce of the leaves it would write takes, planned by the reduce's
-    code from leaves the dry run aggregates and writes nothing of. A
-    run that writes no leaves, or reduces without blocks, has none to
-    plan. Raises at stage 'all' where the reduce refuses a plan the dry
-    run made as the reduce would. At stage 'aggregate' it says so and
-    does not refuse, since a later reduce may be given another config."""
+    code from leaves the dry run aggregates and writes nothing of, with
+    the setup it aggregated them with, or None where it aggregated
+    none. A run that writes no leaves, or reduces without blocks, has
+    none to plan. Raises at stage 'all' where the reduce refuses a plan
+    the dry run made as the reduce would. At stage 'aggregate' it says
+    so and does not refuse, since a later reduce may be given another
+    config."""
     if plan.leaves_manifest_path is None or (stage == "all" and not by_blocks):
-        return []
+        return [], None
     heading = (
         f"reduce: {_from_leaf_files(cfg)[0]} takes the statistics from the "
         f"leaf files, by blocks, after every leaf is written"
@@ -3773,14 +3784,14 @@ def _blocks_planned(
             heading,
             "reduce: the blocks are not planned, since the run is refused "
             "before any leaf is read",
-        ]
+        ], None
     backend = get_backend(cfg.reduce)
     if stage == "aggregate":
         try:
             backend.check_options()
             _check_methods_supported(cfg, backend)
         except ValueError as error:
-            return [heading, f"reduce: the blocks are not planned: {error}"]
+            return [heading, f"reduce: the blocks are not planned: {error}"], None
         warming = _warming_levels(cfg, plan)
     model_weights = _model_weights(cfg)
 
@@ -3792,7 +3803,7 @@ def _blocks_planned(
 
     planning = _LeafPlanning(cfg, plan, stage, by_blocks)
     try:
-        return [heading] + _planned_lines(planning, plan_with, read_every_leaf)
+        lines = [heading] + _planned_lines(planning, plan_with, read_every_leaf)
     except _PlanRefused as refused:
         if stage == "all":
             for line in [heading, *refused.lines]:
@@ -3801,12 +3812,13 @@ def _blocks_planned(
                 f"pipeline: the run is refused before any leaf is written, "
                 f"since its reduce refuses the blocks: {refused}"
             ) from None
-        return [
+        lines = [
             heading,
             *refused.lines,
             f"reduce: a stage 'reduce' with this config refuses these "
             f"blocks: {refused}",
         ]
+    return lines, planning.setup
 
 
 def _run_reduce(
@@ -4234,20 +4246,28 @@ def _init_worker(
     readers: int = 1,
     joins: Sequence[JoinConfig] = (),
     computed_with: frozenset[str] = frozenset(),
+    *,
+    loaded: Optional[_Aggregation] = None,
 ) -> None:
     # a spawned worker starts with the pools of the environment that
     # launched it, so each one sets its own share of the allotment
     _WORKER_STATE["threads"] = pin_reader_threads(readers)
+    # a dry run aggregates in the process that loaded the weights and
+    # the tables, and takes them from its setup
     _WORKER_STATE["artifact"], _WORKER_STATE["artifact_sha256"] = (
-        _load_artifact(weights_dir, weights_stem)
+        (loaded.artifact, loaded.artifact_sha256)
+        if loaded is not None
+        else _load_artifact(weights_dir, weights_stem)
         if weights_dir is not None
         else (None, None)
     )
     _WORKER_STATE["targets"] = None
     _WORKER_STATE["model_weights"] = model_weights
-    _WORKER_STATE["joins"] = [
-        load_table(j, numeric=j.name in computed_with) for j in joins
-    ]
+    _WORKER_STATE["joins"] = (
+        list(loaded.join_tables)
+        if loaded is not None
+        else [load_table(j, numeric=j.name in computed_with) for j in joins]
+    )
 
 
 def _read_leaf(

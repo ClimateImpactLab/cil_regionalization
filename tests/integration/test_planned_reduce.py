@@ -421,6 +421,39 @@ class TestTheLayout:
         assert len(self._layouts(out)) == 1
 
 
+class TestOneLoad:
+    """A dry run that plans from a leaf loads the weights and each join
+    table once, for the join checks, the leaf and the join notes alike."""
+
+    def test_a_dry_run_loads_the_weights_and_each_table_once(
+        self, weights_dir, tmp_path, monkeypatch
+    ):
+        """It went red with each loaded three times."""
+        from .test_ratio_leaves import _raw as _ratio_raw
+
+        cfg = MonteCarloPipelineConfig.model_validate(_ratio_raw(tmp_path, weights_dir))
+        calls = {"load_table": 0, "_load_artifact": 0}
+        for name in calls:
+
+            def counted(*args, _inner=getattr(montecarlo, name), _name=name, **kw):
+                calls[_name] += 1
+                return _inner(*args, **kw)
+
+            monkeypatch.setattr(montecarlo, name, counted)
+        lines = run_pipeline(cfg, dry_run=True, stage="aggregate").summary()
+        assert calls == {"load_table": 1, "_load_artifact": 1}
+        assert "reduce: planned from leaf k0/z0" in lines
+        monkeypatch.undo()
+        plan = resolve_plan(cfg, "aggregate")
+        artifact = montecarlo._load_artifact(cfg.weights.dir, cfg.weights.stem)[0]
+        notes = montecarlo._join_notes(
+            montecarlo._joins_checked(cfg, plan, artifact)[0]
+        )
+        assert [line.strip() for line in lines.splitlines()[-len(notes) :]] == [
+            note.strip() for note in notes
+        ]
+
+
 def test_the_command_line_refuses_each_option_where_it_reads_nothing(
     weights_dir, tmp_path, capsys
 ):
