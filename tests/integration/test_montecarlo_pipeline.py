@@ -2887,6 +2887,12 @@ class TestStages:
         assert plan.summary().splitlines() == [
             "pipeline plan: 6 declared leaves",
             f"  leaves     -> {manifest}",
+            "  reduce: the blocks a stage 'reduce' of these leaves takes with "
+            "this config",
+            "  reduce: the blocks are not planned: reducing leaves by blocks "
+            "needs a memory budget. Set [reduce.pandas] memory_gb to what all "
+            "the workers may hold together, or declare the size of a block in "
+            "targets_per_block.",
         ]
         plan = run_pipeline(cfg, dry_run=True)
         assert plan.summary().splitlines() == [
@@ -4177,6 +4183,8 @@ class TestReduce:
             f"  manifest   -> {out / 'again.manifest.json'}",
             f"  leaves     -> {out / 'leaves' / 'statistics.leaves.manifest.json'}",
             "  reduce: pandas, 8e-06 GB over 1 workers, 8e-06 GB a worker",
+            "  the largest row group, of 1 target, needs 7.68e-06 GB of the "
+            "8e-06 GB a worker has, 0.96 of it",
             "  2 blocks of up to 1 targets and 24 rows",
             "  2 opens a leaf, 12 in all",
             "  sized at 320 bytes a row, 240 and 40 for each dimension of a "
@@ -4610,17 +4618,21 @@ class TestPooledYears:
         )
         assert "use stage 'all'" not in str(refused.value)
 
-    def test_a_dry_run_with_the_weights_table_gone_still_returns(
+    def test_a_dry_run_with_the_weights_table_gone_is_refused_as_the_run_is(
         self, weights_dir, tmp_path
     ):
+        """The dry run sets the run up as the run does, to aggregate a
+        leaf, so it stops where the run would, and writes nothing."""
         raw, out = self._raw(weights_dir, tmp_path, weighted=True)
         cfg = MonteCarloPipelineConfig.model_validate(raw)
         run_pipeline(cfg)
-        Path(raw["stats"]["model_weights"]).unlink()
-        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
-        assert lines[-1].startswith(
-            "  the leaves on disk now do not say how the blocks will be sized: "
-        )
+        table = Path(raw["stats"]["model_weights"])
+        table.unlink()
+        before = sorted(p.name for p in out.iterdir())
+        for dry_run in (True, False):
+            with pytest.raises(FileNotFoundError, match=table.name):
+                run_pipeline(cfg, dry_run=dry_run)
+            assert sorted(p.name for p in out.iterdir()) == before
 
     def test_configs_that_cannot_pool_the_years_are_refused_when_read(
         self, weights_dir, tmp_path
@@ -4721,12 +4733,11 @@ class TestPooledYears:
             e["sha256"] for e in means["leaves"]
         ]
 
-    def test_the_dry_run_of_stage_all_says_when_the_blocks_are_sized(
+    def test_the_dry_run_of_stage_all_plans_the_blocks_from_a_leaf(
         self, weights_dir, tmp_path
     ):
         raw, out = self._raw(weights_dir, tmp_path, memory_gb=_ONE_POOLED_GROUP_GB)
         cfg = MonteCarloPipelineConfig.model_validate(raw)
-        plan = run_pipeline(cfg, dry_run=True)
         head = [
             "pipeline plan: 6 declared leaves",
             f"  statistics -> {out / 'statistics.parquet'}",
@@ -4735,31 +4746,25 @@ class TestPooledYears:
             "  reduce: stats.time_reduction = 'pooled' takes the statistics from the leaf "
             "files, by blocks, after every leaf is written",
         ]
-        assert plan.summary().splitlines() == head + [
-            "  the blocks are sized once the leaves are written",
+        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
+        assert lines[:5] == head
+        assert lines[5].startswith(
+            "  reduce: planned from leaf k0/z0, aggregated here in "
+        )
+        assert lines[6:9] == [
+            "  reduce: pandas, 1.6e-05 GB over 1 workers, 1.6e-05 GB a worker",
+            "  the largest row group, of 1 target, needs 1.54e-05 GB of the "
+            "1.6e-05 GB a worker has, 0.96 of it",
+            "  2 blocks of up to 1 targets and 48 rows",
         ]
+        assert "with 1 of a group's rows kept, each with its year." in lines[10]
         assert not out.exists()
 
         run_pipeline(cfg)
         before = sorted(p.name for p in out.iterdir())
-        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
-        assert lines[:5] == head
-        assert lines[5:8] == [
-            "  with the leaves on disk now, which this run writes again:",
-            "  reduce: pandas, 1.6e-05 GB over 1 workers, 1.6e-05 GB a worker",
-            "  2 blocks of up to 1 targets and 48 rows",
-        ]
-        assert "with 1 of a group's rows kept, each with its year." in lines[9]
+        again = run_pipeline(cfg, dry_run=True).summary().splitlines()
+        assert again[:5] == head and again[6:] == lines[6:]
         assert sorted(p.name for p in out.iterdir()) == before
-
-        raw["policies"] = {"on_zero_weight": "skip"}
-        other = MonteCarloPipelineConfig.model_validate(raw)
-        lines = run_pipeline(other, dry_run=True).summary().splitlines()
-        assert lines[:5] == head and len(lines) == 6
-        assert lines[5].startswith(
-            "  the leaves on disk now do not say how the blocks will be sized: "
-            "the leaves were aggregated with policies"
-        )
 
     def test_the_module_entry_point_runs_both_passes(
         self, weights_dir, tmp_path, capsys
@@ -4807,9 +4812,8 @@ memory_gb = 1
 """
         )
         assert main([str(cfg_path), "--dry-run"]) == 0
-        assert "the blocks are sized once the leaves are written" in (
-            capsys.readouterr().out
-        )
+        assert "reduce: planned from leaf k0/z0" in capsys.readouterr().out
+        assert not out.exists()
         assert main([str(cfg_path)]) == 0
         printed = capsys.readouterr().out
         assert "reduce: pandas, 1 GB over 1 workers" in printed
@@ -5084,18 +5088,21 @@ class TestPerYear:
                     )
             assert not out.exists()
 
-    def test_the_dry_run_says_when_the_blocks_are_sized(self, weights_dir, tmp_path):
+    def test_the_dry_run_plans_the_blocks_from_a_leaf(self, weights_dir, tmp_path):
         raw, out = self._raw(weights_dir, tmp_path)
         lines = (
             run_pipeline(MonteCarloPipelineConfig.model_validate(raw), dry_run=True)
             .summary()
             .splitlines()
         )
-        assert lines[-2:] == [
+        assert lines[4] == (
             "  reduce: stats.time_reduction = 'per_year' takes the statistics "
-            "from the leaf files, by blocks, after every leaf is written",
-            "  the blocks are sized once the leaves are written",
-        ]
+            "from the leaf files, by blocks, after every leaf is written"
+        )
+        assert lines[5].startswith(
+            "  reduce: planned from leaf k0/z0, aggregated here in "
+        )
+        assert lines[6].startswith("  reduce: pandas, 1 GB over 1 workers")
         assert not out.exists()
 
 
@@ -5950,16 +5957,14 @@ class TestWarmingLevels:
         raw, out = self._raw(weights_dir, tmp_path)
         cfg = MonteCarloPipelineConfig.model_validate(raw)
         lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
-        assert lines[-2:] == [
+        heading = (
             "  reduce: [stats.warming_levels] takes the statistics from the "
-            "leaf files, by blocks, after every leaf is written",
-            "  the blocks are sized once the leaves are written",
-        ]
+            "leaf files, by blocks, after every leaf is written"
+        )
+        said = lines.index(heading) + 1
+        assert lines[said].startswith("  reduce: planned from leaf b0/r45/m0, ")
+        assert lines[said + 1].startswith("  reduce: pandas, 1 GB over 1 workers")
         assert not out.exists()
-        run_pipeline(cfg)
-        lines = run_pipeline(cfg, dry_run=True).summary().splitlines()
-        assert "  with the leaves on disk now, which this run writes again:" in lines
-        assert any(line.startswith("  reduce: pandas, 1 GB") for line in lines)
 
 
 class TestOrderedIndex:

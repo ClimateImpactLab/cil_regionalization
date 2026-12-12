@@ -40,12 +40,18 @@ from cil_regionalization.pipelines.combine import (
 )
 from cil_regionalization.pipelines.montecarlo import (
     _PLAIN_MEDIAN_MEANING,
+    MonteCarloPipelineConfig,
     PipelineOutputConfig,
     PipelineResult,
     RunConfig,
     StatsConfig,
     WeightsRef,
     _check_methods_supported,
+    _LeafPlanning,
+    _planned_lines,
+    _PlanRefused,
+    load_pipeline_config,
+    resolve_plan,
     _load_artifact,
     _load_leaves_document,
     _log_memory,
@@ -250,9 +256,24 @@ def _basis(
 
 
 def _plan(cfg: RegroupPipelineConfig) -> dict:
-    """The run, the request and what the records need."""
+    """The run, the request and what the records need, from the leaves
+    manifest the config names and the target table beside it."""
     path = Path(cfg.regroup.leaves_manifest)
     document, sha256 = _read_leaves(path)
+    targets = leaf_format.TargetTable.read(path.parent / document["targets"]["file"])
+    return _plan_of(cfg, path, document, sha256, targets)
+
+
+def _plan_of(
+    cfg: RegroupPipelineConfig,
+    path: Path,
+    document: dict,
+    sha256: Optional[str],
+    targets: leaf_format.TargetTable,
+) -> dict:
+    """The run, the request and what the records need, from ``document``,
+    the leaves manifest at ``path`` or the one a dry run builds before it
+    is written, whose ``sha256`` is then None, and its ``targets``."""
     kind = document["aggregation"]["kind"]
     if kind not in ("ratio", "extensive"):
         raise ValueError(
@@ -270,7 +291,6 @@ def _plan(cfg: RegroupPipelineConfig) -> dict:
             f"group are next to each other"
         )
     check_stats(cfg.stats, document)
-    targets = leaf_format.TargetTable.read(path.parent / document["targets"]["file"])
     lead = _leads(targets.ids, len(by))
     position = {ids: i for i, ids in enumerate(targets.ids)}
 
@@ -490,16 +510,10 @@ def _record(cfg: RegroupPipelineConfig, planned: dict) -> dict:
     }
 
 
-def run_regroup(
-    cfg: RegroupPipelineConfig, *, dry_run: bool = False, verify_leaves: bool = False
-) -> RegroupPlan | PipelineResult:
-    """The statistics of the groups of the run ``cfg`` names, or under
-    ``dry_run`` what would be regrouped and how the blocks are sized.
-    Nothing is written if a check fails."""
-    planned = _plan(cfg)
-    request, document = planned["request"], planned["document"]
-    backend = get_backend(cfg.reduce)
-    _check_methods_supported(cfg, backend)
+def _said(cfg: RegroupPipelineConfig, planned: dict, backend) -> list[str]:
+    """What a regroup says of itself before it reduces, its blocks as
+    the backend plans them."""
+    document = planned["document"]
     lines = [
         f"regroup: {planned['kind']} run of {len(document['leaves'])} leaves, "
         f"{planned['n_targets']} targets into {planned['n_groups']} groups by "
@@ -515,7 +529,89 @@ def run_regroup(
             f"{'is' if one else 'are'} measured by {'its' if one else 'their'} "
             f"weights (first: {', '.join(str(ids) for ids in measured[:3])})"
         )
-    lines += backend.describe(request)["text"]
+    return lines + backend.describe(planned["request"])["text"]
+
+
+def _planned_from(
+    cfg: RegroupPipelineConfig,
+    leaves_from: MonteCarloPipelineConfig,
+    backend,
+    read_every_leaf: bool,
+) -> list[str]:
+    """What a regroup of the leaves ``leaves_from`` writes would say of
+    itself, planned by this module's own code from a leaves manifest the
+    dry run builds of them before they are written. Raises where the
+    leaves are not the ones ``cfg`` names, and where its reduce refuses
+    a plan the dry run made as the reduce would."""
+    path = Path(cfg.regroup.leaves_manifest)
+    plan = resolve_plan(leaves_from, "aggregate")
+    if plan.leaves_manifest_path is None:
+        raise ValueError(
+            "the pipeline config writes no leaves, so there are none to "
+            "regroup. It writes them with output.write_leaves = true and "
+            "[weights]."
+        )
+    if plan.leaves_manifest_path.resolve() != path.resolve():
+        raise ValueError(
+            f"[regroup] leaves_manifest is {path}, and the pipeline config "
+            f"writes its leaves manifest at {plan.leaves_manifest_path}. The "
+            f"dry run plans the regroup of the leaves that config writes."
+        )
+    if plan.missing or plan.refusals:
+        raise ValueError(
+            f"the pipeline config's run is refused before any leaf is read, "
+            f"with {len(plan.missing)} of its {len(plan.leaves)} declared "
+            f"leaves missing on disk, so the regroup is not planned"
+        )
+    planning = _LeafPlanning(leaves_from, plan, "aggregate", False, stats=cfg.stats)
+
+    def plan_with(document: dict, targets) -> list[str]:
+        return _said(cfg, _plan_of(cfg, path, document, None, targets), backend)
+
+    try:
+        return _planned_lines(planning, plan_with, read_every_leaf)
+    except _PlanRefused as refused:
+        for line in refused.lines:
+            print(line, flush=True)
+        raise ValueError(
+            f"regroup: refused before the leaves it names are written, "
+            f"since its reduce refuses the blocks: {refused}"
+        ) from None
+
+
+def run_regroup(
+    cfg: RegroupPipelineConfig,
+    *,
+    dry_run: bool = False,
+    verify_leaves: bool = False,
+    leaves_from: Optional[MonteCarloPipelineConfig] = None,
+    read_every_leaf: bool = False,
+) -> RegroupPlan | PipelineResult:
+    """The statistics of the groups of the run ``cfg`` names, or under
+    ``dry_run`` what would be regrouped and how the blocks are sized.
+    Nothing is written if a check fails. A dry run given ``leaves_from``,
+    the pipeline config whose aggregate writes the leaves ``cfg`` names,
+    plans the regroup from a leaf of it before they are written, and
+    ``read_every_leaf`` reads every leaf's structure for it as well."""
+    if (leaves_from is not None or read_every_leaf) and not dry_run:
+        raise ValueError(
+            "leaves_from and read_every_leaf go with dry_run. A regroup run "
+            "reads the leaves its config names, and nothing else."
+        )
+    if read_every_leaf and leaves_from is None:
+        raise ValueError(
+            "read_every_leaf reads the leaves leaves_from would write, so it "
+            "goes with leaves_from"
+        )
+    backend = get_backend(cfg.reduce)
+    _check_methods_supported(cfg, backend)
+    if leaves_from is not None:
+        return RegroupPlan(
+            tuple(_planned_from(cfg, leaves_from, backend, read_every_leaf))
+        )
+    planned = _plan(cfg)
+    request, document = planned["request"], planned["document"]
+    lines = _said(cfg, planned, backend)
     if dry_run:
         return RegroupPlan(tuple(lines))
 
@@ -618,8 +714,26 @@ def main(args: argparse.Namespace) -> int:
         )
     cfg = load_regroup_config(args.config)
     if args.dry_run:
-        print(run_regroup(cfg, dry_run=True).summary())
+        leaves_from = (
+            load_pipeline_config(args.leaves_from)
+            if getattr(args, "leaves_from", None) is not None
+            else None
+        )
+        plan = run_regroup(
+            cfg,
+            dry_run=True,
+            leaves_from=leaves_from,
+            read_every_leaf=getattr(args, "read_every_leaf", False),
+        )
+        print(plan.summary())
         return 0
+    if getattr(args, "leaves_from", None) is not None or getattr(
+        args, "read_every_leaf", False
+    ):
+        raise SystemExit(
+            "--leaves-from and --read-every-leaf go with --dry-run. A regroup "
+            "run reads the leaves its config names, and nothing else."
+        )
     result = run_regroup(cfg, verify_leaves=args.verify_leaves)
     print(
         f"regroup: {len(result.leaf_reports)} leaves regrouped; statistics "

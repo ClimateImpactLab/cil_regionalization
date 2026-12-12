@@ -561,3 +561,103 @@ def test_the_dry_run_says_what_it_would_regroup(setup):
         "regroup: ratio run of 6 leaves, 6 targets into 3 groups by ['iso']"
     )
     assert not (setup["root"] / "regrouped").exists()
+
+
+class TestPlannedBeforeTheLeaves:
+    """A regroup's dry run given the pipeline config whose aggregate
+    writes the leaves it names plans the regroup before they exist, by
+    the regroup's own code. A regroup run reads the leaves its config
+    names, and nothing else."""
+
+    @staticmethod
+    def _configs(setup, memory_gb=1.0):
+        root = setup["root"]
+        tree = _tree(root)
+        out = root / "states_ratio"
+        run = MonteCarloPipelineConfig.model_validate(
+            _run_cfg(setup["states"], tree, out, "ratio")
+        )
+        cfg = RegroupPipelineConfig.model_validate(
+            _regroup_cfg(
+                out,
+                root / "regrouped",
+                reduce={"pandas": {"memory_gb": memory_gb, "n_workers": 1}},
+            )
+        )
+        return run, cfg, out
+
+    @staticmethod
+    def _paths(root):
+        return {
+            str(p.relative_to(root)): (
+                hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+            )
+            for p in sorted(root.rglob("*"))
+        }
+
+    def test_the_plan_is_the_one_the_regroup_makes_once_the_leaves_exist(self, setup):
+        """It went red with no way to plan a regroup before its leaves."""
+        run, cfg, _ = self._configs(setup)
+        before = self._paths(setup["root"])
+        lines = run_regroup(cfg, dry_run=True, leaves_from=run).lines
+        assert self._paths(setup["root"]) == before
+        assert lines[0].startswith("reduce: planned from leaf k0/z0, aggregated here")
+        run_pipeline(run)
+        assert list(lines[1:]) == list(run_regroup(cfg, dry_run=True).lines)
+
+    def test_a_budget_the_regroup_refuses_is_refused_before_its_leaves(self, setup):
+        """The same refusal the regroup gives once the leaves exist."""
+        run, cfg, out = self._configs(setup, memory_gb=1e-9)
+        with pytest.raises(
+            ValueError,
+            match=r"^regroup: refused before the leaves it names are written, "
+            r"since its reduce refuses the blocks: \[reduce.pandas\] memory_gb",
+        ) as refused:
+            run_regroup(cfg, dry_run=True, leaves_from=run)
+        assert not out.exists()
+        reason = str(refused.value).split("refuses the blocks: ", 1)[1]
+        run_pipeline(run)
+        with pytest.raises(ValueError) as after:
+            run_regroup(cfg, dry_run=True)
+        assert str(after.value) == reason
+
+    def test_the_leaves_are_the_ones_the_regroup_names(self, setup):
+        run, cfg, _ = self._configs(setup)
+        other = MonteCarloPipelineConfig.model_validate(
+            {
+                **run.model_dump(),
+                "output": {**run.model_dump()["output"], "stem": "other"},
+            }
+        )
+        with pytest.raises(ValueError, match=r"\[regroup\] leaves_manifest is "):
+            run_regroup(cfg, dry_run=True, leaves_from=other)
+
+    def test_a_regroup_run_reads_only_the_leaves_its_config_names(self, setup):
+        run, cfg, _ = self._configs(setup)
+        with pytest.raises(ValueError, match="with dry_run. A regroup run reads"):
+            run_regroup(cfg, leaves_from=run)
+        with pytest.raises(ValueError, match="goes with leaves_from"):
+            run_regroup(cfg, dry_run=True, read_every_leaf=True)
+
+    def test_a_per_year_regroup_says_the_refusal_and_does_not_refuse_on_it(self, setup):
+        """The regroup's own reduction decides whether the plan from one
+        leaf is the reduce's, not the run's. It went red with the run's
+        window means taken for the regroup's."""
+        root = setup["root"]
+        out = root / "states_ratio"
+        run = MonteCarloPipelineConfig.model_validate(
+            _run_cfg(setup["states"], _tree(root), out, "ratio")
+        )
+        cfg = RegroupPipelineConfig.model_validate(
+            _regroup_cfg(
+                out,
+                root / "regrouped",
+                stats=_stats(time_reduction="per_year", years=[min(YEARS), max(YEARS)]),
+                reduce={"pandas": {"memory_gb": 1e-9, "n_workers": 1}},
+            )
+        )
+        lines = run_regroup(cfg, dry_run=True, leaves_from=run).lines
+        assert lines[-1].startswith(
+            "reduce: the dry run does not refuse on it. Under "
+            "stats.time_reduction = 'per_year'"
+        )

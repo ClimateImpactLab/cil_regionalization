@@ -89,6 +89,7 @@ The entry point, which a scheduler template under ``examples/`` calls::
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -99,6 +100,7 @@ import math
 import os
 import string
 import sys
+import time
 import warnings
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -117,6 +119,8 @@ else:  # pragma: no cover
 
 from cil_regionalization import leaves as leaf_format
 from cil_regionalization.apply import (
+    NO_DATA,
+    NO_WEIGHT,
     SHARE_COLUMN,
     WeightsArtifact,
     apply_weights,
@@ -1545,12 +1549,148 @@ _PLAIN_MEDIAN_MEANING = (
 )
 
 
+@dataclass(frozen=True)
+class _Aggregation:
+    """What a run aggregates its leaves with, made before its first leaf
+    is read and before anything is written. ``start`` is the leaves
+    manifest `_begin_leaves` writes, or None for a run that writes no
+    leaves. ``join_tables`` is empty except in a dry run, which
+    aggregates its leaf in this process with the tables it checked."""
+
+    artifact: Optional["WeightsArtifact"]
+    artifact_sha256: Optional[dict]
+    model_weights: Optional[ModelWeights]
+    join_records: list
+    groups: list
+    threads: dict
+    identity: dict
+    targets: Optional[leaf_format.TargetTable]
+    start: Optional[dict]
+    common_task: tuple
+    initargs: tuple
+    join_tables: tuple = ()
+
+
+def _aggregation(
+    cfg: MonteCarloPipelineConfig,
+    plan: PipelinePlan,
+    stage: Stage,
+    by_blocks: bool,
+    *,
+    lay_out_only: bool = False,
+) -> _Aggregation:
+    """What a run at ``stage`` aggregates its leaves with. Under
+    ``lay_out_only`` a leaf is laid out and nothing of it is written,
+    as a dry run aggregates one, and the join tables are kept for it.
+    Raises if the tree's level names and the weights' id fields
+    collide, or a join is refused."""
+    artifact, artifact_sha256 = (
+        _load_artifact(cfg.weights.dir, cfg.weights.stem)
+        if cfg.weights is not None
+        else (None, None)
+    )
+    _check_level_names(
+        cfg.tree.levels,
+        list(artifact.schema.id_fields) if artifact is not None else [],
+    )
+    model_weights = _model_weights(cfg) if stage != "aggregate" else None
+    join_records, join_tables = (
+        _joins_checked(cfg, plan, artifact) if cfg.join else ([], [])
+    )
+
+    # a store run reads the leaves of one chunk of its value together
+    groups = (
+        _store_groups(cfg, plan)
+        if cfg.tree.store is not None
+        else [(leaf,) for leaf in plan.leaves]
+    )
+    # as many processes read as there are workers, or the parent alone
+    readers = 1 if cfg.run.n_workers == 1 or len(groups) <= 1 else cfg.run.n_workers
+    threads = reader_threads(readers)
+    identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
+    job = {
+        "reduce": stage == "all" and not by_blocks,
+        "artifact_sha256": artifact_sha256,
+        "join_sha256": [t.sha256 for t in join_tables],
+        "joined": frozenset(j.name for j in cfg.join),
+        "steps": list(enumerate(cfg.step, 1)),
+        "leaf_file": None,
+    }
+    if lay_out_only:
+        job["lay_out_only"] = True
+    targets = start = None
+    if plan.leaves_manifest_path is not None:
+        targets = leaf_format.TargetTable.from_frame(
+            artifact.frame, artifact.schema.id_fields
+        )
+        start = _leaves_start(cfg, plan, targets, identity, threads, join_records)
+        job["leaf_file"] = {
+            # read here and sent along, because a worker that is spawned
+            # imports the module afresh
+            "targets_per_group": start["targets_per_group"],
+            "target_digest": targets.digest,
+            "aggregation": identity,
+            "aggregation_digest": start["aggregation_digest"],
+        }
+    common_task = (
+        cfg.tree.levels,
+        cfg.data,
+        cfg.weights.weight if cfg.weights is not None else None,
+        cfg.policies,
+        cfg.stats,
+        job,
+    )
+    initargs = (
+        cfg.weights.dir if cfg.weights is not None else None,
+        cfg.weights.stem if cfg.weights is not None else None,
+        model_weights,
+        readers,
+        list(cfg.join),
+        _computed_with(cfg),
+    )
+    return _Aggregation(
+        artifact=artifact,
+        artifact_sha256=artifact_sha256,
+        model_weights=model_weights,
+        join_records=join_records,
+        groups=groups,
+        threads=threads,
+        identity=identity,
+        targets=targets,
+        start=start,
+        common_task=common_task,
+        initargs=initargs,
+        join_tables=tuple(join_tables) if lay_out_only else (),
+    )
+
+
+def _tasks(
+    cfg: MonteCarloPipelineConfig, plan: PipelinePlan, setup: _Aggregation
+) -> tuple[list, Callable, Callable]:
+    """The tasks of a run, one a group of ``setup``, with the function
+    that takes one and the one that names it. A store run's task holds
+    what to read, and the read is the task's own."""
+    if cfg.tree.store is None:
+        return (
+            [(leaf, *setup.common_task) for (leaf,) in setup.groups],
+            _process_leaf,
+            (lambda task: "/".join(task[0].values)),
+        )
+    read = _group_read(cfg, plan, setup.artifact)
+    return (
+        [(group, *setup.common_task, read(group)) for group in setup.groups],
+        _process_group,
+        _group_name,
+    )
+
+
 def run_pipeline(
     cfg: MonteCarloPipelineConfig,
     *,
     dry_run: bool = False,
     stage: Stage = "all",
     verify_leaves: bool = False,
+    read_every_leaf: bool = False,
 ) -> PipelinePlan | PipelineResult:
     """The result of a run, or under ``dry_run`` its plan, with nothing
     written. ``stage="aggregate"`` writes the leaf files and their
@@ -1558,14 +1698,24 @@ def run_pipeline(
     ``stage="reduce"`` takes the statistics from leaf files written
     before, never opens the source tree and reads the weights artifact
     only to hash it. ``verify_leaves`` goes with stage "reduce" alone
-    and hashes every leaf file first, which reads all of them. Outside
-    a dry run, raises if a declared leaf is missing or any leaf fails."""
+    and hashes every leaf file first, which reads all of them. A dry run
+    of stage "all" or "aggregate" plans the reduce's blocks from a leaf
+    it aggregates and writes nothing of, and ``read_every_leaf`` makes it
+    read every leaf's structure as well, which it needs to refuse a plan
+    it has not confirmed. Outside a dry run, raises if a declared leaf
+    is missing or any leaf fails."""
     _check_stage(cfg, stage)
     _check_extras(cfg, stage)
     if verify_leaves and stage != "reduce":
         raise ValueError(
             "verify_leaves checks the leaf files the reduce stage reads, so "
             "it goes with stage 'reduce'"
+        )
+    if read_every_leaf and not (dry_run and stage != "reduce"):
+        raise ValueError(
+            "read_every_leaf reads the leaves a dry run of stage 'all' or "
+            "'aggregate' plans the reduce's blocks from, so it goes with "
+            "dry_run at those stages"
         )
     plan = resolve_plan(cfg, stage)
     if stage == "reduce":
@@ -1581,8 +1731,13 @@ def run_pipeline(
         _check_methods_supported(cfg, backend)
         warming = _warming_levels(cfg, plan)
     if dry_run:
-        notes = _blocks_before_aggregation(cfg, plan, warming) if by_blocks else []
-        if cfg.join:
+        notes, setup = _blocks_planned(
+            cfg, plan, stage, by_blocks, warming, read_every_leaf
+        )
+        if cfg.join and setup is not None:
+            # checked once, by the setup the leaf was aggregated with
+            notes = notes + _join_notes(setup.join_records)
+        elif cfg.join:
             artifact = (
                 _load_artifact(cfg.weights.dir, cfg.weights.stem)[0]
                 if cfg.weights is not None
@@ -1614,79 +1769,17 @@ def run_pipeline(
         # what the stores hold outside their hierarchy, said once
         print(line.strip(), flush=True)
 
-    artifact, artifact_sha256 = (
-        _load_artifact(cfg.weights.dir, cfg.weights.stem)
-        if cfg.weights is not None
-        else (None, None)
-    )
-    _check_level_names(
-        cfg.tree.levels,
-        list(artifact.schema.id_fields) if artifact is not None else [],
-    )
-    model_weights = _model_weights(cfg) if stage != "aggregate" else None
-    join_records, join_tables = (
-        _joins_checked(cfg, plan, artifact) if cfg.join else ([], [])
-    )
-
-    # a store run reads the leaves of one chunk of its value together
-    groups = (
-        _store_groups(cfg, plan)
-        if cfg.tree.store is not None
-        else [(leaf,) for leaf in plan.leaves]
-    )
-    # as many processes read as there are workers, or the parent alone
-    readers = 1 if cfg.run.n_workers == 1 or len(groups) <= 1 else cfg.run.n_workers
-    aggregate_threads = reader_threads(readers)
+    setup = _aggregation(cfg, plan, stage, by_blocks)
+    artifact, artifact_sha256 = setup.artifact, setup.artifact_sha256
+    model_weights, join_records = setup.model_weights, setup.join_records
+    groups, aggregate_threads, identity = setup.groups, setup.threads, setup.identity
     leaves_document = None
-    identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
-    job = {
-        "reduce": stage == "all" and not by_blocks,
-        "artifact_sha256": artifact_sha256,
-        "join_sha256": [t.sha256 for t in join_tables],
-        "joined": frozenset(j.name for j in cfg.join),
-        "steps": list(enumerate(cfg.step, 1)),
-        "leaf_file": None,
-    }
-    if plan.leaves_manifest_path is not None:
-        targets = leaf_format.TargetTable.from_frame(
-            artifact.frame, artifact.schema.id_fields
-        )
+    if setup.start is not None:
         # Nothing has been created under the output directory so far.
         # The config, the level names and the model weights are checked.
-        leaves_document = _begin_leaves(
-            cfg, plan, targets, identity, aggregate_threads, join_records
-        )
-        job["leaf_file"] = {
-            # read here and sent along, because a worker that is spawned
-            # imports the module afresh
-            "targets_per_group": leaves_document["targets_per_group"],
-            "target_digest": targets.digest,
-            "aggregation": identity,
-            "aggregation_digest": leaves_document["aggregation_digest"],
-        }
-    common_task = (
-        cfg.tree.levels,
-        cfg.data,
-        cfg.weights.weight if cfg.weights is not None else None,
-        cfg.policies,
-        cfg.stats,
-        job,
-    )
-    if cfg.tree.store is None:
-        tasks = [(leaf, *common_task) for (leaf,) in groups]
-        process, name = _process_leaf, (lambda task: "/".join(task[0].values))
-    else:
-        read = _group_read(cfg, plan, artifact)
-        tasks = [(group, *common_task, read(group)) for group in groups]
-        process, name = _process_group, _group_name
-    initargs = (
-        cfg.weights.dir if cfg.weights is not None else None,
-        cfg.weights.stem if cfg.weights is not None else None,
-        model_weights,
-        readers,
-        list(cfg.join),
-        _computed_with(cfg),
-    )
+        leaves_document = _begin_leaves(plan, setup.start, setup.targets)
+    tasks, process, name = _tasks(cfg, plan, setup)
+    initargs = setup.initargs
     # the log states which code ran: an editable install picks up
     # whatever is on disk at launch, so the file path plus this marker
     # ties a run to a pipeline build
@@ -2723,7 +2816,7 @@ def _claimed_elsewhere(leaves_dir: Path, own: Path, files: list[str]) -> None:
             )
 
 
-def _begin_leaves(
+def _leaves_start(
     cfg: MonteCarloPipelineConfig,
     plan: PipelinePlan,
     targets: leaf_format.TargetTable,
@@ -2731,13 +2824,11 @@ def _begin_leaves(
     threads: dict,
     join_records: Sequence[dict] = (),
 ) -> dict:
-    """Write the target table and the leaves manifest of this stem,
-    marked incomplete, and return the manifest. It lists the leaf files
-    the run is about to write, so that no run under another stem writes
-    over them, even if this one is killed."""
-    path = plan.leaves_manifest_path
-    leaves_dir = path.parent
-    document = {
+    """The leaves manifest of this stem as `_begin_leaves` writes it,
+    marked incomplete, listing the leaf files the run is about to
+    write."""
+    leaves_dir = plan.leaves_manifest_path.parent
+    return {
         "complete": False,
         "format_version": leaf_format.FORMAT_VERSION,
         "manifest_version": leaf_format.MANIFEST_VERSION,
@@ -2776,6 +2867,17 @@ def _begin_leaves(
             for leaf in plan.leaves
         ],
     }
+
+
+def _begin_leaves(
+    plan: PipelinePlan, document: dict, targets: leaf_format.TargetTable
+) -> dict:
+    """Write the target table and ``document``, the leaves manifest of
+    this stem as `_leaves_start` gives it, and return it. It lists the
+    leaf files the run is about to write, so that no run under another
+    stem writes over them, even if this one is killed."""
+    path = plan.leaves_manifest_path
+    leaves_dir = path.parent
     files = [entry["file"] for entry in document["leaves"]]
     if leaves_dir.exists():
         _claimed_elsewhere(leaves_dir, path, files)
@@ -2799,10 +2901,26 @@ def _finish_leaves(
     common: Optional[dict],
     units: Optional[dict] = None,
 ) -> None:
-    """Write the leaves manifest again, complete, with the accounting
-    of every leaf in plan order. ``common`` is what `_split_targets`
-    found every leaf shares, ``outcomes`` hold what each adds, and
-    ``units`` are those `_units_stated` found, written where not None."""
+    """Write the leaves manifest again, complete, as `_complete_leaves`
+    gives it."""
+    leaf_format.write_json(
+        plan.leaves_manifest_path,
+        _complete_leaves(plan, document, outcomes, files, common, units),
+    )
+
+
+def _complete_leaves(
+    plan: PipelinePlan,
+    document: dict,
+    outcomes: list[dict],
+    files: dict,
+    common: Optional[dict],
+    units: Optional[dict] = None,
+) -> dict:
+    """The leaves manifest, complete, with the accounting of every leaf
+    in plan order. ``common`` is what `_split_targets` found every leaf
+    shares, ``outcomes`` hold what each adds, and ``units`` are those
+    `_units_stated` found, written where not None."""
     by_leaf = {tuple(o["leaf"]): o for o in outcomes}
     schema = files[plan.leaves[0].values]["schema"]
     profiles: list[dict] = []
@@ -2846,20 +2964,17 @@ def _finish_leaves(
         document = {**document, "joins": _with_missing(document["joins"], entries)}
     if "steps" in document:
         document = {**document, "steps": _with_bounded(document["steps"], entries)}
-    leaf_format.write_json(
-        plan.leaves_manifest_path,
-        {
-            **document,
-            "complete": True,
-            "target_coverage": common,
-            **({"units": units} if units is not None else {}),
-            "leaves": entries,
-            "schema": schema,
-            "rows_per_group": rows_per_group.tolist(),
-            "profiles": profiles,
-            "package_versions": collect_package_versions(),
-        },
-    )
+    return {
+        **document,
+        "complete": True,
+        "target_coverage": common,
+        **({"units": units} if units is not None else {}),
+        "leaves": entries,
+        "schema": schema,
+        "rows_per_group": rows_per_group.tolist(),
+        "profiles": profiles,
+        "package_versions": collect_package_versions(),
+    }
 
 
 def _refused_run(
@@ -3403,34 +3518,307 @@ def _with_notes(plan: PipelinePlan, notes: list[str]) -> PipelinePlan:
     )
 
 
-def _blocks_before_aggregation(
+# How many structures of leaf a dry run that reads every leaf aggregates
+# a leaf of. Past it the plan is not confirmed. It decides only whether a
+# plan can be judged, never a number in an output.
+STRUCTURES_AGGREGATED = 4
+
+
+class _NotConfirmed(ValueError):
+    """What a reading of every leaf found that keeps it from confirming
+    a plan."""
+
+
+class _PlanRefused(ValueError):
+    """The reduce's refusal of a plan the dry run made as the reduce would,
+    with the lines it printed on the way."""
+
+    def __init__(self, lines: list[str], error: ValueError) -> None:
+        super().__init__(str(error))
+        self.lines = lines
+
+
+class _LeafPlanning:
+    """The leaves manifest a run would write, as a dry run builds it from
+    leaves it aggregates and writes nothing of, by the code the aggregate
+    writes it with. Making one aggregates the first leaf. ``stats`` are
+    those of the reduce the plan is for, the run's own unless a regroup
+    of its leaves gives others."""
+
+    def __init__(
+        self,
+        cfg: MonteCarloPipelineConfig,
+        plan: PipelinePlan,
+        stage: Stage,
+        by_blocks: bool,
+        stats: Optional[StatsConfig] = None,
+    ) -> None:
+        self.cfg, self.plan = cfg, plan
+        self.setup = _aggregation(cfg, plan, stage, by_blocks, lay_out_only=True)
+        self.tasks, self.process, _ = _tasks(cfg, plan, self.setup)
+        self.task_of = {
+            leaf.values: i
+            for i, group in enumerate(self.setup.groups)
+            for leaf in group
+        }
+        _init_worker(*self.setup.initargs, loaded=self.setup)
+        started = time.monotonic()
+        self.aggregated = self._aggregate(self.tasks[0])
+        self.seconds = time.monotonic() - started
+        self.first = next(iter(self.aggregated.values()))
+        left_out = self.first["target_coverage"]["left_out"]
+        self.n_targets = len(self.setup.targets) - sum(
+            len(left_out.get(reason, ())) for reason in (NO_WEIGHT, NO_DATA)
+        )
+        # whether every leaf's structure is known without reading a leaf
+        self.free = cfg.tree.store is not None
+        # Why a plan with every leaf as the first may not be the reduce's,
+        # or None where it is. A leaf with no row for a year of a window
+        # is refused, so in a run that can finish two leaves with the
+        # same regions hold the same rows inside windows they share.
+        stats = stats if stats is not None else cfg.stats
+        self.inexact = (
+            "Under [stats.warming_levels] each leaf has its own windows, "
+            "which this leaf's years need not cover."
+            if stats.warming_levels is not None
+            else "Under stats.time_reduction = 'per_year' a leaf may hold "
+            "part of its window, so its rows inside it need not be this "
+            "leaf's."
+            if stats.time_reduction == "per_year"
+            else None
+        )
+
+    def _aggregate(self, task: tuple) -> dict:
+        """Each leaf of ``task``'s outcome, by its level values. Raises
+        where a leaf fails or is refused, as the run would."""
+        result = self.process(task)
+        found = {}
+        for outcome in result if isinstance(result, list) else [result]:
+            name = "/".join(outcome["leaf"])
+            if outcome.get("refused") is not None:
+                raise ValueError(
+                    f"leaf {name}, which the dry run aggregated, is refused: "
+                    f"{_refusal_said(outcome['refused'])}"
+                )
+            if outcome["error"] is not None:
+                raise ValueError(
+                    f"leaf {name}, which the dry run aggregated, failed: "
+                    f"{outcome['error']}"
+                )
+            found[tuple(outcome["leaf"])] = outcome
+        return found
+
+    def _document(self, chosen: dict) -> dict:
+        """The complete leaves manifest with each leaf given the outcome
+        ``chosen`` holds for its level values."""
+        outcomes = []
+        for leaf in self.plan.leaves:
+            outcome = copy.deepcopy(chosen[leaf.values])
+            outcome["leaf"] = list(leaf.values)
+            outcomes.append(outcome)
+        files = {tuple(o["leaf"]): o.pop("leaf_file") for o in outcomes}
+        common = _split_targets(outcomes)
+        units = _units_stated(outcomes)
+        return _complete_leaves(
+            self.plan, self.setup.start, outcomes, files, common, units
+        )
+
+    def said(self) -> str:
+        name = "/".join(self.first["leaf"])
+        return (
+            f"reduce: planned from leaf {name}, aggregated here in "
+            f"{self.seconds:.1f} s and not written. The plan takes every leaf "
+            f"to hold these {self.n_targets:,} targets and these rows inside "
+            f"the windows. The reduce plans again from the leaves the "
+            f"aggregate writes."
+        )
+
+    def as_first(self) -> dict:
+        """The leaves manifest with every leaf as the first, but for a
+        leaf the dry run aggregated, which is its own."""
+        return self._document(
+            {
+                leaf.values: self.aggregated.get(leaf.values, self.first)
+                for leaf in self.plan.leaves
+            }
+        )
+
+    def _structure(self, leaf) -> Optional[str]:
+        """What decides the rows a reduce keeps of ``leaf``, as a hash, or
+        None where it cannot be read without reading the leaf's values."""
+        cfg = self.cfg
+        if cfg.tree.store is not None:
+            # every leaf of a store holds the store's coordinates
+            return str(leaf.path)
+        if cfg.data.format != "netcdf":
+            return None
+        from cil_regionalization import netcdf_io
+
+        try:
+            return netcdf_io.leaf_structure(
+                [p for p in (leaf.path, leaf.subtract_path) if p is not None],
+                time_dim=cfg.stats.time_col,
+                spans=_windows(cfg),
+                region_labels=cfg.data.region_labels,
+            )
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def as_read(self) -> tuple[dict, list[str]]:
+        """The leaves manifest with each leaf as an aggregated leaf of its
+        structure, and the lines saying how the leaves were read. Raises
+        `_NotConfirmed` where a leaf's structure cannot be read, or the
+        leaves are of more structures than `STRUCTURES_AGGREGATED`, since
+        a leaf planned with no rows would make the plan too small."""
+        keys = {leaf.values: self._structure(leaf) for leaf in self.plan.leaves}
+        unread = sum(1 for key in keys.values() if key is None)
+        if unread:
+            raise _NotConfirmed(
+                f"the structure of {unread} of the {len(keys)} leaves cannot be "
+                f"read without their values, since only a NetCDF leaf's or a "
+                f"store's can"
+            )
+        structures = list(dict.fromkeys(keys.values()))
+        if len(structures) > STRUCTURES_AGGREGATED:
+            raise _NotConfirmed(
+                f"the leaves are of {len(structures)} structures, more than the "
+                f"{STRUCTURES_AGGREGATED} a dry run aggregates a leaf of"
+            )
+        by_key: dict = {}
+        for values, outcome in self.aggregated.items():
+            by_key.setdefault(keys[values], outcome)
+        more = 0
+        for leaf in self.plan.leaves:
+            if keys[leaf.values] in by_key:
+                continue
+            found = self._aggregate(self.tasks[self.task_of[leaf.values]])
+            self.aggregated.update(found)
+            by_key[keys[leaf.values]] = found[leaf.values]
+            more += 1
+        chosen = {
+            leaf.values: self.aggregated.get(leaf.values, by_key[keys[leaf.values]])
+            for leaf in self.plan.leaves
+        }
+        lines = [
+            f"reduce: read the structure of every leaf's sources, "
+            f"{len(structures)} in all by what a reduce keeps of a leaf: its "
+            f"regions, its other axes and its years inside the windows. Each "
+            f"leaf is planned as the leaf of its structure aggregated here."
+        ]
+        if more:
+            lines.append(
+                f"reduce: aggregated a leaf of {more} more structures here, and "
+                f"wrote none"
+            )
+        return self._document(chosen), lines
+
+
+def _planned_lines(
+    planning: _LeafPlanning, plan_with: Callable, read_every_leaf: bool
+) -> list[str]:
+    """The lines of the plan ``plan_with`` makes from the leaves manifest
+    a run would write, with every leaf as the first unless the dry run
+    reads every leaf's structure, as ``read_every_leaf`` asks and a store
+    run does without reading a leaf. Raises `_PlanRefused` where the plan
+    is refused and the reading is the reduce's, and otherwise says the
+    refusal and does not refuse. Raises where ``read_every_leaf`` cannot
+    confirm the plan, which then has no verdict."""
+    lines = [planning.said()]
+    document, confirmed = None, False
+    if read_every_leaf or planning.free:
+        try:
+            document, read = planning.as_read()
+        except _NotConfirmed as found:
+            if read_every_leaf:
+                raise ValueError(
+                    f"--read-every-leaf gives no verdict: {found}, so the plan "
+                    f"is not confirmed."
+                ) from None
+            lines.append(f"reduce: {found}, so every leaf is planned as the first")
+        else:
+            lines += read
+            confirmed = True
+    if document is None:
+        document = planning.as_first()
+    try:
+        return lines + plan_with(document, planning.setup.targets)
+    except ValueError as error:
+        if confirmed or planning.inexact is None:
+            raise _PlanRefused(lines, error) from None
+        return lines + [
+            f"reduce: with every leaf as this one, the plan is refused: {error}",
+            f"reduce: the dry run does not refuse on it. {planning.inexact} "
+            f"With --read-every-leaf it reads the structure of every leaf's "
+            f"sources and refuses where the plan is still refused.",
+        ]
+
+
+def _blocks_planned(
     cfg: MonteCarloPipelineConfig,
     plan: PipelinePlan,
+    stage: Stage,
+    by_blocks: bool,
     warming: Optional[WarmingLevels],
-) -> list[str]:
-    """What a dry run of stage 'all' can say of the blocks when the
-    statistics come from the leaf files. They are sized from the leaves
-    manifest, which the run itself writes. If leaves of this stem are
-    on disk and complete, the lines are for those."""
-    after = (
+    read_every_leaf: bool,
+) -> tuple[list[str], Optional[_Aggregation]]:
+    """What a dry run of stage 'all' or 'aggregate' says of the blocks a
+    reduce of the leaves it would write takes, planned by the reduce's
+    code from leaves the dry run aggregates and writes nothing of, with
+    the setup it aggregated them with, or None where it aggregated
+    none. A run that writes no leaves, or reduces without blocks, has
+    none to plan. Raises at stage 'all' where the reduce refuses a plan
+    the dry run made as the reduce would. At stage 'aggregate' it says
+    so and does not refuse, since a later reduce may be given another
+    config."""
+    if plan.leaves_manifest_path is None or (stage == "all" and not by_blocks):
+        return [], None
+    heading = (
         f"reduce: {_from_leaf_files(cfg)[0]} takes the statistics from the "
         f"leaf files, by blocks, after every leaf is written"
+        if stage == "all"
+        else "reduce: the blocks a stage 'reduce' of these leaves takes with "
+        "this config"
     )
-    if not plan.leaves_manifest_path.exists():
-        return [after, "the blocks are sized once the leaves are written"]
-    try:
-        document, _ = _load_leaves_document(plan.leaves_manifest_path)
-        _check_identity(cfg, document)
-        request, _ = _reduce_request(
-            cfg, plan, document, _model_weights(cfg), warming=warming
-        )
-        lines = get_backend(cfg.reduce).describe(request)["text"]
-    except (ValueError, OSError) as error:
+    if plan.missing or plan.refusals:
         return [
-            after,
-            f"the leaves on disk now do not say how the blocks will be sized: {error}",
+            heading,
+            "reduce: the blocks are not planned, since the run is refused "
+            "before any leaf is read",
+        ], None
+    backend = get_backend(cfg.reduce)
+    if stage == "aggregate":
+        try:
+            backend.check_options()
+            _check_methods_supported(cfg, backend)
+        except ValueError as error:
+            return [heading, f"reduce: the blocks are not planned: {error}"], None
+        warming = _warming_levels(cfg, plan)
+    model_weights = _model_weights(cfg)
+
+    def plan_with(document: dict, _targets) -> list[str]:
+        request, _ = _reduce_request(
+            cfg, plan, document, model_weights, warming=warming
+        )
+        return backend.describe(request)["text"]
+
+    planning = _LeafPlanning(cfg, plan, stage, by_blocks)
+    try:
+        lines = [heading] + _planned_lines(planning, plan_with, read_every_leaf)
+    except _PlanRefused as refused:
+        if stage == "all":
+            for line in [heading, *refused.lines]:
+                print(line, flush=True)
+            raise ValueError(
+                f"pipeline: the run is refused before any leaf is written, "
+                f"since its reduce refuses the blocks: {refused}"
+            ) from None
+        lines = [
+            heading,
+            *refused.lines,
+            f"reduce: a stage 'reduce' with this config refuses these "
+            f"blocks: {refused}",
         ]
-    return [after, "with the leaves on disk now, which this run writes again:"] + lines
+    return lines, planning.setup
 
 
 def _run_reduce(
@@ -3858,20 +4246,28 @@ def _init_worker(
     readers: int = 1,
     joins: Sequence[JoinConfig] = (),
     computed_with: frozenset[str] = frozenset(),
+    *,
+    loaded: Optional[_Aggregation] = None,
 ) -> None:
     # a spawned worker starts with the pools of the environment that
     # launched it, so each one sets its own share of the allotment
     _WORKER_STATE["threads"] = pin_reader_threads(readers)
+    # a dry run aggregates in the process that loaded the weights and
+    # the tables, and takes them from its setup
     _WORKER_STATE["artifact"], _WORKER_STATE["artifact_sha256"] = (
-        _load_artifact(weights_dir, weights_stem)
+        (loaded.artifact, loaded.artifact_sha256)
+        if loaded is not None
+        else _load_artifact(weights_dir, weights_stem)
         if weights_dir is not None
         else (None, None)
     )
     _WORKER_STATE["targets"] = None
     _WORKER_STATE["model_weights"] = model_weights
-    _WORKER_STATE["joins"] = [
-        load_table(j, numeric=j.name in computed_with) for j in joins
-    ]
+    _WORKER_STATE["joins"] = (
+        list(loaded.join_tables)
+        if loaded is not None
+        else [load_table(j, numeric=j.name in computed_with) for j in joins]
+    )
 
 
 def _read_leaf(
@@ -4219,18 +4615,19 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
             leaf_frame = out_frame
         written = None
         output_file = None
+        # a dry run lays its leaf out and writes nothing
+        lay_out_only = job.get("lay_out_only", False)
         if leaf.output_path is not None and artifact is None:
-            # the labels follow the leaf's own columns in the file
-            leaf.output_path.parent.mkdir(parents=True, exist_ok=True)
-            _labelled(out_frame, labels).to_parquet(leaf.output_path, index=False)
-            output_file = {
-                "size": leaf.output_path.stat().st_size,
-                "sha256": leaf_format.file_sha256(leaf.output_path),
-            }
+            if not lay_out_only:
+                # the labels follow the leaf's own columns in the file
+                leaf.output_path.parent.mkdir(parents=True, exist_ok=True)
+                _labelled(out_frame, labels).to_parquet(leaf.output_path, index=False)
+                output_file = {
+                    "size": leaf.output_path.stat().st_size,
+                    "sha256": leaf_format.file_sha256(leaf.output_path),
+                }
         elif leaf.output_path is not None:
-            written = leaf_format.write_leaf(
-                leaf_frame,
-                leaf.output_path,
+            leaf_args = dict(
                 targets=_worker_targets(artifact, job["leaf_file"]),
                 value_col=data_cfg.value_col,
                 # Spelled out as well as digested. A footer cannot be
@@ -4244,7 +4641,14 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                     + ([str(leaf.subtract_path)] if leaf.subtract_path else []),
                 },
                 targets_per_group=job["leaf_file"]["targets_per_group"],
-            ).as_dict()
+            )
+            written = (
+                leaf_format.lay_out_leaf(leaf_frame, **leaf_args).record()
+                if lay_out_only
+                else leaf_format.write_leaf(
+                    leaf_frame, leaf.output_path, **leaf_args
+                ).as_dict()
+            )
         if not job["reduce"]:
             return {
                 "leaf": list(leaf.values),
@@ -4599,22 +5003,49 @@ def main(argv: list[str] | None = None) -> int:
         help="with --stage reduce, hash every leaf file against the leaves "
         "manifest first; reads every byte of every leaf",
     )
+    parser.add_argument(
+        "--read-every-leaf",
+        action="store_true",
+        help="with --dry-run, read the structure of every leaf's sources to "
+        "plan the reduce's blocks from each, which opens every leaf's files",
+    )
+    parser.add_argument(
+        "--leaves-from",
+        default=None,
+        help="with --dry-run on a regroup config, the pipeline config whose "
+        "aggregate writes the leaves the regroup names, to plan the regroup "
+        "before they are written",
+    )
     args = parser.parse_args(argv)
 
     from cil_regionalization.pipelines import combine, regroup
 
     if Path(args.config).exists() and combine.is_combine_config(args.config):
         # a combination of runs has its own config and only reduces
+        if args.read_every_leaf or args.leaves_from is not None:
+            parser.error(
+                "a combine reads leaves already written, so it takes "
+                "neither --read-every-leaf nor --leaves-from"
+            )
         return combine.main(args)
     if Path(args.config).exists() and regroup.is_regroup_config(args.config):
         # so has a regroup of one run's targets
         return regroup.main(args)
+    if args.leaves_from is not None:
+        parser.error("--leaves-from goes with a regroup config")
     cfg = load_pipeline_config(args.config)
     if args.dry_run:
-        plan = run_pipeline(cfg, dry_run=True, stage=args.stage)
+        plan = run_pipeline(
+            cfg,
+            dry_run=True,
+            stage=args.stage,
+            read_every_leaf=args.read_every_leaf,
+        )
         print(plan.summary())
         return 1 if plan.missing or plan.refusals else 0
 
+    if args.read_every_leaf:
+        parser.error("--read-every-leaf goes with --dry-run")
     result = run_pipeline(cfg, stage=args.stage, verify_leaves=args.verify_leaves)
     done = "reduced" if args.stage == "reduce" else "aggregated"
     print(

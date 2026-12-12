@@ -586,6 +586,30 @@ class TestFooter:
             read_leaf_footer(tmp_path / "aggregated_damages.parquet")
 
 
+class TestLaidOut:
+    def test_a_leaf_laid_out_is_the_one_written_and_nothing_is_written(self, tmp_path):
+        """It went red with no way to lay a leaf out without writing it."""
+        from cil_regionalization.leaves import lay_out_leaf
+
+        targets = _targets()
+        laid = lay_out_leaf(
+            _leaf(),
+            targets=targets,
+            value_col="value",
+            identity={"levels": {"kumquat": "k0"}},
+            targets_per_group=2,
+        )
+        assert list(tmp_path.iterdir()) == []
+        path, written = _write(_leaf(), tmp_path, targets=targets)
+        assert laid.table.equals(pq.read_table(path))
+        assert laid.table.schema.metadata == pq.read_schema(path).metadata
+        assert laid.record() == {
+            **written.as_dict(),
+            "size": None,
+            "sha256": None,
+        }
+
+
 class TestWrite:
     def test_the_size_and_the_hash_are_those_of_the_file(self, tmp_path):
         path, written = _write(_leaf(), tmp_path)
