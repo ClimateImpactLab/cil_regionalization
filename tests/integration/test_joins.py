@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from cil_regionalization import joins
 from cil_regionalization.apply import WeightsArtifact
 from cil_regionalization.pipelines import montecarlo
 from cil_regionalization.pipelines.montecarlo import (
@@ -492,6 +493,108 @@ class TestTheRecord:
             ValueError, match=r"join 'price': 4 of 8 rows of .* have no value"
         ):
             _run(raw)
+
+
+class TestTheRowsATableLacks:
+    """The count made before a leaf is read, on a table with gaps in
+    several level combinations."""
+
+    UNITS = ["u1", "u2", "u3", "u4"]
+    YEARS = [2020, 2021, 2022, 2030]
+    LEAVES = [("k0", "z0"), ("k0", "z1"), ("k1", "z0"), ("k1", "z2")]
+    # (unit, year, kumquat, quince) of each row the table has no value
+    # for, in the order the check meets them
+    GONE = [
+        ("u1", 2020, "k0", "z0"),
+        ("u1", 2021, "k0", "z0"),
+        ("u1", 2022, "k0", "z0"),
+        ("u1", 2030, "k0", "z0"),
+        ("u2", 2020, "k0", "z0"),
+        ("u3", 2020, "k1", "z0"),
+        ("u4", 2021, "k1", "z0"),
+        ("u4", 2022, "k1", "z2"),
+    ]
+    EMPTY = [
+        ("u2", 2021, "k0", "z1"),
+        ("u3", 2030, "k0", "z1"),
+        ("u4", 2030, "k1", "z0"),
+        ("u1", 2020, "k1", "z2"),
+    ]
+    # gone as well, and never asked for: a year outside the run's, and
+    # two combinations no leaf has
+    NOT_NEEDED = [
+        ("u1", 2025, "k0", "z0"),
+        ("u1", 2020, "k1", "z1"),
+        ("u2", 2020, "k0", "z2"),
+    ]
+
+    # the first ten the check meets: block by block in the leaves' order,
+    # and in a block by unit and then by year
+    FIRST = [
+        ("u1", 2020, "k0", "z0"),
+        ("u1", 2021, "k0", "z0"),
+        ("u1", 2022, "k0", "z0"),
+        ("u1", 2030, "k0", "z0"),
+        ("u2", 2020, "k0", "z0"),
+        ("u2", 2021, "k0", "z1"),
+        ("u3", 2030, "k0", "z1"),
+        ("u3", 2020, "k1", "z0"),
+        ("u4", 2021, "k1", "z0"),
+        ("u4", 2030, "k1", "z0"),
+    ]
+    FOUND = {
+        "count": 12,
+        "first": [dict(zip(("region", "year", "k", "z"), row)) for row in FIRST],
+    }
+
+    def _frame(self) -> pd.DataFrame:
+        frame = pd.DataFrame(
+            [
+                (u, y, k, z, 1.0)
+                for k in ("k0", "k1")
+                for z in ("z0", "z1", "z2")
+                for u in self.UNITS
+                for y in range(2019, 2032)
+            ],
+            columns=["region", "year", "k", "z", "usd"],
+        )
+        at = frame.set_index(["region", "year", "k", "z"]).index
+        frame.loc[at.isin(self.EMPTY), "usd"] = float("nan")
+        return frame[~at.isin(self.GONE + self.NOT_NEEDED)].reset_index(drop=True)
+
+    def _lacking(self, frame: pd.DataFrame) -> dict:
+        config = joins.JoinConfig(
+            name="price",
+            path="built here",
+            format="parquet",
+            value="usd",
+            keys={"region": "unit_id", "year": "year", "k": "kumquat", "z": "quince"},
+            at="source",
+            on_missing="nan",
+        )
+        table = joins.JoinTable(
+            config=config, frame=frame, sha256="0" * 64, file_rows=len(frame)
+        )
+        leaves = pd.DataFrame(
+            [(b, k, z) for b in ("b0", "b1") for k, z in self.LEAVES],
+            columns=["batch", "kumquat", "quince"],
+        )
+        known = {"unit_id": pd.Series(self.UNITS)}
+        (record,) = joins.check_up_front([table], known, "year", self.YEARS, leaves)
+        return record["lacking"]
+
+    def test_gaps_in_several_combinations_are_counted_and_the_first_shown(self):
+        """A row gone and a value empty both count, a row nobody asks
+        for does not, and the record shows the first ten."""
+        assert self._lacking(self._frame()) == self.FOUND
+
+    def test_a_key_the_table_repeats_changes_neither(self):
+        """`load_table` refuses a key that repeats, so only a table built
+        here reaches the check with one. Each row asked for and not
+        found still counts once."""
+        frame = self._frame()
+        twice = frame[(frame["k"] == "k1") | (frame["region"] == "u2")]
+        assert self._lacking(pd.concat([frame, twice], ignore_index=True)) == self.FOUND
 
 
 class TestTheConfig:

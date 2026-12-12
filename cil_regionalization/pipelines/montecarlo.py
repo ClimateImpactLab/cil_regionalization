@@ -123,6 +123,8 @@ from cil_regionalization.apply import (
     NO_WEIGHT,
     SHARE_COLUMN,
     WeightsArtifact,
+    _load_hashed,
+    _read_bytes,
     apply_weights,
     targets_line,
 )
@@ -2643,15 +2645,6 @@ def _check_extras(cfg: MonteCarloPipelineConfig, stage: str) -> None:
             ) from error
 
 
-def _read_bytes(location: str) -> bytes:
-    if location.startswith("gs://"):
-        import gcsfs
-
-        with gcsfs.GCSFileSystem().open(location, "rb") as f:
-            return f.read()
-    return Path(location).read_bytes()
-
-
 def _artifact_sha256(weights_dir: str, stem: str) -> dict[str, str]:
     """SHA256 of the two files of a weights artifact."""
     base = str(weights_dir).rstrip("/")
@@ -2666,17 +2659,9 @@ def _artifact_sha256(weights_dir: str, stem: str) -> dict[str, str]:
 def _load_artifact(
     weights_dir: str, stem: str
 ) -> tuple[WeightsArtifact, dict[str, str]]:
-    """The artifact and the SHA256 of its files. They are hashed before
-    and after the load, and a difference raises, so the hashes are those
-    of what was loaded."""
-    before = _artifact_sha256(weights_dir, stem)
-    artifact = WeightsArtifact.load(weights_dir, stem=stem)
-    if _artifact_sha256(weights_dir, stem) != before:
-        raise ValueError(
-            f"the weights artifact {stem!r} in {weights_dir} changed while "
-            f"it was being loaded"
-        )
-    return artifact, before
+    """The artifact and the SHA256 of its two files, each the hash of
+    the bytes that were parsed."""
+    return _load_hashed(WeightsArtifact, weights_dir, stem)
 
 
 def _aggregation_identity(

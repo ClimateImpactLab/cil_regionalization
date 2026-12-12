@@ -2619,43 +2619,24 @@ class TestLeafFiles:
     def test_an_artifact_that_changes_during_the_run_fails_every_leaf(
         self, weights_dir, tmp_path, monkeypatch
     ):
-        """The run hashes the artifact twice when it loads it, and so
-        does the worker, which here gets other bytes."""
+        """The run loads the artifact once and the worker loads it
+        again, and here the worker's load hashes other bytes."""
         from cil_regionalization.pipelines import montecarlo
 
         tree, out = tmp_path / "tree", tmp_path / "out"
         _build_tree(tree, _LEVELS)
-        real, calls = montecarlo._artifact_sha256, []
+        real, calls = montecarlo._load_artifact, []
 
-        def sha256(weights_dir, stem):
+        def load(weights_dir, stem):
             calls.append(stem)
-            found = real(weights_dir, stem)
-            return found if len(calls) <= 2 else {**found, "table": "0" * 64}
+            artifact, found = real(weights_dir, stem)
+            return artifact, found if len(calls) == 1 else {**found, "table": "0" * 64}
 
-        monkeypatch.setattr(montecarlo, "_artifact_sha256", sha256)
+        monkeypatch.setattr(montecarlo, "_load_artifact", load)
         with pytest.raises(ValueError, match="0 of 6 leaves succeeded.*changed during"):
             run_pipeline(_leaves_cfg(weights_dir, tree, out))
         assert _leaves_manifest(out)["complete"] is False
         assert list((out / "leaves").rglob("*.aggregated.parquet")) == []
-
-    def test_an_artifact_that_changes_while_it_loads_is_refused(
-        self, weights_dir, tmp_path, monkeypatch
-    ):
-        from cil_regionalization.pipelines import montecarlo
-
-        tree, out = tmp_path / "tree", tmp_path / "out"
-        _build_tree(tree, _LEVELS)
-        real, calls = montecarlo._artifact_sha256, []
-
-        def sha256(weights_dir, stem):
-            calls.append(stem)
-            found = real(weights_dir, stem)
-            return found if len(calls) == 1 else {**found, "manifest": "0" * 64}
-
-        monkeypatch.setattr(montecarlo, "_artifact_sha256", sha256)
-        with pytest.raises(ValueError, match="changed while it was being loaded"):
-            run_pipeline(_leaves_cfg(weights_dir, tree, out))
-        assert not out.exists()
 
     def test_a_dimension_that_cannot_be_written_fails_the_run(
         self, weights_dir, tmp_path

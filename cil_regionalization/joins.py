@@ -444,7 +444,7 @@ def _lacking(
             need[column] = combo[column]
         need = need.drop_duplicates()
         found = need.merge(
-            have[list(cfg.keys)].drop_duplicates(),
+            have[list(cfg.keys)],
             on=list(cfg.keys),
             how="left",
             indicator=True,
