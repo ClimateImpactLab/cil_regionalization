@@ -106,3 +106,61 @@ class TestTheTableItsManifestHashes:
         _written_again(bucket / "b" / "w" / "weights.parquet")
         with pytest.raises(ValueError, match=r"weights table gs://b/w/weights.parquet"):
             WeightsArtifact.load("gs://b/w")
+
+
+class TestOneRead:
+    """A load reads the table and its manifest once each, so what it
+    hashes is what it parses."""
+
+    @staticmethod
+    def _loaded(built: Path):
+        from cil_regionalization.pipelines import montecarlo
+
+        return montecarlo._load_artifact(str(built), "weights")
+
+    def test_a_table_replaced_between_its_hash_and_its_parse_is_not_what_loads(
+        self, built, monkeypatch
+    ):
+        """It went red with the load refused, the weights having changed
+        while they were being loaded."""
+        table, manifest = built / "weights.parquet", built / "weights.manifest.json"
+        hashes = {"table": _sha256(table), "manifest": _sha256(manifest)}
+        frame = pd.read_parquet(table)
+        real, replaced = pd.read_parquet, []
+
+        def read_parquet(source, *args, **kwargs):
+            if not replaced:
+                replaced.append(table.read_bytes())
+                frame.iloc[::-1].to_parquet(table, index=False)
+            return real(source, *args, **kwargs)
+
+        monkeypatch.setattr(pd, "read_parquet", read_parquet)
+        artifact, found = self._loaded(built)
+        monkeypatch.undo()
+        assert replaced and table.read_bytes() != replaced[0]
+        assert found == hashes
+        pd.testing.assert_frame_equal(artifact.frame, frame)
+
+    def test_each_file_replaced_as_soon_as_it_is_read_changes_nothing(
+        self, built, monkeypatch
+    ):
+        """A second read of either file, to hash it or to parse it, would
+        meet other bytes. It went red with no read of a file to follow."""
+        from cil_regionalization import apply
+
+        table, manifest = built / "weights.parquet", built / "weights.manifest.json"
+        hashes = {"table": _sha256(table), "manifest": _sha256(manifest)}
+        frame = pd.read_parquet(table)
+        real, read = apply._read_bytes, []
+
+        def read_bytes(location):
+            found = real(location)
+            read.append(Path(location).name)
+            Path(location).write_bytes(b"not what was read")
+            return found
+
+        monkeypatch.setattr(apply, "_read_bytes", read_bytes)
+        artifact, found = self._loaded(built)
+        assert sorted(read) == ["weights.manifest.json", "weights.parquet"]
+        assert found == hashes
+        pd.testing.assert_frame_equal(artifact.frame, frame)
