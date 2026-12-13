@@ -1894,10 +1894,11 @@ One step of the per-cell transform, on the value column. ``op`` and
 ``at`` have no default, and steps run in the order listed. At "file"
 a step acts on a leaf and on its histclim sibling apart, before the
 difference. At "source" it acts on the difference, before the
-weights. "exp" takes no operand. "add", "multiply" and "min" take a
-joined column ``by`` or a ``constant``. "divide" takes ``by`` and runs
-only at "source" in a run without weights, since a run with weights
-divides totals with ``kind = "ratio"``. "recentre" subtracts the mean
+weights. "exp" takes no operand. "add", "multiply", "min" and "divide"
+take a joined column ``by`` or a ``constant``. "divide" runs only at
+"source". Dividing by a column is refused in a run with weights, which
+divides totals with ``kind = "ratio"``, and dividing by a constant is
+not, since it scales every cell alike. "recentre" subtracts the mean
 over its ``window`` of years, which every group of a leaf has to hold
 in full. A step that names an operand its op does not take is
 refused, and a step reads only a join made at its own point. The

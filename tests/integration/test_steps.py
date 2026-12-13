@@ -82,6 +82,11 @@ OPS = {
         [],
         lambda leaf: _scaled(leaf) * 2.5,
     ),
+    "divide by a constant": (
+        [{"op": "divide", "constant": 0.0036, "at": "source"}],
+        [],
+        lambda leaf: _scaled(leaf) / 0.0036,
+    ),
     "add a joined column": (
         [{"op": "add", "by": "price", "at": "source"}],
         ["price"],
@@ -445,9 +450,10 @@ class TestTheOrder:
                 r"op 'multiply' takes exactly one",
             ),
             (
-                {"op": "divide", "constant": 2.0},
-                r"op 'divide' takes exactly one of \['by'\]",
+                {"op": "divide"},
+                r"op 'divide' takes exactly one of \['by', 'constant'\]",
             ),
+            ({"op": "divide", "constant": 0.0}, r"leaves no value finite"),
             ({"op": "recentre"}, r"op 'recentre' takes exactly one of \['window'\]"),
             ({"op": "recentre", "window": [2051, 2050]}, r"starts after it ends"),
             ({"op": "multiply", "constant": 0.0}, r"makes every value 0"),

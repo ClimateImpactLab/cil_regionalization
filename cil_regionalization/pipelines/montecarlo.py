@@ -1177,7 +1177,9 @@ def _check_pass(cfg: "MonteCarloPipelineConfig") -> None:
                     f"{where} reads {step.by!r}, joined at {joins_at[step.by]}. A "
                     f"step reads a join made at its own point."
                 )
-        if step.op == "divide" and cfg.weights is not None:
+        # dividing by a constant scales every cell alike, so the weights
+        # sum what they would have summed
+        if step.op == "divide" and step.by is not None and cfg.weights is not None:
             raise ValueError(
                 f"{where} divides by {step.by!r} in a run with weights, which "
                 f"would sum or average ratios. Declare kind = 'ratio' with "

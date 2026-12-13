@@ -43,10 +43,11 @@ class StepConfig(_Strict):
     ``at`` have no default, and steps run in the order listed. At "file"
     a step acts on a leaf and on its histclim sibling apart, before the
     difference. At "source" it acts on the difference, before the
-    weights. "exp" takes no operand. "add", "multiply" and "min" take a
-    joined column ``by`` or a ``constant``. "divide" takes ``by`` and runs
-    only at "source" in a run without weights, since a run with weights
-    divides totals with ``kind = "ratio"``. "recentre" subtracts the mean
+    weights. "exp" takes no operand. "add", "multiply", "min" and "divide"
+    take a joined column ``by`` or a ``constant``. "divide" runs only at
+    "source". Dividing by a column is refused in a run with weights, which
+    divides totals with ``kind = "ratio"``, and dividing by a constant is
+    not, since it scales every cell alike. "recentre" subtracts the mean
     over its ``window`` of years, which every group of a leaf has to hold
     in full. A step that names an operand its op does not take is
     refused, and a step reads only a join made at its own point. The
@@ -74,7 +75,7 @@ class StepConfig(_Strict):
             "add": ["by", "constant"],
             "multiply": ["by", "constant"],
             "min": ["by", "constant"],
-            "divide": ["by"],
+            "divide": ["by", "constant"],
             "recentre": ["window"],
         }[self.op]
         if not wanted and given:
@@ -89,6 +90,8 @@ class StepConfig(_Strict):
                 raise ValueError(f"constant {self.constant} is not a finite number")
             if self.op == "multiply" and self.constant == 0:
                 raise ValueError("multiply by a constant of 0 makes every value 0")
+            if self.op == "divide" and self.constant == 0:
+                raise ValueError("divide by a constant of 0 leaves no value finite")
         if self.window is not None and self.window[0] > self.window[1]:
             raise ValueError(f"window {list(self.window)} starts after it ends")
         return self

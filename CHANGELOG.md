@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A `[[step]]` with `op = "divide"` takes a `constant` as well as a joined column, and dividing by a constant is allowed in a run with weights.
 - A run reads its weights table and manifest once each and records the hash of the bytes it parsed. Weights that "changed while it was being loaded" can no longer be refused, since no second read is left for a change to fall between.
 - A dry run of stage "all" or "aggregate" plans the reduce's blocks from a leaf it aggregates and writes nothing of, and at stage "all" refuses a plan the reduce would refuse, in the time of one leaf rather than after the aggregate.
 - `--read-every-leaf` plans a dry run's blocks from the structure of every leaf, and a regroup's dry run given `--leaves-from` and the pipeline config that writes its leaves plans the regroup before they are written.
