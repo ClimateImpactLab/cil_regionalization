@@ -131,7 +131,10 @@ def aggregate_gradient(
     ``normalize=True``, and each target becomes the size-weighted mean
     of its regions' gradients. The aggregation is linear, so aggregating
     a difference of gradients, such as one against histclim, equals
-    differencing the aggregated ones.
+    differencing the aggregated ones. A weight row whose share is NaN or
+    zero takes nothing to its target, and a target none of whose rows has
+    a weight is not returned, as `apply_weights` leaves it out. A row of
+    zeros there would read as a gradient known to be zero.
 
     Raises if the share column is missing, if the artifact's source key
     is not one column, if a region has no weight rows, if ``scale`` is not
@@ -164,6 +167,9 @@ def aggregate_gradient(
             f"slice cover different region sets"
         )
 
+    # a row with no weight, NaN or zero, carries no mass, as in
+    # `apply_weights`, so a target with no other row is not a target here
+    rows = rows[rows[share_col].notna() & (rows[share_col] != 0)]
     targets = rows[key_cols].drop_duplicates().reset_index(drop=True)
     tindex = {tuple(t): i for i, t in enumerate(targets.itertuples(index=False))}
     n_t, n_c = len(targets), gradient.shape[0]

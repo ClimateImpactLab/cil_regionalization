@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `aggregate_gradient` returns no row for a target none of whose weight rows has a weight, as `apply_weights` leaves it out, and a weight row whose share is NaN or zero takes nothing to its target.
+  A caller that read such a target's row of zeros, or of NaN, now finds no row for it.
 - A `[[step]]` with `op = "divide"` takes a `constant` as well as a joined column, and dividing by a constant is allowed in a run with weights.
 - A run reads its weights table and manifest once each and records the hash of the bytes it parsed. Weights that "changed while it was being loaded" can no longer be refused, since no second read is left for a change to fall between.
 - A dry run of stage "all" or "aggregate" plans the reduce's blocks from a leaf it aggregates and writes nothing of, and at stage "all" refuses a plan the reduce would refuse, in the time of one leaf rather than after the aggregate.

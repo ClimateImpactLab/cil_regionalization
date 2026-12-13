@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from cil_regionalization.apply import WeightsArtifact
+from cil_regionalization.apply import WeightsArtifact, apply_weights
 from cil_regionalization.gradients import (
     aggregate_gradient,
     delta_method,
@@ -143,6 +143,66 @@ class TestAggregateGradient:
             aggregate_gradient(
                 art, regions, gradient, weight="pop", scale=np.ones(3), normalize=True
             )
+
+
+def _with_a_weightless_target():
+    """Region a goes whole to target 1 and has a row in target 3 with no
+    weight. Region b is split between 2 and 3, its row in 3 without a
+    weight. So target 3 has rows and no weight at all, and target 2 has
+    a row with no weight beside one with."""
+    art = _artifact(
+        [
+            {"ISO": "T", "ID_1": 1, "hierid": "a", "popwt": 1.0},
+            {"ISO": "T", "ID_1": 3, "hierid": "a", "popwt": 0.0},
+            {"ISO": "T", "ID_1": 2, "hierid": "b", "popwt": 1.0},
+            {"ISO": "T", "ID_1": 2, "hierid": "a", "popwt": float("nan")},
+            {"ISO": "T", "ID_1": 3, "hierid": "b", "popwt": float("nan")},
+        ]
+    )
+    return art, ["a", "b"], np.array([[1.0, 3.0], [2.0, 4.0]])
+
+
+class TestATargetWithNoWeight:
+    def test_it_is_left_out(self):
+        """It went red with target 3 returned as a row of zeros, which a
+        variance takes for certainty."""
+        art, regions, gradient = _with_a_weightless_target()
+        targets, agg = aggregate_gradient(art, regions, gradient, weight="pop")
+        assert [tuple(t) for t in targets.itertuples(index=False)] == [
+            ("T", 1),
+            ("T", 2),
+        ]
+        assert agg.shape == (2, 2)
+
+    def test_a_row_with_no_weight_takes_nothing_from_its_target(self):
+        """It went red with target 2 all NaN, from region a's row there."""
+        art, regions, gradient = _with_a_weightless_target()
+        targets, agg = aggregate_gradient(art, regions, gradient, weight="pop")
+        got = {tuple(t): agg[i] for i, t in enumerate(targets.itertuples(index=False))}
+        assert got[("T", 1)].tolist() == [1.0, 2.0]
+        assert got[("T", 2)].tolist() == [3.0, 4.0]
+
+    def test_its_targets_and_sums_are_those_apply_weights_gives(self):
+        """Each coefficient taken as a value through `apply_weights`. It
+        went red with one target more in the gradient's."""
+        art, regions, gradient = _with_a_weightless_target()
+        targets, agg = aggregate_gradient(art, regions, gradient, weight="pop")
+        long = pd.DataFrame(
+            {
+                "hierid": regions * 2,
+                "coefficient": [0, 0, 1, 1],
+                "value": gradient.reshape(-1),
+            }
+        )
+        applied = apply_weights(
+            art, long, kind="extensive", weight="pop", data_version="test-regions"
+        ).frame
+        wide = applied.pivot(
+            index=["ISO", "ID_1"], columns="coefficient", values="value"
+        )
+        ours = pd.DataFrame(agg, index=pd.MultiIndex.from_frame(targets))
+        assert sorted(wide.index) == sorted(ours.index)
+        assert wide.loc[ours.index].to_numpy().tolist() == ours.to_numpy().tolist()
 
 
 class TestWindowGradient:

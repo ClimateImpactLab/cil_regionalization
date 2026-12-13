@@ -1180,7 +1180,10 @@ a rate, pass the per-region sizes (population) as ``scale`` and set
 ``normalize=True``, and each target becomes the size-weighted mean
 of its regions' gradients. The aggregation is linear, so aggregating
 a difference of gradients, such as one against histclim, equals
-differencing the aggregated ones.
+differencing the aggregated ones. A weight row whose share is NaN or
+zero takes nothing to its target, and a target none of whose rows has
+a weight is not returned, as `apply_weights` leaves it out. A row of
+zeros there would read as a gradient known to be zero.
 
 Raises if the share column is missing, if the artifact's source key
 is not one column, if a region has no weight rows, if ``scale`` is not
