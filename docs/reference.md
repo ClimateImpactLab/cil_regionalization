@@ -1208,7 +1208,11 @@ aggregated gradients, target by coefficient.
 The variance is the quadratic form G V G' of each target. The mean
 is G times ``coefficients``, exact when the response is linear in
 the coefficients. Without ``coefficients`` the frame has only 'sd'.
-Raises if the shapes of the inputs do not match.
+A variance a rounding below zero gives a standard deviation of
+zero, and a `VarianceGivenAsZero` warning says how many did. A
+target whose gradient has a missing value has a standard deviation
+of NaN. Raises if the shapes of the inputs do not match, or if a
+variance is further below zero than a rounding.
 
 ## Generating weights
 

@@ -21,6 +21,11 @@ variance is formed from the gradient at the target and never summed
 over regions. The central value goes through `apply_weights`, which
 decides the targets, and the gradient through `aggregate_gradient`,
 and a leaf is refused where the two give the central value two sums.
+
+The reduce mixes the models. Each model of a scenario is a normal with
+its leaf's central value and the variance g V g' of its gradient at the
+target, and the statistics are the mean and the quantiles of the
+mixture of those normals by the models' weights.
 """
 
 from __future__ import annotations
@@ -54,7 +59,9 @@ from cil_regionalization.apply import (
 from cil_regionalization.config import SourceUnitPolicies, _Strict
 from cil_regionalization import gradients as gradient_functions
 from cil_regionalization.gradients import (
+    NEGATIVE_VARIANCE_TOLERANCE,
     GradientFile,
+    NegativeVariance,
     _by_name,
     aggregate_gradient,
     window_gradient,
@@ -76,7 +83,7 @@ from cil_regionalization.pipelines.montecarlo import (
 )
 from cil_regionalization.resident import peak_resident_bytes
 from cil_regionalization.schema import raw_column, require_normalization, weight_column
-from cil_regionalization.stats import _window_label
+from cil_regionalization.stats import _quantile_label, _window_label, mixture_quantile
 from cil_regionalization.validate import SourceCoverageReport, check_source_coverage
 from cil_regionalization.steps import StepConfig
 from cil_regionalization.workers import StopAfterInFlight, run_in_waves
@@ -1039,12 +1046,15 @@ class DeltaLeafTable:
 
 @dataclass
 class DeltaResult:
-    """What an aggregate wrote, which is the leaves manifest, as a path
-    and as the document, and each leaf's file by the leaf's name."""
+    """What a run wrote, which is the leaves manifest, as a path and as
+    the document, and each leaf's file by the leaf's name. After a
+    reduce it has the statistics' path and their manifest as well."""
 
     leaves_manifest_path: Path
     leaf_paths: dict[str, Path]
     manifest: dict
+    stats_path: Optional[Path] = None
+    stats_manifest: Optional[dict] = None
 
 
 @dataclass
@@ -1648,17 +1658,11 @@ def _aggregate_leaf(leaf: DeltaLeaf) -> dict:
         return {"leaf": list(leaf.values), "refused": f"leaf {leaf.name}: {refusal}"}
 
 
-def _leaves_document(
-    cfg: DeltaPipelineConfig, plan: DeltaPlan, kept: list[str]
-) -> dict:
-    """What a leaves manifest says of the run, before its leaves.
-    ``kept`` is the regions of the leaves less the sources left out."""
-    artifact, hashes = _load_hashed(WeightsArtifact, cfg.weights.dir, cfg.weights.stem)
-    coverage = _source_coverage(cfg, kept, artifact)
-    tables = [load_table(j, numeric=j.name in _computing(cfg)) for j in cfg.join]
-    return {
-        "kind": LEAVES_KIND,
-        "format": LEAVES_FORMAT,
+def _declared(cfg: DeltaPipelineConfig) -> dict:
+    """What ``cfg`` declares of its leaves, as a leaves manifest holds
+    it. Everything here decides what a leaf says, and nothing here is
+    read from a file."""
+    declared = {
         "levels": list(cfg.tree.levels),
         "expect": cfg.tree.expect,
         "trees": {
@@ -1672,33 +1676,74 @@ def _leaves_document(
             "declared": cfg.data.units,
             "gradient_stated": cfg.delta.gradient_units_stated,
         },
+        "weights": cfg.weights.model_dump(),
+        "joins": [
+            {
+                "name": join.name,
+                "path": join.path,
+                "value": join.value,
+                "keys": dict(join.keys),
+                "fixed": dict(join.fixed),
+            }
+            for join in cfg.join
+        ],
+        "steps": [step.model_dump(exclude_none=True) for step in cfg.step],
+        "sources": {"left_out": [s.model_dump() for s in cfg.sources.left_out]},
+        "targets": cfg.targets.model_dump(),
+        "policies": cfg.policies.model_dump(),
+        "windows": [list(window) for window in cfg.stats.windows],
+    }
+    # as a manifest read back holds it
+    return json.loads(json.dumps(declared))
+
+
+def _as_declared(manifest: dict, declared: dict) -> dict:
+    """The part of a leaves manifest that `_declared` gives, without
+    what the aggregate read and added to it."""
+    said = {key: manifest.get(key) for key in declared}
+    if isinstance(said["weights"], dict):
+        said["weights"] = {key: said["weights"].get(key) for key in declared["weights"]}
+    if isinstance(said["joins"], list) and declared["joins"]:
+        said["joins"] = [
+            {key: join.get(key) for key in declared["joins"][0]}
+            for join in said["joins"]
+        ]
+    return said
+
+
+def _leaves_document(
+    cfg: DeltaPipelineConfig, plan: DeltaPlan, kept: list[str]
+) -> dict:
+    """What a leaves manifest says of the run, before its leaves.
+    ``kept`` is the regions of the leaves less the sources left out."""
+    artifact, hashes = _load_hashed(WeightsArtifact, cfg.weights.dir, cfg.weights.stem)
+    coverage = _source_coverage(cfg, kept, artifact)
+    tables = {
+        j.name: load_table(j, numeric=j.name in _computing(cfg)) for j in cfg.join
+    }
+    declared = _declared(cfg)
+    return {
+        "kind": LEAVES_KIND,
+        "format": LEAVES_FORMAT,
+        **declared,
         "weights": {
-            **cfg.weights.model_dump(),
+            **declared["weights"],
             "normalization": artifact.normalization,
             "sha256": hashes,
         },
         "joins": [
             {
-                "name": table.config.name,
-                "path": table.config.path,
-                "value": table.config.value,
-                "keys": dict(table.config.keys),
-                "fixed": dict(table.config.fixed),
-                "sha256": table.sha256,
-                "rows": int(table.file_rows),
+                **join,
+                "sha256": tables[join["name"]].sha256,
+                "rows": int(tables[join["name"]].file_rows),
             }
-            for table in tables
+            for join in declared["joins"]
         ],
-        "steps": [step.model_dump(exclude_none=True) for step in cfg.step],
-        "sources": {"left_out": [s.model_dump() for s in cfg.sources.left_out]},
         "source_coverage": {
             "unmatched": _listed(coverage.unmatched),
             "zero_weight": _listed(coverage.zero_weight),
             "absent_from_data": _listed(coverage.absent_from_data),
         },
-        "targets": cfg.targets.model_dump(),
-        "policies": cfg.policies.model_dump(),
-        "windows": [list(window) for window in cfg.stats.windows],
         "years": plan.years,
         "two_aggregations": {"relative_tolerance": TWO_AGGREGATIONS_TOLERANCE},
         "variance_check": {
@@ -1725,21 +1770,38 @@ def _versions_stated(written: list[dict]) -> dict:
 
 
 def run_delta(cfg: DeltaPipelineConfig, *, stage: str) -> DeltaResult:
-    """Aggregate the leaves of ``cfg`` and write them with their leaves
-    manifest. ``stage`` is "aggregate", the one stage this version runs.
+    """Run ``cfg``. Stage "aggregate" takes the leaves to their targets
+    and writes them with their leaves manifest. Stage "reduce" mixes
+    the models of leaves written before and writes the statistics with
+    their manifest. Stage "all" does both.
 
     Raises `DeltaRefused` with the reason where the plan is refused,
-    before anything is written, where the output folder holds the leaves
-    of a run of the same stem, or where a leaf is refused. A leaf
-    refused stops the run, at the first cell it is refused for. The
-    leaves written before it stay, and the manifest says the run was
-    refused, at which leaf and why, and names the leaves that were not
-    started."""
-    if stage != "aggregate":
+    before anything is written, where the output folder holds what the
+    stage would write, or where a leaf is refused. A leaf refused stops
+    the aggregate, at the first cell it is refused for. The leaves
+    written before it stay, and the manifest says the run was refused,
+    at which leaf and why, and names the leaves that were not started.
+    The reduce is refused over leaves that are not a whole run's, that
+    another declaration wrote, or whose bytes are not the ones
+    recorded."""
+    if stage not in ("all", "aggregate", "reduce"):
+        raise ValueError(f"stage {stage!r} is not 'all', 'aggregate' or 'reduce'")
+    statistics_manifest = Path(cfg.output.dir) / f"{cfg.output.stem}.manifest.json"
+    if stage != "aggregate" and statistics_manifest.exists():
         raise DeltaRefused(
-            "this version aggregates the leaves of a delta run and does not "
-            "yet mix its models. Pass --stage aggregate."
+            f"{statistics_manifest.parent} already holds the statistics of a "
+            f"run under the stem {cfg.output.stem!r}, by "
+            f"{statistics_manifest.name}. Give output.stem or output.dir "
+            f"another value, or remove that run."
         )
+    if stage == "reduce":
+        return _reduce(cfg, None)
+    aggregated = _aggregate(cfg)
+    return aggregated if stage == "aggregate" else _reduce(cfg, aggregated)
+
+
+def _aggregate(cfg: DeltaPipelineConfig) -> DeltaResult:
+    """The aggregate stage of `run_delta`."""
     manifest_path = _leaves_manifest_path(cfg)
     if manifest_path.exists():
         raise DeltaRefused(
@@ -1847,6 +1909,396 @@ def run_delta(cfg: DeltaPipelineConfig, *, stage: str) -> DeltaResult:
     )
 
 
+STATISTICS_KIND = "delta statistics"
+STATISTICS_FORMAT = 1
+# The rows whose quantiles are solved at once.
+_ROWS_AT_ONCE = 16384
+
+
+def _recorded_bytes(path: Path, sha256: str, what: str) -> bytes:
+    """The bytes of ``path``, read once, where their hash is ``sha256``.
+    Raises `DeltaRefused` where the file is gone or is another."""
+    try:
+        held = path.read_bytes()
+    except OSError as error:
+        raise DeltaRefused(f"{what}: {path} cannot be read ({error}).") from error
+    if hashlib.sha256(held).hexdigest() != sha256:
+        raise DeltaRefused(
+            f"{what}: {path} is not the file the leaves manifest records. Its "
+            f"sha256 is another, so it was written again or changed after "
+            f"the aggregate."
+        )
+    return held
+
+
+@dataclass
+class _WrittenRun:
+    """The leaves of a whole run as its leaves manifest records them,
+    with its covariances read."""
+
+    manifest_path: Path
+    said: dict
+    covariances: dict[str, np.ndarray]
+
+    @property
+    def folder(self) -> Path:
+        return self.manifest_path.parent
+
+    def entry(self, values: list[str]) -> dict:
+        """The record of the leaf of ``values``. Raises `DeltaRefused`
+        where the manifest has none."""
+        for entry in self.said["leaves"]:
+            if entry["leaf"] == list(values):
+                return entry
+        raise DeltaRefused(
+            f"leaf {'/'.join(values)} is not in the leaves manifest "
+            f"{self.manifest_path}."
+        )
+
+
+def _written_run(manifest_path: Path) -> _WrittenRun:
+    """The run whose leaves manifest is at ``manifest_path``. Raises
+    `DeltaRefused` where there is none, where it is not a delta run's,
+    where its aggregate was refused, or where a covariance is not the
+    file recorded."""
+    if not manifest_path.exists():
+        raise DeltaRefused(
+            f"{manifest_path.parent} has no leaves manifest "
+            f"{manifest_path.name}. The models are mixed from leaves an "
+            f"aggregate wrote. Run --stage aggregate first, or the whole run."
+        )
+    said = json.loads(manifest_path.read_bytes())
+    if said.get("kind") != LEAVES_KIND or said.get("format") != LEAVES_FORMAT:
+        raise DeltaRefused(
+            f"{manifest_path} is not the leaves manifest of a delta run of "
+            f"format {LEAVES_FORMAT}."
+        )
+    if not said.get("complete"):
+        at = said.get("refused") or {}
+        raise DeltaRefused(
+            f"the aggregate that wrote {manifest_path} was refused at leaf "
+            f"{'/'.join(at.get('leaf', []))}, so its leaves are not a whole "
+            f"run's. Its reason: {at.get('reason')}"
+        )
+    covariances = {}
+    for record in said["covariances"]:
+        held = _recorded_bytes(
+            manifest_path.parent / record["file"],
+            record["file_sha256"],
+            "a covariance of the run",
+        )
+        table = pq.read_table(pa.BufferReader(held))
+        flat = table.column("covariance").combine_chunks().flatten().to_numpy()
+        covariances[record["sha256"]] = flat.reshape(table.num_rows, -1)
+    return _WrittenRun(manifest_path=manifest_path, said=said, covariances=covariances)
+
+
+@dataclass
+class _Normals:
+    """One leaf as the normals of its rows. It holds the rows' keys
+    with their weight share, each row's mean and variance, and which
+    rows had a variance raised to zero."""
+
+    rows: pd.DataFrame
+    mean: np.ndarray
+    variance: np.ndarray
+    raised: np.ndarray
+
+
+def _normals(run: _WrittenRun, values: list[str]) -> _Normals:
+    """The leaf of ``values`` in ``run``, its bytes checked against the
+    manifest, with the variance g V g' of each row. Raises `DeltaRefused`
+    where the file is not the one recorded or a variance is below zero."""
+    leaf = "/".join(values)
+    entry = run.entry(values)
+    held = _recorded_bytes(run.folder / entry["file"], entry["sha256"], f"leaf {leaf}")
+    table = pq.read_table(pa.BufferReader(held))
+    frame = table.drop_columns(["gradient"]).to_pandas()
+    gradient = (
+        table.column("gradient")
+        .combine_chunks()
+        .flatten()
+        .to_numpy()
+        .reshape(table.num_rows, entry["coefficients"])
+    )
+    keys = [c for c in frame.columns if c not in ("value", SHARE_COLUMN)]
+    try:
+        variance, raised = gradient_functions.variances_at_targets(
+            gradient, run.covariances[entry["covariance"]]
+        )
+    except NegativeVariance as negative:
+        at = frame[keys].iloc[negative.row]
+        target = tuple(at.drop("window"))
+        raise DeltaRefused(
+            f"leaf {leaf}: target {target} in window {at['window']}: "
+            f"{negative}. The variance of a normal is not below zero, so the "
+            f"covariance the leaf was written with is not one."
+        ) from None
+    return _Normals(
+        rows=frame[keys + [SHARE_COLUMN]],
+        mean=frame["value"].to_numpy(dtype="float64"),
+        variance=variance,
+        raised=raised,
+    )
+
+
+def _raised_rows(
+    rows: pd.DataFrame, scenario: dict[str, str], members: list[str], raised: np.ndarray
+) -> list[dict]:
+    """The rows of a scenario with a variance raised to zero in some
+    model, each with its target, its window and those models.
+    ``raised`` is row by member."""
+    ids = [c for c in rows.columns if c not in ("window", SHARE_COLUMN)]
+    targets = [list(key) for key in _ids(rows, ids)]
+    return [
+        {
+            "scenario": scenario,
+            "target": targets[at],
+            "window": rows["window"].iloc[at],
+            "models": [m for m, was in zip(members, raised[at]) if was],
+        }
+        for at in map(int, np.flatnonzero(raised.any(axis=1)))
+    ]
+
+
+def _raised_record(raised: list[dict], n_models: int) -> dict:
+    """What a manifest says of the variances raised to zero, which is
+    how many, the targets and windows with the models of each, and
+    those with no variance left in any model."""
+    return {
+        "count": sum(len(row["models"]) for row in raised),
+        "targets": raised,
+        "in_every_model": [
+            {key: value for key, value in row.items() if key != "models"}
+            for row in raised
+            if len(row["models"]) == n_models
+        ],
+    }
+
+
+def _say_raised(manifest: dict) -> None:
+    """Print what a run raised to zero, with the threshold, and nothing
+    where it raised nothing."""
+    said = manifest["variances_raised_to_zero"]
+    if not said["count"]:
+        return
+    print(
+        f"Variances below zero by a rounding, given as zero: {said['count']}, "
+        f"in {len(said['targets'])} targets and windows. One further below "
+        f"zero than {NEGATIVE_VARIANCE_TOLERANCE:.0e} of |g| |V| |g| is refused."
+    )
+    every = said["in_every_model"]
+    if every:
+        first = every[0]
+        print(
+            f"In {len(every)} of those targets and windows the variance is zero "
+            f"in every model, so the quantiles there are those of the models' "
+            f"central values alone (first: {tuple(first['target'])} in "
+            f"{first['window']} of {'/'.join(first['scenario'].values())}). The "
+            f"manifest lists them."
+        )
+
+
+def _same_rows(one: pd.DataFrame, other: pd.DataFrame) -> bool:
+    return list(one.itertuples(index=False, name=None)) == list(
+        other.itertuples(index=False, name=None)
+    )
+
+
+def _model_weights(stats: "DeltaStatsConfig", members: list[str]):
+    """The weights table of ``stats`` and each member's weight, in the
+    order of ``members``. Raises `DeltaRefused` where a member has no
+    row or the weights cannot mix."""
+    try:
+        weights = read_model_weights(
+            stats.model_weights, table_names=stats.model_weight_names
+        )
+        weights.check(members)
+    except (ValueError, OSError) as error:
+        raise DeltaRefused(
+            f"the model weights at {stats.model_weights}: {error}"
+        ) from error
+    by_member = np.array([weights.weight_of(member) for member in members])
+    if not np.isfinite(by_member).all() or (by_member < 0).any() or not by_member.sum():
+        raise DeltaRefused(
+            f"the model weights at {stats.model_weights} give the models "
+            f"mixed {dict(zip(members, by_member.tolist()))}. A weight is a "
+            f"number that is not below zero, and they cannot all be zero."
+        )
+    return weights, by_member
+
+
+def _mixed(
+    stats: "DeltaStatsConfig",
+    rows: pd.DataFrame,
+    scenario: dict[str, str],
+    mean: np.ndarray,
+    variance: np.ndarray,
+    by_member: np.ndarray,
+) -> pd.DataFrame:
+    """The statistics of a scenario's rows, which are the mean and the
+    quantiles of the mixture of each row's normals, row by member, with
+    the members' weights rescaled to sum to one. ``rows`` holds the keys
+    of the rows and their weight share, which every member has alike."""
+    quantiles = np.asarray(stats.quantiles, dtype="float64")
+    columns = {}
+    if stats.include_mean:
+        columns["mean"] = (mean * by_member).sum(axis=1) / by_member.sum()
+    solved = np.concatenate(
+        [np.empty((0, len(quantiles)))]
+        + [
+            mixture_quantile(
+                by_member,
+                mean[at : at + _ROWS_AT_ONCE],
+                variance[at : at + _ROWS_AT_ONCE],
+                quantiles,
+            ).reshape(-1, len(quantiles))
+            for at in range(0, len(mean), _ROWS_AT_ONCE)
+        ]
+    )
+    for i, q in enumerate(stats.quantiles):
+        columns[_quantile_label(q)] = solved[:, i]
+    labels = list(columns)
+    n = len(rows) * len(labels)
+    ids = [c for c in rows.columns if c not in ("window", SHARE_COLUMN)]
+    return pd.DataFrame(
+        {
+            **{c: np.repeat(rows[c].to_numpy(), len(labels)) for c in ids},
+            **{
+                name: np.repeat(np.asarray([value], dtype=object), n)
+                for name, value in scenario.items()
+            },
+            "window": np.repeat(rows["window"].to_numpy(), len(labels)),
+            "statistic": np.tile(np.asarray(labels, dtype=object), len(rows)),
+            "value": np.stack([columns[name] for name in labels], axis=1).reshape(-1),
+            "n_models": np.full(n, mean.shape[1], dtype="int64"),
+            SHARE_COLUMN: np.repeat(rows[SHARE_COLUMN].to_numpy(), len(labels)),
+        }
+    )
+
+
+def _write_statistics(path: Path, pieces: list[pd.DataFrame]) -> None:
+    statistics = pd.concat(pieces, ignore_index=True)
+    tmp = leaf_format._temporary(path)
+    pq.write_table(
+        pa.Table.from_pandas(statistics, preserve_index=False).replace_schema_metadata(
+            {}
+        ),
+        tmp,
+    )
+    leaf_format._replace(tmp, path)
+
+
+def _weights_record(stats: "DeltaStatsConfig", weights, members, by_member) -> dict:
+    return {
+        "path": stats.model_weights,
+        "sha256": weights.sha256,
+        "rows": {
+            member: {
+                "row": stats.model_weight_names.get(member, member),
+                "weight": float(weight),
+            }
+            for member, weight in zip(members, by_member)
+        },
+        "rescaled": "to sum to one over the models mixed in each target and window",
+    }
+
+
+def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> DeltaResult:
+    """The reduce stage of `run_delta`, over the leaves ``aggregated``
+    wrote or, without it, the leaves the output folder holds."""
+    out = Path(cfg.output.dir)
+    run = _written_run(_leaves_manifest_path(cfg))
+    declared = _declared(cfg)
+    theirs = _as_declared(run.said, declared)
+    for key in declared:
+        if theirs[key] != declared[key]:
+            raise DeltaRefused(
+                f"the leaves by {run.manifest_path} and the config differ in "
+                f"{key!r}: the leaves were written under {theirs[key]!r} and "
+                f"the config declares {declared[key]!r}. Aggregate again "
+                f"under another output.stem, or reduce with the config the "
+                f"leaves were written under."
+            )
+    level = cfg.stats.model_weight_level
+    members = cfg.tree.expect[level]
+    weights, by_member = _model_weights(cfg.stats, members)
+    mixed_at = cfg.tree.levels.index(level)
+    others = [name for name in cfg.tree.levels if name != level]
+    pieces: list[pd.DataFrame] = []
+    groups: list[dict] = []
+    raised: list[dict] = []
+    for scenario in itertools.product(*(cfg.tree.expect[name] for name in others)):
+        normals = []
+        for member in members:
+            values = list(scenario)
+            values.insert(mixed_at, member)
+            normals.append(_normals(run, values))
+            if not _same_rows(normals[-1].rows, normals[0].rows):
+                raise DeltaRefused(
+                    f"the models of {'/'.join(scenario)} do not keep the same "
+                    f"targets and windows with the same weight share: "
+                    f"{member} keeps {len(normals[-1].rows)} rows and "
+                    f"{members[0]} keeps {len(normals[0].rows)}, or other "
+                    f"ones. A mixture is over the same models in every target "
+                    f"and window."
+                )
+        raised += _raised_rows(
+            normals[0].rows,
+            dict(zip(others, scenario)),
+            members,
+            np.stack([n.raised for n in normals], axis=1),
+        )
+        pieces.append(
+            _mixed(
+                cfg.stats,
+                normals[0].rows,
+                dict(zip(others, scenario)),
+                np.stack([n.mean for n in normals], axis=1),
+                np.stack([n.variance for n in normals], axis=1),
+                by_member,
+            )
+        )
+        groups.append(
+            {
+                **dict(zip(others, scenario)),
+                "n_models": len(members),
+                "rows": len(normals[0].rows),
+            }
+        )
+    stats_path = out / f"{cfg.output.stem}.parquet"
+    _write_statistics(stats_path, pieces)
+    manifest = {
+        "kind": STATISTICS_KIND,
+        "format": STATISTICS_FORMAT,
+        "complete": True,
+        "statistics": file_record(stats_path, out),
+        "leaves_manifest": file_record(run.manifest_path, out),
+        "mixed": {"level": level, "members": list(members)},
+        "groups": groups,
+        "model_weights": _weights_record(cfg.stats, weights, members, by_member),
+        "include_mean": cfg.stats.include_mean,
+        "quantiles": list(cfg.stats.quantiles),
+        "variance": "g V g' of the gradient at the target",
+        "negative_variance_tolerance": NEGATIVE_VARIANCE_TOLERANCE,
+        "variances_raised_to_zero": _raised_record(raised, len(members)),
+        "package_versions": collect_package_versions(),
+    }
+    leaf_format.write_json(out / f"{cfg.output.stem}.manifest.json", manifest)
+    if aggregated is None:
+        aggregated = DeltaResult(
+            leaves_manifest_path=run.manifest_path,
+            leaf_paths={
+                "/".join(entry["leaf"]): run.folder / entry["file"]
+                for entry in run.said["leaves"]
+            },
+            manifest=run.said,
+        )
+    return dataclasses.replace(
+        aggregated, stats_path=stats_path, stats_manifest=manifest
+    )
+
+
 def main(args: argparse.Namespace) -> int:
     """`cilreg pipeline` on a delta config."""
     cfg = load_delta_config(args.config)
@@ -1859,8 +2311,15 @@ def main(args: argparse.Namespace) -> int:
     except DeltaRefused as refusal:
         print(f"refused: {refusal}")
         return 1
-    print(
-        f"{len(result.leaf_paths)} leaves aggregated, by the leaves manifest "
-        f"{result.leaves_manifest_path}"
-    )
+    if args.stage != "reduce":
+        print(
+            f"{len(result.leaf_paths)} leaves aggregated, by the leaves "
+            f"manifest {result.leaves_manifest_path}"
+        )
+    if result.stats_path is not None:
+        print(
+            f"the models of {len(result.stats_manifest['groups'])} scenarios "
+            f"mixed, statistics at {result.stats_path}"
+        )
+        _say_raised(result.stats_manifest)
     return 0

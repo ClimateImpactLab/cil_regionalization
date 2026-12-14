@@ -8,6 +8,8 @@ covariance matrix has off-diagonal mass.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -464,3 +466,141 @@ class TestOneQuadraticForm:
             delta_method(G, V)["sd"].to_numpy().tolist()
             == np.sqrt(gradients._quadratic_form(G, V)).tolist()
         )
+
+
+def _at_a_right_angle():
+    """A gradient at a right angle to a covariance of rank one, whose
+    quadratic form is a rounding below zero, with the covariance and
+    the vector it is the outer product of."""
+    for seed in range(200):
+        rng = np.random.default_rng(seed)
+        a = rng.normal(size=6)
+        covariance = np.outer(a, a).astype("float32").astype("float64")
+        g = rng.normal(size=6)
+        g -= a * (g @ a) / (a @ a)
+        if float(g @ covariance @ g) < 0:
+            return g, a, covariance
+    raise AssertionError("no seed gives a form below zero")
+
+
+class TestAVarianceBelowZero:
+    """One rule, in the one function a variance is formed by."""
+
+    def test_a_rounding_below_zero_is_zero_and_its_row_is_marked(self):
+        g, a, covariance = _at_a_right_angle()
+        assert gradients._quadratic_form(g[None], covariance)[0] < 0
+        variances, raised = gradients.variances_at_targets(np.stack([g, a]), covariance)
+        assert variances[0] == 0.0 and raised.tolist() == [True, False]
+        assert variances[1] == pytest.approx(float(a @ covariance @ a), rel=1e-12)
+
+    def test_one_further_below_zero_is_refused_and_names_its_threshold(self):
+        with pytest.raises(gradients.NegativeVariance) as caught:
+            gradients.variances_at_targets(
+                np.array([[0.0, 0.0], [1.0, 2.0]]), -np.eye(2)
+            )
+        assert caught.value.row == 1
+        assert str(caught.value) == (
+            "g V g' is -5, which is below zero by more than the threshold of "
+            "5e-06, that is 1e-06 of |g| |V| |g| = 5"
+        )
+
+    def test_the_threshold_is_a_share_of_the_form_s_size(self):
+        """The same covariance with a negative part passes or not by
+        the size of that part beside the whole."""
+        g = np.array([[1.0, 1.0]])
+        just_inside = np.diag([1.0, -1.0 - 0.9e-6])
+        just_outside = np.diag([1.0, -1.0 - 3e-6])
+        variances, raised = gradients.variances_at_targets(g, just_inside)
+        assert variances.tolist() == [0.0] and raised.tolist() == [True]
+        with pytest.raises(gradients.NegativeVariance):
+            gradients.variances_at_targets(g, just_outside)
+
+    def test_float32_rounds_a_form_no_further_below_zero_than_its_share(self):
+        """The reason of the tolerance: each entry of a covariance held
+        as float32 is within 2**-24 of the entry it rounds."""
+        lowest = 0.0
+        for seed in range(200):
+            rng = np.random.default_rng(seed)
+            a = rng.normal(size=6)
+            covariance = np.outer(a, a).astype("float32").astype("float64")
+            g = rng.normal(size=6)
+            g -= a * (g @ a) / (a @ a)
+            form = float(gradients._quadratic_form(g[None], covariance)[0])
+            bound = float(np.abs(g) @ np.abs(covariance) @ np.abs(g))
+            lowest = min(lowest, form / bound)
+        assert -(2.0**-24) < lowest < 0
+        assert gradients.NEGATIVE_VARIANCE_TOLERANCE > 10 * 2.0**-24
+
+    def test_delta_method_gives_a_standard_deviation_of_zero_for_it(self):
+        g, a, covariance = _at_a_right_angle()
+        with pytest.warns(gradients.VarianceGivenAsZero):
+            out = delta_method(np.stack([g, a]), covariance)
+        assert out["sd"].iloc[0] == 0.0
+        assert out["sd"].iloc[1] == pytest.approx(float(a @ a), rel=1e-6)
+
+    def test_delta_method_says_how_many_it_gave_as_zero(self):
+        g, a, covariance = _at_a_right_angle()
+        with pytest.warns(gradients.VarianceGivenAsZero) as said:
+            delta_method(np.stack([g, a, g]), covariance)
+        (warning,) = said
+        assert str(warning.message) == (
+            "2 of 3 variances came out below zero by a rounding and are given as "
+            "zero, each within 1e-06 of its |g| |V| |g|. "
+            "gradients.variances_at_targets gives which."
+        )
+
+    def test_delta_method_refuses_one_further_below_zero(self):
+        with pytest.raises(gradients.NegativeVariance):
+            delta_method(np.array([[1.0, 2.0]]), -np.eye(2))
+
+
+class TestAZeroThatIsNoMissingValue:
+    """A variance is given as zero where the form of a gradient that is
+    all there comes out a rounding below zero. A gradient of zero and a
+    gradient with a missing value do not go that way."""
+
+    def test_a_gradient_of_zero_has_a_variance_of_zero_and_is_not_marked(self):
+        _, a, covariance = _at_a_right_angle()
+        variances, raised = gradients.variances_at_targets(
+            np.stack([np.zeros(6), a]), covariance
+        )
+        assert variances[0] == 0.0 and raised.tolist() == [False, False]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = delta_method(np.stack([np.zeros(6), a]), covariance)
+        assert out["sd"].iloc[0] == 0.0
+
+    def test_a_gradient_with_a_missing_value_has_no_variance(self):
+        g, a, covariance = _at_a_right_angle()
+        missing = a.copy()
+        missing[2] = np.nan
+        variances, raised = gradients.variances_at_targets(
+            np.stack([missing, g]), covariance
+        )
+        assert np.isnan(variances[0]) and variances[1] == 0.0
+        assert raised.tolist() == [False, True]
+        with pytest.warns(gradients.VarianceGivenAsZero, match="1 of 2 variances"):
+            out = delta_method(np.stack([missing, g]), covariance)
+        assert np.isnan(out["sd"].iloc[0]) and out["sd"].iloc[1] == 0.0
+
+    def test_a_gradient_that_is_all_missing_has_no_variance(self):
+        _, _, covariance = _at_a_right_angle()
+        variances, raised = gradients.variances_at_targets(
+            np.full((1, 6), np.nan), covariance
+        )
+        assert np.isnan(variances[0]) and raised.tolist() == [False]
+
+    def test_a_region_with_no_gradient_leaves_its_targets_with_none(self):
+        """Through the aggregation. Region b has no gradient and feeds
+        target 2 alone, so target 2 has no standard deviation and
+        target 1 has its own."""
+        art, regions, gradient = _two_region_setup()
+        gradient = gradient.copy()
+        gradient[:, regions.index("b")] = np.nan
+        targets, aggregated = aggregate_gradient(art, regions, gradient, weight="pop")
+        assert targets["ID_1"].tolist() == [1, 2]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = delta_method(aggregated, np.eye(2))
+        assert out["sd"].iloc[0] == pytest.approx(0.75 * np.hypot(1.0, 2.0))
+        assert np.isnan(out["sd"].iloc[1])

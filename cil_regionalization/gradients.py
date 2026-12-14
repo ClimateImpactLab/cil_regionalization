@@ -315,6 +315,53 @@ def _quadratic_form(gradient: np.ndarray, covariance: np.ndarray) -> np.ndarray:
     return np.sum((gradient @ covariance) * gradient, axis=1)
 
 
+# A quadratic form of a covariance is never below zero. A file holds
+# the covariance as float32, each entry within 2**-24 of the entry it
+# rounds, so the form of a true covariance comes out no further below
+# zero than that share of |g| |V| |g|. The tolerance is over ten times
+# that share, and a form further below is no rounding.
+NEGATIVE_VARIANCE_TOLERANCE = 1e-6
+
+
+class NegativeVariance(ValueError):
+    """A gradient whose quadratic form is below zero by more than a
+    rounding, at the row ``row`` of the gradients given."""
+
+    def __init__(self, row: int, variance: float, bound: float):
+        self.row, self.variance, self.bound = row, variance, bound
+        super().__init__(
+            f"g V g' is {variance:.6g}, which is below zero by more than the "
+            f"threshold of {NEGATIVE_VARIANCE_TOLERANCE * bound:.6g}, that is "
+            f"{NEGATIVE_VARIANCE_TOLERANCE:.0e} of |g| |V| |g| = {bound:.6g}"
+        )
+
+
+class VarianceGivenAsZero(UserWarning):
+    """`delta_method` gave a variance a rounding below zero as zero.
+
+    Suppress with
+    ``warnings.filterwarnings("ignore", category=VarianceGivenAsZero)``.
+    """
+
+
+def variances_at_targets(
+    gradient: np.ndarray, covariance: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The variance g V g' of each row of ``gradient``, rows by
+    coefficient, and which rows came out below zero by a rounding and
+    are given as zero. A row with a missing value has a variance of NaN
+    and is not one of them. Raises `NegativeVariance` for a form further
+    below zero, which no covariance gives."""
+    variance = _quadratic_form(gradient, covariance)
+    bound = _quadratic_form(np.abs(gradient), np.abs(covariance))
+    below = variance < 0
+    far = below & (variance < -NEGATIVE_VARIANCE_TOLERANCE * bound)
+    if far.any():
+        row = int(np.argmax(far))
+        raise NegativeVariance(row, float(variance[row]), float(bound[row]))
+    return np.where(below, 0.0, variance), below
+
+
 def delta_method(
     aggregated: np.ndarray,
     vcv: np.ndarray,
@@ -326,14 +373,28 @@ def delta_method(
     The variance is the quadratic form G V G' of each target. The mean
     is G times ``coefficients``, exact when the response is linear in
     the coefficients. Without ``coefficients`` the frame has only 'sd'.
-    Raises if the shapes of the inputs do not match.
+    A variance a rounding below zero gives a standard deviation of
+    zero, and a `VarianceGivenAsZero` warning says how many did. A
+    target whose gradient has a missing value has a standard deviation
+    of NaN. Raises if the shapes of the inputs do not match, or if a
+    variance is further below zero than a rounding.
     """
     if aggregated.shape[1] != vcv.shape[0]:
         raise ValueError(
             f"aggregated gradient has {aggregated.shape[1]} coefficients "
             f"but the covariance matrix is {vcv.shape[0]} by {vcv.shape[1]}"
         )
-    out = pd.DataFrame({"sd": np.sqrt(_quadratic_form(aggregated, vcv))})
+    variance, raised = variances_at_targets(aggregated, vcv)
+    if raised.any():
+        warnings.warn(
+            f"{int(raised.sum())} of {len(variance)} variances came out below "
+            f"zero by a rounding and are given as zero, each within "
+            f"{NEGATIVE_VARIANCE_TOLERANCE:.0e} of its |g| |V| |g|. "
+            f"gradients.variances_at_targets gives which.",
+            VarianceGivenAsZero,
+            stacklevel=2,
+        )
+    out = pd.DataFrame({"sd": np.sqrt(variance)})
     if coefficients is not None:
         coefficients = np.asarray(coefficients, dtype="float64")
         if coefficients.shape != (aggregated.shape[1],):

@@ -1579,12 +1579,6 @@ class TestTheCommandLine:
         assert pipeline_main([str(config_path), "--stage", "aggregate"]) == 1
         assert f"refused: leaf {LEAF}" in capsys.readouterr().out
 
-    def test_the_whole_run_is_refused_by_this_version(self, tmp_path, capsys):
-        config_path = _toml(build(tmp_path), tmp_path / "delta.toml")
-        assert pipeline_main([str(config_path)]) == 1
-        assert "--stage aggregate" in capsys.readouterr().out
-        assert not (tmp_path / "out").exists()
-
 
 def test_the_shares_of_the_tests_are_the_weights_own(tmp_path):
     """`by_hand` takes its shares from a constant, pinned here to the
