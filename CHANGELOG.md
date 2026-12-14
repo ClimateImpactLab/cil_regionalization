@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A config with a `[delta]` table declares a run over leaves that hold gradients and their covariance, and `cilreg pipeline --dry-run` on it says what the run would be refused for. The run itself is refused by this version.
 - `aggregate_gradient` returns no row for a target none of whose weight rows has a weight, as `apply_weights` leaves it out, and a weight row whose share is NaN or zero takes nothing to its target.
   A caller that read such a target's row of zeros, or of NaN, now finds no row for it.
 - A `[[step]]` with `op = "divide"` takes a `constant` as well as a joined column, and dividing by a constant is allowed in a run with weights.

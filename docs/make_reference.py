@@ -24,6 +24,7 @@ from pydantic import BaseModel
 import cil_regionalization as cilreg
 from cil_regionalization.config import Config
 from cil_regionalization.pipelines.combine import CombinePipelineConfig
+from cil_regionalization.pipelines.delta import DeltaPipelineConfig
 from cil_regionalization.pipelines.montecarlo import MonteCarloPipelineConfig
 from cil_regionalization.pipelines.regroup import RegroupPipelineConfig
 
@@ -102,6 +103,11 @@ CONFIGS = [
         "The regroup config",
         "`cilreg pipeline <config.toml>` reads it when it has a `[regroup]` table.",
         RegroupPipelineConfig,
+    ),
+    (
+        "The delta config",
+        "`cilreg pipeline <config.toml>` reads it when it has a `[delta]` table.",
+        DeltaPipelineConfig,
     ),
 ]
 
