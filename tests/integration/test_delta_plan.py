@@ -1015,12 +1015,6 @@ class TestTheCommandLine:
         assert pipeline_main([str(config), "--dry-run"]) == 1
         assert "REFUSED: leaf rcp85/m2/low/SSP3" in capsys.readouterr().out
 
-    def test_a_run_is_refused_by_this_version(self, tmp_path, capsys):
-        config = _toml(build(tmp_path), tmp_path / "delta.toml")
-        assert pipeline_main([str(config)]) == 1
-        assert capsys.readouterr().out.startswith("refused: a delta run is planned")
-        assert not (tmp_path / "out").exists()
-
     @pytest.mark.parametrize("flag", ["--read-every-leaf", "--verify-leaves"])
     def test_a_flag_of_another_pipeline_is_refused(self, tmp_path, capsys, flag):
         config = _toml(build(tmp_path), tmp_path / "delta.toml")

@@ -1124,12 +1124,13 @@ read_gradient_leaf(
 
 One year of a delta-method leaf as a `GradientLeaf`.
 
-``variable`` holds the gradients, with coefficient and year as its
-first two dimensions in either order. ``vcv_variable`` holds the
-covariance matrix, and ``value_variable`` the stored variance, read
-when present. Raises if the file has no ``year``, if the gradient's
-first dimensions are not coefficient and year, or if the covariance
-matrix is not square or does not match the gradient's coefficients.
+``variable`` holds the gradients, over the dimensions "coefficient"
+and "year" and that of the regions, in any order. ``vcv_variable``
+holds the covariance matrix, and ``value_variable`` the stored
+variance, read when present. A value the file marks as missing is
+NaN. Raises if the file has no ``year``, if the gradient is not over
+those three dimensions, or if the covariance matrix is not square or
+does not match the gradient's coefficients.
 
 ### `window_gradient`
 
@@ -2694,10 +2695,12 @@ Required.
 How a target with no people is found and what happens to it.
 ``people`` names the join that counts a target's people over the
 run's years. ``no_people`` is the policy, and "leave out" is the one
-there is. ``no_people_by`` is the measure that decides, "weights"
-for the weights table's own population or "join" for the join named
-in ``people``. The two measures can disagree, and the manifest holds
-both counts whichever decides.
+there is. ``no_people_by`` is the measure that decides. "weights"
+is the weights table's own count behind the run's weight, its raw
+column, summed over a target's rows, and "join" is the join named
+in ``people``, summed over the run's years and taken to the target
+by the weights. The two measures can disagree, and the manifest
+holds what each finds whichever decides.
 
 | key | type | default |
 | --- | --- | --- |

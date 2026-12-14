@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from cil_regionalization.apply import WeightsArtifact, apply_weights
+from cil_regionalization import gradients
 from cil_regionalization.gradients import (
     aggregate_gradient,
     delta_method,
@@ -347,3 +348,119 @@ class TestReader:
             ds.createVariable("vcv", "f8", ("coefficient", "coefficient"))[:] = [[1.0]]
         with pytest.raises(ValueError, match="no year"):
             read_gradient_leaf(p, year=1999)
+
+
+def _leaf_file(path, *, dims=("coefficient", "year", "region"), fill=None):
+    """A gradient file of two coefficients, three years and two regions,
+    its gradient laid over ``dims``."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    sizes = {"coefficient": 2, "year": 3, "region": 2}
+    with netCDF4.Dataset(path, "w") as ds:
+        for name, size in sizes.items():
+            ds.createDimension(name, size)
+        regions = ds.createVariable("regions", str, ("region",))
+        regions[0], regions[1] = "r1", "r2"
+        ds.createVariable("year", "i4", ("year",))[:] = [2000, 2001, 2002]
+        bcde = ds.createVariable("rebased_bcde", "f8", dims, fill_value=fill)
+        values = np.arange(12.0).reshape(2, 3, 2)
+        order = [("coefficient", "year", "region").index(d) for d in dims]
+        bcde[:] = np.transpose(values, order)
+        ds.createVariable("vcv", "f4", ("coefficient", "coefficient"))[:] = np.array(
+            [[1.0, 0.5], [0.5, 2.0]]
+        )
+        reb = ds.createVariable("rebased", "f8", ("region", "year"), fill_value=fill)
+        reb[:] = np.arange(6.0).reshape(3, 2).T
+    return path
+
+
+NAMES = dict(
+    variable="rebased_bcde",
+    vcv_variable="vcv",
+    value_variable="rebased",
+    coefficient_dim="coefficient",
+    time="year",
+    region_labels="regions",
+)
+
+
+class TestOneReading:
+    """`read_gradient_leaf` is one year of a `GradientFile`, which a run
+    over many years holds open."""
+
+    def test_the_dimensions_are_read_by_name_in_any_order(self, tmp_path):
+        first = read_gradient_leaf(_leaf_file(tmp_path / "a.nc4"), year=2001)
+        other = read_gradient_leaf(
+            _leaf_file(tmp_path / "b.nc4", dims=("region", "year", "coefficient")),
+            year=2001,
+        )
+        assert first.gradient.tolist() == [[2.0, 3.0], [8.0, 9.0]]
+        assert other.gradient.tolist() == first.gradient.tolist()
+        assert other.stored_variance.tolist() == [2.0, 3.0]
+
+    def test_a_value_the_file_marks_missing_is_nan(self, tmp_path):
+        netCDF4 = pytest.importorskip("netCDF4")
+        path = _leaf_file(tmp_path / "a.nc4", fill=-9999.0)
+        with netCDF4.Dataset(path, "a") as ds:
+            ds.variables["rebased_bcde"][1, 1, 0] = np.ma.masked
+            ds.variables["rebased"][1, 1] = np.ma.masked
+        leaf = read_gradient_leaf(path, year=2001)
+        assert np.isnan(leaf.gradient[1, 0]) and leaf.gradient[0].tolist() == [2.0, 3.0]
+        assert np.isnan(leaf.stored_variance[1]) and leaf.stored_variance[0] == 2.0
+
+    def test_a_gradient_over_other_dimensions_is_refused(self, tmp_path):
+        netCDF4 = pytest.importorskip("netCDF4")
+        path = _leaf_file(tmp_path / "a.nc4")
+        with netCDF4.Dataset(path, "a") as ds:
+            ds.createVariable("flat", "f8", ("coefficient", "year"))[:] = 0.0
+        with pytest.raises(
+            ValueError,
+            match=r"gradient variable 'flat' is over \('coefficient', 'year'\)\. A "
+            r"gradient is over 'coefficient', 'year' and the regions\.",
+        ):
+            read_gradient_leaf(path, year=2001, variable="flat")
+
+    def test_several_years_are_read_from_one_opening(self, tmp_path):
+        """The years are read one opening each first. A NetCDF file is
+        not opened again while it is held open."""
+        path = _leaf_file(tmp_path / "a.nc4")
+        apart = {
+            year: read_gradient_leaf(path, year=year) for year in (2000, 2001, 2002)
+        }
+        with gradients.GradientFile(path, **NAMES) as held:
+            assert held.years == [2000, 2001, 2002]
+            assert held.regions == ["r1", "r2"]
+            assert held.region_dim == "region"
+            assert held.covariance.dtype == np.float32
+            for year in held.years:
+                ours, theirs = held.leaf(year), apart[year]
+                assert ours.regions == theirs.regions
+                assert ours.gradient.tolist() == theirs.gradient.tolist()
+                assert ours.vcv.tolist() == theirs.vcv.tolist()
+                assert ours.vcv.dtype == np.float64
+                assert ours.stored_variance.tolist() == theirs.stored_variance.tolist()
+            with pytest.raises(ValueError, match="has no year 1999"):
+                held.leaf(1999)
+
+    def test_a_file_with_no_stored_variance_gives_none(self, tmp_path):
+        path = _leaf_file(tmp_path / "a.nc4")
+        with gradients.GradientFile(
+            path, **{**NAMES, "value_variable": "absent"}
+        ) as held:
+            assert held.leaf(2000).stored_variance is None
+
+
+class TestOneQuadraticForm:
+    def test_the_form_is_g_v_g_of_each_row(self):
+        G = np.array([[1.0, 2.0], [3.0, 0.0], [0.0, 0.0]])
+        V = np.array([[2.0, 1.0], [1.0, 4.0]])
+        assert gradients._quadratic_form(G, V).tolist() == [22.0, 18.0, 0.0]
+
+    def test_delta_method_is_its_square_root(self):
+        rng = np.random.default_rng(7)
+        G = rng.normal(size=(5, 4))
+        root = rng.normal(size=(4, 4))
+        V = root @ root.T
+        assert (
+            delta_method(G, V)["sd"].to_numpy().tolist()
+            == np.sqrt(gradients._quadratic_form(G, V)).tolist()
+        )

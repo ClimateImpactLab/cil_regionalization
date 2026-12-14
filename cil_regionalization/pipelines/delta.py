@@ -1,4 +1,4 @@
-"""Plans a run over delta-method leaves, the trees that hold parameter
+"""A run over delta-method leaves, the trees that hold parameter
 uncertainty as gradients and not as draws.
 
 A leaf is one combination of the tree's levels and has files in two
@@ -13,30 +13,60 @@ value a cell, the sources it leaves out, how a target with no people is
 found, and the statistics of the mixture over the climate models. A dry
 run reads what every file states of itself and says, before any leaf is
 aggregated, what the run would refuse.
+
+The aggregate takes each leaf to its targets. It values every cell
+before the weights, takes the mean over each window, and writes for
+each target and window the central value and the gradient, so that a
+variance is formed from the gradient at the target and never summed
+over regions. The central value goes through `apply_weights`, which
+decides the targets, and the gradient through `aggregate_gradient`,
+and a leaf is refused where the two give the central value two sums.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import itertools
+import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Optional, Union
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from pydantic import Field, model_validator
 
+from cil_regionalization import leaves as leaf_format
 from cil_regionalization.apply import (
     _KIND_TO_DIRECTION,
+    SHARE_COLUMN,
     _check_version_agreement,
     _load_hashed,
     WeightsArtifact,
+    apply_weights,
 )
-from cil_regionalization.config import _Strict
-from cil_regionalization.joins import JoinConfig, check_up_front, load_table
+from cil_regionalization.config import SourceUnitPolicies, _Strict
+from cil_regionalization import gradients as gradient_functions
+from cil_regionalization.gradients import (
+    GradientFile,
+    _by_name,
+    aggregate_gradient,
+    window_gradient,
+)
+from cil_regionalization.joins import (
+    JoinConfig,
+    JoinTable,
+    check_up_front,
+    join_leaf,
+    load_table,
+)
+from cil_regionalization.manifest import collect_package_versions, file_record
 from cil_regionalization.model_weights import read_model_weights
 from cil_regionalization.pipelines.montecarlo import (
     RunConfig,
@@ -44,9 +74,12 @@ from cil_regionalization.pipelines.montecarlo import (
     _read_toml,
     _resolved,
 )
-from cil_regionalization.schema import require_normalization
+from cil_regionalization.resident import peak_resident_bytes
+from cil_regionalization.schema import raw_column, require_normalization, weight_column
+from cil_regionalization.stats import _window_label
+from cil_regionalization.validate import SourceCoverageReport, check_source_coverage
 from cil_regionalization.steps import StepConfig
-from cil_regionalization.workers import run_in_waves
+from cil_regionalization.workers import StopAfterInFlight, run_in_waves
 
 # What a file states of its units is a text, or False where it states
 # none. A silence the run relies on is declared like a statement.
@@ -169,10 +202,12 @@ class TargetsConfig(_Strict):
     """How a target with no people is found and what happens to it.
     ``people`` names the join that counts a target's people over the
     run's years. ``no_people`` is the policy, and "leave out" is the one
-    there is. ``no_people_by`` is the measure that decides, "weights"
-    for the weights table's own population or "join" for the join named
-    in ``people``. The two measures can disagree, and the manifest holds
-    both counts whichever decides."""
+    there is. ``no_people_by`` is the measure that decides. "weights"
+    is the weights table's own count behind the run's weight, its raw
+    column, summed over a target's rows, and "join" is the join named
+    in ``people``, summed over the run's years and taken to the target
+    by the weights. The two measures can disagree, and the manifest
+    holds what each finds whichever decides."""
 
     people: str = Field(min_length=1)
     no_people: Literal["leave out"]
@@ -401,12 +436,15 @@ class DeltaLeaf:
 class DeltaPlan:
     """What a delta run would read and do. ``refusals`` holds every
     reason the run would be refused for, each naming its leaf or its
-    key, and a plan with one is not run."""
+    key, and a plan with one is not run. ``kept`` is the regions of the
+    leaves less the sources the config leaves out, once `plan_delta`
+    has read them."""
 
     leaves: list[DeltaLeaf]
     years: list[int]
     notes: list[str] = field(default_factory=list)
     refusals: list[str] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         lines = [f"{len(self.leaves)} leaves, {len(self.years)} years"]
@@ -750,13 +788,91 @@ def plan_delta(cfg: DeltaPipelineConfig) -> DeltaPlan:
             "the run no source."
         )
         return plan
+    plan.kept = kept
     for source in cfg.sources.left_out:
         plan.notes.append(f"source {source.id} is left out: {source.why}")
     artifact = _plan_weights(cfg, plan)
     if artifact is not None:
+        _plan_sources(cfg, plan, kept, artifact)
         _plan_joins(cfg, plan, kept, artifact)
     _plan_model_weights(cfg, plan)
     return plan
+
+
+def _source_coverage(
+    cfg: DeltaPipelineConfig, kept: list[str], artifact: WeightsArtifact
+) -> SourceCoverageReport:
+    """The sources the leaves keep against the sources of the weights,
+    with the sources the config leaves out asked of neither side."""
+    (source_key,) = artifact.schema.source_units.key_columns
+    left_out = {s.id for s in cfg.sources.left_out}
+    return check_source_coverage(
+        artifact.frame[~artifact.frame[source_key].isin(left_out)],
+        artifact.schema,
+        cfg.weights.weight,
+        [(region,) for region in kept],
+    )
+
+
+def _plan_sources(
+    cfg: DeltaPipelineConfig,
+    plan: DeltaPlan,
+    kept: list[str],
+    artifact: WeightsArtifact,
+) -> None:
+    """Add to ``plan`` how the sources the leaves keep meet the weights,
+    and a refusal where a leaf would be stopped by a policy of
+    `apply_weights`, or by a source of a total that has no weight."""
+    coverage = _source_coverage(cfg, kept, artifact)
+    at = f"the sources of the leaves against the weights at {cfg.weights.dir}"
+    cases = (
+        (
+            "on_unmatched",
+            coverage.unmatched,
+            "of the leaves' regions are not sources of the weights, so their "
+            "values reach no target",
+        ),
+        (
+            "on_absent_from_data",
+            coverage.absent_from_data,
+            "of the weights' sources are not regions of the leaves, so their "
+            "targets lose what the weights gave them",
+        ),
+    )
+    for key, ids, what in cases:
+        if ids and getattr(cfg.policies, key) == "error":
+            first = [i[0] for i in sorted(ids)[:3]]
+            plan.refusals.append(
+                f"{at}: {len(ids)} {what} (first: {first}). "
+                f'Declare {key} = "skip" in [policies] to leave them out, '
+                f"listed in the manifest."
+            )
+    # In a rate a source with no weight has no say, as it should have
+    # none. In a total its value is in no target's sum.
+    if coverage.zero_weight and cfg.data.kind == "extensive":
+        first = [i[0] for i in sorted(coverage.zero_weight)[:3]]
+        plan.refusals.append(
+            f"{at}: {len(coverage.zero_weight)} of the weights' sources have no "
+            f"weight in any of their rows, so their values reach no target and "
+            f"a total lacks them (first: {first}). Name each in "
+            f"[[sources.left_out]] with its reason."
+        )
+    plan.notes.append(
+        f"sources: {len(kept)} kept, {len(coverage.unmatched)} the weights "
+        f"lack, {len(coverage.zero_weight)} with no weight, "
+        f"{len(coverage.absent_from_data)} the leaves lack"
+    )
+
+
+def _policies(cfg: DeltaPipelineConfig) -> SourceUnitPolicies:
+    """The policies `apply_weights` takes for a leaf of ``cfg``, which
+    are the plan's. A source with no weight stops a total and not a
+    rate."""
+    return SourceUnitPolicies(
+        on_unmatched=cfg.policies.on_unmatched,
+        on_zero_weight="error" if cfg.data.kind == "extensive" else "skip",
+        on_absent_from_data=cfg.policies.on_absent_from_data,
+    )
 
 
 def _plan_weights(
@@ -778,6 +894,13 @@ def _plan_weights(
             raise ValueError(
                 f"a region of a leaf is one value of the weights' source key, "
                 f"and the source key of {cfg.weights.dir} is {keys}"
+            )
+        raw = raw_column(cfg.weights.weight)
+        if cfg.targets.no_people_by == "weights" and raw not in artifact.frame:
+            raise ValueError(
+                f"targets.no_people_by = 'weights' counts a target's people by "
+                f"the table's own {raw}, which it does not have. Declare "
+                f"no_people_by = 'join'."
             )
     except (ValueError, OSError) as error:
         plan.refusals.append(f"the weights at {cfg.weights.dir}: {error}")
@@ -865,15 +988,879 @@ def _plan_model_weights(cfg: DeltaPipelineConfig, plan: DeltaPlan) -> None:
     )
 
 
+# A leaf's check of its own variance: G V G' against the variance the
+# file stores. A file holds its gradient, its covariance and its
+# variance each rounded to float32, and the variance was formed before
+# the rounding. A term of the form holds the gradient twice and the
+# covariance once, so rounding them moves the form by three roundings of
+# |g| |V| |g| at the most, the form with every term taken as positive,
+# and the stored variance is within one rounding of itself, which is no
+# more. The difference is set against those four. It is not set against
+# the variance: where the terms cancel the variance is a small share of
+# |g| |V| |g|, and a rounding is then many times the variance. Both
+# sides sum in float64, which adds a part of one rounding too small to
+# count. A stored variance of zero has no rule of its own: over a
+# gradient of zero the four roundings are of nothing and the form is
+# zero too, and elsewhere a zero is as far from G V G' as G V G' is
+# from zero.
+FLOAT32_ROUNDING = 2.0**-24
+VARIANCE_ROUNDINGS = 4
+# The central value by `aggregate_gradient` against `apply_weights`.
+TWO_AGGREGATIONS_TOLERANCE = 1e-10
+LEAVES_KIND = "delta leaves"
+LEAVES_FORMAT = 1
+LEAF_KEY = b"cil_regionalization.delta_leaf"
+COVARIANCE_KEY = b"cil_regionalization.delta_covariance"
+EVERY_SOURCE_LEFT_OUT = "every source left out"
+NO_PEOPLE = "no people"
+# The leaves a worker takes before new workers are started.
+_LEAVES_PER_WORKER = 4
+
+
+class DeltaRefused(ValueError):
+    """A delta run that was refused, with the reason."""
+
+
+class _LeafRefused(Exception):
+    """Why one leaf is refused, without the leaf's name."""
+
+
+@dataclass(frozen=True)
+class DeltaLeafTable:
+    """An aggregated delta leaf. ``frame`` has a row for each target
+    and window, with the central value and its ``weight_share``, and
+    ``gradient`` the same rows by coefficient. ``record`` is what the
+    file's footer says of it."""
+
+    frame: pd.DataFrame
+    gradient: np.ndarray
+    record: dict
+
+
+@dataclass
+class DeltaResult:
+    """What an aggregate wrote, which is the leaves manifest, as a path
+    and as the document, and each leaf's file by the leaf's name."""
+
+    leaves_manifest_path: Path
+    leaf_paths: dict[str, Path]
+    manifest: dict
+
+
+@dataclass
+class _Run:
+    """What every leaf of a run is aggregated with, loaded once in each
+    worker."""
+
+    cfg: DeltaPipelineConfig
+    years: list[int]
+    folder: Path
+    artifact: WeightsArtifact
+    tables: list[JoinTable]
+    factors: dict = field(default_factory=dict)
+
+
+_RUN: Optional[_Run] = None
+
+
+def _leaves_dir(cfg: DeltaPipelineConfig) -> Path:
+    return Path(cfg.output.dir) / "leaves"
+
+
+def _leaves_manifest_path(cfg: DeltaPipelineConfig) -> Path:
+    return _leaves_dir(cfg) / f"{cfg.output.stem}.leaves.manifest.json"
+
+
+def _computing(cfg: DeltaPipelineConfig) -> set[str]:
+    """The joins whose value the run computes with."""
+    return {step.by for step in cfg.step if step.by is not None} | {cfg.targets.people}
+
+
+def _set_up(cfg: DeltaPipelineConfig, years: list[int]) -> None:
+    """Load what the leaves of ``cfg`` are aggregated with into this
+    process."""
+    global _RUN
+    artifact, _ = _load_hashed(WeightsArtifact, cfg.weights.dir, cfg.weights.stem)
+    tables = [
+        dataclasses.replace(
+            load_table(join, numeric=join.name in _computing(cfg)),
+            # counted by the leaf, which says what a delta run can do
+            config=join.model_copy(update={"on_missing": "nan"}),
+        )
+        for join in cfg.join
+    ]
+    _RUN = _Run(
+        cfg=cfg,
+        years=years,
+        folder=_leaves_dir(cfg) / cfg.output.stem,
+        artifact=artifact,
+        tables=tables,
+    )
+
+
+def _check_variance(
+    gradient: np.ndarray,
+    covariance: np.ndarray,
+    stored: np.ndarray,
+    regions: list[str],
+    year: int,
+    worst: dict,
+) -> None:
+    """Refuse a year of a gradient file whose G V G' is not the variance
+    it stores, and keep the largest difference met in ``worst``, in
+    float32 roundings of |g| |V| |g|. A refusal names one region and
+    says how many of the year it stands for."""
+    ours = gradient_functions._quadratic_form(gradient.T, covariance)
+    one_sided = np.isnan(ours) != np.isnan(stored)
+    if one_sided.any():
+        r = int(np.argmax(one_sided))
+        raise _LeafRefused(
+            f"in year {year} and region {regions[r]} G V G' is {ours[r]:.6g} "
+            f"and the variance stored is {stored[r]:.6g}. One is a number and "
+            f"the other is not. It is so in {int(one_sided.sum())} of the "
+            f"{len(regions)} regions of that year, and this is the first."
+        )
+    compared = ~np.isnan(stored)
+    if not compared.any():
+        return
+    scale = gradient_functions._quadratic_form(np.abs(gradient.T), np.abs(covariance))
+    apart = np.where(compared, np.abs(ours - stored), 0.0)
+    # in roundings of the scale. Where the gradient is zero there is no
+    # scale, and a stored variance that is not zero is apart without end.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        size = np.where(apart > 0, apart / (FLOAT32_ROUNDING * scale), 0.0)
+    r = int(np.argmax(size))
+    if size[r] > worst["worst_in_roundings"]:
+        worst.update(worst_in_roundings=float(size[r]), year=year, region=regions[r])
+    if size[r] > VARIANCE_ROUNDINGS:
+        said = (
+            f"They are {size[r]:.3g} float32 roundings of |g| |V| |g| apart, "
+            f"and rounding a file's gradient, covariance and variance can put "
+            f"them {VARIANCE_ROUNDINGS} apart at the most. |g| |V| |g| is "
+            f"{scale[r]:.6g} there, the form with every term taken as positive."
+            if scale[r] > 0
+            else "The gradient is zero there, so no rounding gives a variance "
+            "that is not."
+        )
+        raise _LeafRefused(
+            f"in year {year} and region {regions[r]} G V G' is {ours[r]:.6g} "
+            f"and the variance stored is {stored[r]:.6g}. {said} Regions of "
+            f"that year more than {VARIANCE_ROUNDINGS} apart: "
+            f"{int((size > VARIANCE_ROUNDINGS).sum())} of the "
+            f"{int(compared.sum())} compared. This is the one furthest apart. "
+            f"The gradient, the covariance and the variance of a file are of "
+            f"one estimate, or the file is not read as it was written."
+        )
+
+
+def _not_read(years: list[int], y: int, after: list[str]) -> str:
+    """What a refusal says of the rest of its leaf. A leaf stops at its
+    first refusal, in the year ``years[y]`` and with the files ``after``
+    still to read in that year, so the cell it names is the first met
+    and not the only one looked for."""
+    year, later = years[y], len(years) - y - 1
+    if not after and not later:
+        return (
+            "That is the last file of the last year the windows take, so "
+            "nothing of the leaf was left unread."
+        )
+    said = []
+    if after:
+        files = (
+            after[0] if len(after) == 1 else f"{', '.join(after[:-1])} and {after[-1]}"
+        )
+        said.append(f"{files} in {year}")
+    if later:
+        span = "the one year" if later == 1 else f"the {later} years"
+        said.append(f"every file of the leaf in {span} the windows take after {year}")
+    elif after:
+        said[-1] += ", the last year the windows take"
+    return f"The leaf was read no further. Not read: {', and '.join(said)}."
+
+
+def _factors(run: _Run, leaf: DeltaLeaf, source_key: str, kept: list[str]) -> dict:
+    """Each join's value for the years of the run and the sources kept,
+    as an array (year, source), for the level values of ``leaf``."""
+    cfg = run.cfg
+    labels = dict(zip(cfg.tree.levels, leaf.values))
+    keyed_on = sorted(
+        {dim for table in run.tables for dim in table.config.keys.values()}
+        & set(labels)
+    )
+    cached = tuple(labels[dim] for dim in keyed_on)
+    if cached not in run.factors:
+        frame = pd.DataFrame(
+            {
+                cfg.stats.time_col: np.repeat(
+                    np.asarray(run.years, dtype="int64"), len(kept)
+                ),
+                source_key: np.tile(np.asarray(kept, dtype=object), len(run.years)),
+            }
+        )
+        try:
+            joined, _ = join_leaf(frame, labels, run.tables, f"leaf {leaf.name}")
+        except ValueError as error:
+            raise _LeafRefused(str(error)) from error
+        run.factors[cached] = {
+            table.config.name: joined[table.config.name]
+            .to_numpy(dtype="float64")
+            .reshape(len(run.years), len(kept))
+            for table in run.tables
+        }
+    factors = run.factors[cached]
+    for name in sorted(_computing(cfg)):
+        lacking = np.isnan(factors[name])
+        if lacking.any():
+            y, r = (int(i) for i in np.argwhere(lacking)[0])
+            raise _LeafRefused(
+                f"join {name!r} has no value for {int(lacking.sum())} of the "
+                f"cells the run takes (first: {kept[r]} in {run.years[y]}). Add "
+                f"them to the table, or name the source in "
+                f"[[sources.left_out]] with its reason."
+            )
+    return factors
+
+
+def _ids(frame: pd.DataFrame, id_fields: list[str]) -> list[tuple]:
+    return list(frame[id_fields].itertuples(index=False, name=None))
+
+
+def _listed(keys) -> list[list]:
+    """Target keys as a manifest lists them, sorted."""
+    return [list(key) for key in sorted(keys)]
+
+
+def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
+    """Aggregate ``leaf``, write its file, and give its record. Raises
+    `_LeafRefused` with the reason where the leaf is refused."""
+    import netCDF4
+
+    cfg = run.cfg
+    time_col, region_dim = cfg.stats.time_col, cfg.data.region_dim
+    started = time.perf_counter()
+    reading = 0.0
+    artifact = run.artifact
+    id_fields = list(artifact.schema.id_fields)
+    (source_key,) = artifact.schema.source_units.key_columns
+    files = leaf.files()
+    gradient_files = [what for what in files if what.startswith("the gradient")]
+    sources: dict[str, dict] = {}
+    worst = {
+        what: {"worst_in_roundings": 0.0, "year": None, "region": None}
+        for what in gradient_files
+    }
+    names = dict(
+        variable=cfg.delta.gradient_col,
+        vcv_variable=cfg.delta.covariance_col,
+        value_variable=cfg.delta.stored_variance_col,
+        coefficient_dim=cfg.delta.coefficient_dim,
+        time=time_col,
+        region_labels=cfg.data.region_labels,
+    )
+    with contextlib.ExitStack() as stack:
+        # a gradient file is read as `read_gradient_leaf` reads it, held
+        # open over the run's years
+        opened: dict = {}
+        for what, path in files.items():
+            if what not in gradient_files:
+                opened[what] = stack.enter_context(netCDF4.Dataset(path))
+                if cfg.delta.gradient_col in opened[what].variables:
+                    raise _LeafRefused(
+                        f"{what}, {path}, {_of_the_other_tree(cfg, False)}"
+                    )
+                continue
+            try:
+                opened[what] = stack.enter_context(GradientFile(path, **names))
+            except KeyError as error:
+                if error.args == (cfg.delta.gradient_col,):
+                    raise _LeafRefused(
+                        f"{what}, {path}, {_of_the_other_tree(cfg, True)}"
+                    ) from None
+                raise _LeafRefused(
+                    f"{what}, {path}, has no variable or dimension {error}."
+                ) from None
+            except ValueError as error:
+                raise _LeafRefused(
+                    f"{what}, {path}, is refused, since {error}."
+                ) from None
+            if names["value_variable"] not in opened[what].dataset.variables:
+                raise _LeafRefused(
+                    f"{what}, {path}, has no variable {names['value_variable']!r}, "
+                    f"the variance a gradient file stores."
+                )
+        rows: dict[str, dict[int, int]] = {}
+        regions: Optional[list[str]] = None
+        covariance: Optional[np.ndarray] = None
+        covariance_sha = None
+        for what, held_open in opened.items():
+            where = f"{what}, {files[what]},"
+            of_gradients = what in gradient_files
+            ds = held_open.dataset if of_gradients else held_open
+            held = (
+                held_open.years
+                if of_gradients
+                else [int(y) for y in np.ma.getdata(ds.variables[time_col][:])]
+            )
+            rows[what] = {year: i for i, year in enumerate(held)}
+            lacking = [y for y in run.years if y not in rows[what]]
+            if lacking:
+                raise _LeafRefused(
+                    f"{where} lacks the years {lacking} that the windows take."
+                )
+            labels = (
+                held_open.regions
+                if of_gradients
+                else [str(r) for r in ds.variables[cfg.data.region_labels][:]]
+            )
+            if regions is None:
+                regions = labels
+            elif labels != regions:
+                raise _LeafRefused(
+                    f"{where} holds other regions, or the same in another "
+                    f"order, than {next(iter(files))}."
+                )
+            sources[what] = {
+                "path": str(files[what]),
+                "version_stated": (
+                    str(ds.getncattr("version")) if "version" in ds.ncattrs() else None
+                ),
+                "years": [min(held), max(held)],
+                "regions_sha256": hashlib.sha256(
+                    "\n".join(labels).encode()
+                ).hexdigest(),
+            }
+            if of_gradients:
+                sha = _covariance_sha256(held_open.covariance)
+                sources[what]["covariance_sha256"] = sha
+                if covariance is None:
+                    covariance, covariance_sha = held_open.vcv, sha
+                elif sha != covariance_sha:
+                    raise _LeafRefused(
+                        "its two gradient files hold different covariances."
+                    )
+        left_out = {s.id for s in cfg.sources.left_out}
+        keep = np.array([r not in left_out for r in regions])
+        kept = [r for r in regions if r not in left_out]
+        factors = _factors(run, leaf, source_key, kept)
+        n_coefficients = covariance.shape[0]
+        cells = np.empty((len(run.years), 1 + n_coefficients, len(kept)))
+        order = list(opened)
+        after = {what: order[i + 1 :] for i, what in enumerate(order)}
+        for y, year in enumerate(run.years):
+            parts: dict[str, np.ndarray] = {}
+            for what, held_open in opened.items():
+                at = time.perf_counter()
+                if what in gradient_files:
+                    one = held_open.leaf(year)
+                    read, stored = one.gradient, one.stored_variance
+                else:
+                    read = _by_name(
+                        held_open.variables[cfg.data.value_col],
+                        [region_dim],
+                        rows[what][year],
+                        time_col,
+                    )[None]
+                reading += time.perf_counter() - at
+                if what in gradient_files:
+                    try:
+                        _check_variance(
+                            read, covariance, stored, regions, year, worst[what]
+                        )
+                    except _LeafRefused as refusal:
+                        raise _LeafRefused(
+                            f"{what}, {files[what]}, {refusal} "
+                            f"{_not_read(run.years, y, after[what])}"
+                        ) from None
+                bad = ~np.isfinite(read[:, keep]).all(axis=0)
+                if bad.any():
+                    names = [kept[i] for i in np.flatnonzero(bad)[:3]]
+                    raise _LeafRefused(
+                        f"{what}, {files[what]}, is not finite in year {year} "
+                        f"for {int(bad.sum())} of the sources the run keeps "
+                        f"(first: {names}). A mean over a window passes over a "
+                        f"NaN in silence, so the leaf is refused. A source "
+                        f"with no value on purpose is named in "
+                        f"[[sources.left_out]] with its reason. "
+                        f"{_not_read(run.years, y, after[what])}"
+                    )
+                parts[what] = read[:, keep]
+            central, gradient = (
+                (
+                    parts[f"the {tree} tree's file"]
+                    - parts[f"the {tree} tree's histclim file"]
+                    if f"the {tree} tree's histclim file" in parts
+                    else parts[f"the {tree} tree's file"]
+                )
+                for tree in ("central", "gradient")
+            )
+            # the central value rides as one more component, so that it
+            # is valued, windowed and aggregated by the same arithmetic
+            cell = np.concatenate([central, gradient])
+            for step in cfg.step:
+                operand = step.constant if step.by is None else factors[step.by][y]
+                cell = cell * operand if step.op == "multiply" else cell / operand
+            cells[y] = cell
+    labels = [_window_label(lo, hi) for lo, hi in cfg.stats.windows]
+    windowed = np.stack(
+        [window_gradient(cells, run.years, window) for window in cfg.stats.windows]
+    )
+    del cells
+
+    weighted = artifact.frame[
+        artifact.frame[weight_column(cfg.weights.weight)].notna()
+        & (artifact.frame[weight_column(cfg.weights.weight)] != 0)
+    ]
+    in_weights = set(artifact.frame[source_key])
+    data = pd.DataFrame(
+        {
+            source_key: np.tile(np.asarray(kept, dtype=object), len(labels)),
+            "window": np.repeat(np.asarray(labels, dtype=object), len(kept)),
+            "value": windowed[:, 0, :].reshape(-1),
+        }
+    )
+    try:
+        applied = apply_weights(
+            artifact,
+            data,
+            kind=cfg.data.kind,
+            weight=cfg.weights.weight,
+            data_version=cfg.data.version,
+            value_col="value",
+            policies=_policies(cfg),
+            restrict_to_sources=[(s,) for s in sorted(in_weights - left_out)],
+        )
+    except ValueError as error:
+        raise _LeafRefused(str(error)) from error
+    central = applied.frame
+
+    used = [i for i, r in enumerate(kept) if r in in_weights]
+    used_names = [kept[i] for i in used]
+    stacked = windowed[:, :, used].reshape(-1, len(used))
+    targets, aggregated = aggregate_gradient(
+        artifact,
+        used_names,
+        stacked,
+        weight=cfg.weights.weight,
+        normalize=cfg.data.kind == "intensive",
+    )
+    by_gradient = dict(
+        zip(
+            _ids(targets, id_fields),
+            aggregated.reshape(len(targets), len(labels), 1 + n_coefficients),
+        )
+    )
+    by_weights: dict[tuple, dict[str, tuple[float, float]]] = {}
+    for key, label, value, share in zip(
+        _ids(central, id_fields),
+        central["window"],
+        central["value"],
+        central[SHARE_COLUMN],
+    ):
+        by_weights.setdefault(key, {})[label] = (float(value), float(share))
+    apart = sorted(set(by_gradient) ^ set(by_weights))
+    if apart:
+        one = "aggregate_gradient" if apart[0] in by_gradient else "apply_weights"
+        raise _LeafRefused(
+            f"target {apart[0]} is a target of {one} and not of the other, "
+            f"one of {len(apart)} such. The gradient is aggregated by "
+            f"aggregate_gradient and the central value by apply_weights, and "
+            f"the two have to keep the same targets."
+        )
+    worst_tie = 0.0
+    for key in sorted(by_weights):
+        for w, label in enumerate(labels):
+            ours, theirs = float(by_gradient[key][w, 0]), by_weights[key][label][0]
+            size = max(abs(ours), abs(theirs))
+            apart_by = abs(ours - theirs) / size if size else 0.0
+            if not apart_by <= TWO_AGGREGATIONS_TOLERANCE:
+                raise _LeafRefused(
+                    f"target {key} in window {label}: the central value is "
+                    f"{ours!r} by aggregate_gradient and {theirs!r} by "
+                    f"apply_weights, a relative difference of {apart_by:.1e}, "
+                    f"over the tolerance of {TWO_AGGREGATIONS_TOLERANCE:.0e}. "
+                    f"The gradient is aggregated by the first and the targets "
+                    f"are decided by the second, so a leaf where they differ "
+                    f"is not written."
+                )
+            worst_tie = max(worst_tie, apart_by)
+
+    # the two measures of a target's people, over the targets kept so far
+    people = factors[cfg.targets.people].sum(axis=0)[used]
+    people_targets, by_target = aggregate_gradient(
+        artifact, used_names, people[None], weight=cfg.weights.weight
+    )
+    none_by_join = {
+        key
+        for key, total in zip(_ids(people_targets, id_fields), by_target[:, 0])
+        if total == 0 and key in by_weights
+    }
+    raw = raw_column(cfg.weights.weight)
+    none_by_weights: set[tuple] = set()
+    if raw in artifact.frame:
+        own = artifact.frame.groupby(id_fields, sort=False)[raw].sum()
+        none_by_weights = {
+            (key if isinstance(key, tuple) else (key,))
+            for key, total in own.items()
+            if total == 0
+        } & set(by_weights)
+    decides = none_by_join if cfg.targets.no_people_by == "join" else none_by_weights
+    kept_targets = sorted(set(by_weights) - decides)
+
+    fed_by = weighted.groupby(id_fields, sort=False)[source_key].agg(set)
+    emptied = [
+        {
+            "target": list(key if isinstance(key, tuple) else (key,)),
+            "sources": sorted(fed),
+        }
+        for key, fed in sorted(fed_by.items())
+        if fed <= left_out
+    ]
+    left = {
+        **{
+            reason: _listed(keys)
+            for reason, keys in applied.targets.left_out.items()
+            if keys
+        },
+        **({EVERY_SOURCE_LEFT_OUT: emptied} if emptied else {}),
+        **({NO_PEOPLE: _listed(decides)} if decides else {}),
+    }
+
+    frame = pd.DataFrame(
+        [
+            (*key, label, *by_weights[key][label])
+            for key in kept_targets
+            for label in labels
+        ],
+        columns=id_fields + ["window", "value", SHARE_COLUMN],
+    ).astype({f: central[f].dtype for f in id_fields})
+    gradients = np.array(
+        [by_gradient[key][w, 1:] for key in kept_targets for w in range(len(labels))]
+    ).reshape(len(frame), n_coefficients)
+    path = run.folder.joinpath(*leaf.values[:-1], f"{leaf.values[-1]}.parquet")
+    record = {
+        "format": LEAVES_FORMAT,
+        "leaf": list(leaf.values),
+        "coefficients": n_coefficients,
+        "covariance": covariance_sha,
+    }
+    _write_leaf(path, frame, gradients, record)
+    done = time.perf_counter() - started
+    peak = peak_resident_bytes()
+    return {
+        **record,
+        **file_record(path, run.folder.parent),
+        "rows": len(frame),
+        "sources": sources,
+        "variance_check": worst,
+        "two_aggregations": {"worst_relative_difference": worst_tie},
+        "targets": {
+            "asked": int(artifact.frame.groupby(id_fields, sort=False).ngroups),
+            "kept": len(kept_targets),
+            "partial": len(applied.targets.partial),
+            "left_out": left,
+            "no_people": {
+                "decided_by": cfg.targets.no_people_by,
+                "by_join": _listed(none_by_join),
+                "by_weights": _listed(none_by_weights),
+                "by_join_only": _listed(none_by_join - none_by_weights),
+                "by_weights_only": _listed(none_by_weights - none_by_join),
+            },
+        },
+        "seconds": {
+            "read": round(reading, 3),
+            "arithmetic": round(done - reading, 3),
+        },
+        "worker_peak_gb": None if peak is None else round(peak / 1e9, 2),
+        "_covariance": covariance,
+    }
+
+
+def _write_leaf(
+    path: Path, frame: pd.DataFrame, gradients: np.ndarray, record: dict
+) -> None:
+    """Write an aggregated leaf, its rows with the gradient as a list of
+    one number a coefficient, and ``record`` in the footer."""
+    table = pa.Table.from_pandas(frame, preserve_index=False).append_column(
+        "gradient",
+        pa.FixedSizeListArray.from_arrays(
+            pa.array(gradients.reshape(-1), type=pa.float64()), gradients.shape[1]
+        ),
+    )
+    table = table.replace_schema_metadata({LEAF_KEY: json.dumps(record).encode()})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = leaf_format._temporary(path)
+    pq.write_table(table, tmp)
+    leaf_format._replace(tmp, path)
+
+
+def read_delta_leaf(path: str | Path) -> DeltaLeafTable:
+    """An aggregated delta leaf as `run_delta` wrote it. Raises if the
+    file is not one."""
+    table = pq.read_table(path)
+    said = (table.schema.metadata or {}).get(LEAF_KEY)
+    if said is None:
+        raise ValueError(f"{path} is not an aggregated delta leaf")
+    record = json.loads(said)
+    gradient = (
+        table.column("gradient")
+        .combine_chunks()
+        .flatten()
+        .to_numpy()
+        .reshape(table.num_rows, record["coefficients"])
+    )
+    return DeltaLeafTable(
+        frame=table.drop_columns(["gradient"]).to_pandas(),
+        gradient=gradient,
+        record=record,
+    )
+
+
+def _write_covariance(path: Path, matrix: np.ndarray, sha: str) -> None:
+    table = pa.table(
+        {
+            "covariance": pa.FixedSizeListArray.from_arrays(
+                pa.array(matrix.reshape(-1), type=pa.float64()), matrix.shape[1]
+            )
+        }
+    ).replace_schema_metadata({COVARIANCE_KEY: sha.encode()})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = leaf_format._temporary(path)
+    pq.write_table(table, tmp)
+    leaf_format._replace(tmp, path)
+
+
+def read_covariance(path: str | Path) -> np.ndarray:
+    """A covariance `run_delta` wrote beside its leaves, coefficient by
+    coefficient. Raises if the file is not one."""
+    table = pq.read_table(path)
+    if COVARIANCE_KEY not in (table.schema.metadata or {}):
+        raise ValueError(f"{path} is not a covariance of a delta run")
+    flat = table.column("covariance").combine_chunks().flatten().to_numpy()
+    return flat.reshape(table.num_rows, -1)
+
+
+def _aggregate_leaf(leaf: DeltaLeaf) -> dict:
+    """The record of ``leaf`` aggregated, or the reason it is refused
+    for under "refused"."""
+    try:
+        return _leaf_outcome(_RUN, leaf)
+    except _LeafRefused as refusal:
+        return {"leaf": list(leaf.values), "refused": f"leaf {leaf.name}: {refusal}"}
+
+
+def _leaves_document(
+    cfg: DeltaPipelineConfig, plan: DeltaPlan, kept: list[str]
+) -> dict:
+    """What a leaves manifest says of the run, before its leaves.
+    ``kept`` is the regions of the leaves less the sources left out."""
+    artifact, hashes = _load_hashed(WeightsArtifact, cfg.weights.dir, cfg.weights.stem)
+    coverage = _source_coverage(cfg, kept, artifact)
+    tables = [load_table(j, numeric=j.name in _computing(cfg)) for j in cfg.join]
+    return {
+        "kind": LEAVES_KIND,
+        "format": LEAVES_FORMAT,
+        "levels": list(cfg.tree.levels),
+        "expect": cfg.tree.expect,
+        "trees": {
+            "gradient": cfg.tree.gradient.model_dump(exclude_none=True),
+            "central": cfg.tree.central.model_dump(exclude_none=True),
+        },
+        "delta": cfg.delta.model_dump(),
+        "data": cfg.data.model_dump(),
+        "units": {
+            "stated": cfg.data.units_stated,
+            "declared": cfg.data.units,
+            "gradient_stated": cfg.delta.gradient_units_stated,
+        },
+        "weights": {
+            **cfg.weights.model_dump(),
+            "normalization": artifact.normalization,
+            "sha256": hashes,
+        },
+        "joins": [
+            {
+                "name": table.config.name,
+                "path": table.config.path,
+                "value": table.config.value,
+                "keys": dict(table.config.keys),
+                "fixed": dict(table.config.fixed),
+                "sha256": table.sha256,
+                "rows": int(table.file_rows),
+            }
+            for table in tables
+        ],
+        "steps": [step.model_dump(exclude_none=True) for step in cfg.step],
+        "sources": {"left_out": [s.model_dump() for s in cfg.sources.left_out]},
+        "source_coverage": {
+            "unmatched": _listed(coverage.unmatched),
+            "zero_weight": _listed(coverage.zero_weight),
+            "absent_from_data": _listed(coverage.absent_from_data),
+        },
+        "targets": cfg.targets.model_dump(),
+        "policies": cfg.policies.model_dump(),
+        "windows": [list(window) for window in cfg.stats.windows],
+        "years": plan.years,
+        "two_aggregations": {"relative_tolerance": TWO_AGGREGATIONS_TOLERANCE},
+        "variance_check": {
+            "float32_roundings": VARIANCE_ROUNDINGS,
+            "of": "|g| |V| |g|",
+        },
+    }
+
+
+def _versions_stated(written: list[dict]) -> dict:
+    """The versions the files of each tree state of themselves, each
+    with the number of files that state it, over the leaves written.
+    The two trees are two runs of the projection, and a reader who sets
+    one run's output beside another's needs to see how far apart each
+    pair was built."""
+    counts: dict[str, dict[str, int]] = {"gradient": {}, "central": {}}
+    for outcome in written:
+        for what, source in outcome["sources"].items():
+            tree = "gradient" if what.startswith("the gradient") else "central"
+            said = source["version_stated"]
+            name = "none" if said is None else said
+            counts[tree][name] = counts[tree].get(name, 0) + 1
+    return counts
+
+
+def run_delta(cfg: DeltaPipelineConfig, *, stage: str) -> DeltaResult:
+    """Aggregate the leaves of ``cfg`` and write them with their leaves
+    manifest. ``stage`` is "aggregate", the one stage this version runs.
+
+    Raises `DeltaRefused` with the reason where the plan is refused,
+    before anything is written, where the output folder holds the leaves
+    of a run of the same stem, or where a leaf is refused. A leaf
+    refused stops the run, at the first cell it is refused for. The
+    leaves written before it stay, and the manifest says the run was
+    refused, at which leaf and why, and names the leaves that were not
+    started."""
+    if stage != "aggregate":
+        raise DeltaRefused(
+            "this version aggregates the leaves of a delta run and does not "
+            "yet mix its models. Pass --stage aggregate."
+        )
+    manifest_path = _leaves_manifest_path(cfg)
+    if manifest_path.exists():
+        raise DeltaRefused(
+            f"{manifest_path.parent} already holds the leaves of a run under "
+            f"the stem {cfg.output.stem!r}, by {manifest_path.name}. Give "
+            f"output.stem or output.dir another value, or remove that run."
+        )
+    plan = plan_delta(cfg)
+    if plan.refusals:
+        raise DeltaRefused("\n".join(plan.refusals))
+    document = _leaves_document(cfg, plan, plan.kept)
+    order = {leaf.values: i for i, leaf in enumerate(plan.leaves)}
+    outcomes: list[dict] = []
+
+    def take(outcome: dict) -> None:
+        outcomes.append(outcome)
+        if "refused" in outcome:
+            raise StopAfterInFlight
+
+    try:
+        if cfg.run.n_workers > 1 and len(plan.leaves) > 1:
+            run_in_waves(
+                _aggregate_leaf,
+                plan.leaves,
+                n_workers=cfg.run.n_workers,
+                per_worker=_LEAVES_PER_WORKER,
+                initializer=_set_up,
+                initargs=(cfg, plan.years),
+                on_result=take,
+                name=lambda leaf: leaf.name,
+                what="the aggregate of a delta run",
+            )
+        else:
+            _set_up(cfg, plan.years)
+            for leaf in plan.leaves:
+                take(_aggregate_leaf(leaf))
+    except StopAfterInFlight:
+        pass
+    outcomes.sort(key=lambda outcome: order[tuple(outcome["leaf"])])
+    refused = [
+        {"leaf": outcome["leaf"], "reason": outcome["refused"]}
+        for outcome in outcomes
+        if "refused" in outcome
+    ]
+    written = [outcome for outcome in outcomes if "refused" not in outcome]
+    met = {tuple(outcome["leaf"]) for outcome in outcomes}
+    not_started = [list(leaf.values) for leaf in plan.leaves if leaf.values not in met]
+    folder = _leaves_dir(cfg)
+    covariances: dict[str, dict] = {}
+    for outcome in written:
+        matrix, sha = outcome.pop("_covariance"), outcome["covariance"]
+        if sha not in covariances:
+            path = folder / cfg.output.stem / f"covariance.{sha[:16]}.parquet"
+            _write_covariance(path, matrix, sha)
+            at = file_record(path, folder)
+            covariances[sha] = {
+                "sha256": sha,
+                "file": at["file"],
+                "size": at["size"],
+                "file_sha256": at["sha256"],
+            }
+    manifest = {
+        **document,
+        "complete": not refused,
+        **(
+            {
+                "refused": refused[0],
+                **({"refused_too": refused[1:]} if refused[1:] else {}),
+                "not_started": not_started,
+            }
+            if refused
+            else {}
+        ),
+        "covariances": [covariances[sha] for sha in sorted(covariances)],
+        "versions_stated": _versions_stated(written),
+        "leaves": written,
+        "package_versions": collect_package_versions(),
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    leaf_format.write_json(manifest_path, manifest)
+    if refused:
+        # one refusal stops the run, so it is the first met and says
+        # nothing of the leaves after it
+        stopped = (
+            f"The run stopped at that leaf. Of its {len(plan.leaves)} leaves: "
+            f"{len(written)} aggregated and written, {len(refused)} refused, "
+            f"{len(not_started)} not started."
+        )
+        if refused[1:]:
+            stopped += (
+                " The other refusals are in the leaves manifest, under refused_too."
+            )
+        if not_started:
+            stopped += (
+                " Nothing was read of a leaf not started, and the leaves "
+                "manifest names each under not_started."
+            )
+        raise DeltaRefused(f"{refused[0]['reason']} {stopped}")
+    return DeltaResult(
+        leaves_manifest_path=manifest_path,
+        leaf_paths={
+            "/".join(outcome["leaf"]): folder / outcome["file"] for outcome in written
+        },
+        manifest=manifest,
+    )
+
+
 def main(args: argparse.Namespace) -> int:
     """`cilreg pipeline` on a delta config."""
     cfg = load_delta_config(args.config)
-    if not args.dry_run:
-        print(
-            "refused: a delta run is planned and not yet run by this version. "
-            "Pass --dry-run to read what the run would be refused for."
-        )
+    if args.dry_run:
+        plan = plan_delta(cfg)
+        print(plan.summary())
+        return 1 if plan.refusals else 0
+    try:
+        result = run_delta(cfg, stage=args.stage)
+    except DeltaRefused as refusal:
+        print(f"refused: {refusal}")
         return 1
-    plan = plan_delta(cfg)
-    print(plan.summary())
-    return 1 if plan.refusals else 0
+    print(
+        f"{len(result.leaf_paths)} leaves aggregated, by the leaves manifest "
+        f"{result.leaves_manifest_path}"
+    )
+    return 0

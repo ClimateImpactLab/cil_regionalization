@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `read_gradient_leaf` reads a gradient over its three dimensions by name, in any order, and gives NaN for a value the file marks as missing, where it gave the number the file fills with.
+- `cilreg pipeline --stage aggregate` on a delta config takes each leaf to its targets and writes, for each target and window, the central value `apply_weights` gives and a gradient valued before the weights. A leaf is refused where `aggregate_gradient` and `apply_weights` give its central value two sums, or where G V G' of a gradient file is further from the variance the file stores than four float32 roundings of |g| |V| |g|, the form with every term taken as positive. That replaces a relative tolerance of 1e-4 and is the tighter of the two: where no term cancels, four roundings are 2.4e-7 of the variance, some 400 times less, and it allows more only where the terms cancel and the variance is no scale for the difference.
 - A config with a `[delta]` table declares a run over leaves that hold gradients and their covariance, and `cilreg pipeline --dry-run` on it says what the run would be refused for. The run itself is refused by this version.
 - `aggregate_gradient` returns no row for a target none of whose weight rows has a weight, as `apply_weights` leaves it out, and a weight row whose share is NaN or zero takes nothing to its target.
   A caller that read such a target's row of zeros, or of NaN, now finds no row for it.

@@ -41,6 +41,116 @@ class GradientLeaf:
     stored_variance: np.ndarray | None
 
 
+def _by_name(variable, order: list[str], row: int | None, time: str) -> np.ndarray:
+    """A NetCDF variable as float64 with its dimensions in ``order``,
+    at the one index ``row`` of ``time`` where ``order`` leaves time
+    out. A value the file marks as missing is NaN."""
+    dims = list(variable.dimensions)
+    index = tuple(row if d == time and time not in order else slice(None) for d in dims)
+    values = np.ma.filled(np.ma.asarray(variable[index], dtype="float64"), np.nan)
+    left = [d for d in dims if d in order]
+    return np.transpose(values, [left.index(d) for d in order])
+
+
+class GradientFile:
+    """A delta-method leaf held open, so that a run over many of its
+    years opens it and reads its regions and covariance once.
+
+    ``years`` and ``regions`` are as the file holds them, and
+    ``region_dim`` is the dimension the gradient has beside
+    ``coefficient_dim`` and ``time``. ``covariance`` is the matrix in
+    the type the file stores it in, and ``vcv`` the same as float64.
+    Raises if the gradient is not over those three dimensions, or if
+    the covariance is not square or not of the gradient's coefficients.
+    Use it in a ``with`` statement, or close it."""
+
+    def __init__(
+        self,
+        path,
+        *,
+        variable: str,
+        vcv_variable: str,
+        value_variable: str,
+        coefficient_dim: str,
+        time: str,
+        region_labels: str,
+    ):
+        # netCDF4 rather than xarray, since the covariance matrix is stored
+        # with the coefficient dimension repeated, which xarray does not
+        # accept. The files are chunked one year per chunk, so a single-year
+        # read moves one chunk, not the whole file.
+        try:
+            import netCDF4
+        except ImportError as e:
+            raise ImportError(
+                "reading gradient leaves requires the [netcdf] extra; "
+                "pip install 'cil_regionalization[netcdf]'"
+            ) from e
+
+        self.path = path
+        self.dataset = netCDF4.Dataset(path)
+        try:
+            ds = self.dataset
+            self._time, self._coefficient = time, coefficient_dim
+            self.years = [int(y) for y in np.ma.getdata(ds.variables[time][:])]
+            self.regions = [str(r) for r in ds.variables[region_labels][:]]
+            self._gradient = ds.variables[variable]
+            dims = self._gradient.dimensions
+            others = [d for d in dims if d not in (coefficient_dim, time)]
+            if len(dims) != 3 or len(others) != 1:
+                raise ValueError(
+                    f"gradient variable {variable!r} is over {dims}. A gradient "
+                    f"is over {coefficient_dim!r}, {time!r} and the regions."
+                )
+            (self.region_dim,) = others
+            self._stored = ds.variables.get(value_variable)
+            self.covariance = np.asarray(ds.variables[vcv_variable][:])
+            shape = self.covariance.shape
+            if len(shape) != 2 or shape[0] != shape[1]:
+                raise ValueError(
+                    f"covariance matrix has shape {shape}, which is not square"
+                )
+            n = len(ds.dimensions[coefficient_dim])
+            if n != shape[0]:
+                raise ValueError(
+                    f"gradient has {n} coefficients but the "
+                    f"covariance matrix is {shape[0]} by {shape[1]}"
+                )
+            self.vcv = self.covariance.astype("float64")
+        except BaseException:
+            self.dataset.close()
+            raise
+
+    def __enter__(self) -> "GradientFile":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.dataset.close()
+
+    def leaf(self, year: int) -> GradientLeaf:
+        """The year ``year`` of the file as a `GradientLeaf`, its
+        gradient coefficient by region. Raises if the file has no such
+        year."""
+        if year not in self.years:
+            raise ValueError(f"gradient leaf {self.path} has no year {year}")
+        row = self.years.index(year)
+        return GradientLeaf(
+            regions=self.regions,
+            gradient=_by_name(
+                self._gradient, [self._coefficient, self.region_dim], row, self._time
+            ),
+            vcv=self.vcv,
+            stored_variance=(
+                None
+                if self._stored is None
+                else _by_name(self._stored, [self.region_dim], row, self._time)
+            ),
+        )
+
+
 def read_gradient_leaf(
     path,
     *,
@@ -51,61 +161,24 @@ def read_gradient_leaf(
 ) -> GradientLeaf:
     """One year of a delta-method leaf as a `GradientLeaf`.
 
-    ``variable`` holds the gradients, with coefficient and year as its
-    first two dimensions in either order. ``vcv_variable`` holds the
-    covariance matrix, and ``value_variable`` the stored variance, read
-    when present. Raises if the file has no ``year``, if the gradient's
-    first dimensions are not coefficient and year, or if the covariance
-    matrix is not square or does not match the gradient's coefficients.
+    ``variable`` holds the gradients, over the dimensions "coefficient"
+    and "year" and that of the regions, in any order. ``vcv_variable``
+    holds the covariance matrix, and ``value_variable`` the stored
+    variance, read when present. A value the file marks as missing is
+    NaN. Raises if the file has no ``year``, if the gradient is not over
+    those three dimensions, or if the covariance matrix is not square or
+    does not match the gradient's coefficients.
     """
-    # netCDF4 rather than xarray, since the covariance matrix is stored
-    # with the coefficient dimension repeated, which xarray does not
-    # accept. The files are chunked one year per chunk, so a single-year
-    # read moves one chunk, not the whole file.
-    try:
-        import netCDF4
-    except ImportError as e:
-        raise ImportError(
-            "reading gradient leaves requires the [netcdf] extra; "
-            "pip install 'cil_regionalization[netcdf]'"
-        ) from e
-
-    with netCDF4.Dataset(path) as ds:
-        years = ds.variables["year"][:]
-        where = np.where(years == year)[0]
-        if len(where) == 0:
-            raise ValueError(f"gradient leaf {path} has no year {year}")
-        yi = int(where[0])
-        regions = [str(r) for r in ds.variables["regions"][:]]
-        var = ds.variables[variable]
-        dims = var.dimensions
-        if dims[:2] == ("coefficient", "year"):
-            gradient = np.asarray(var[:, yi, :], dtype="float64")
-        elif dims[:2] == ("year", "coefficient"):
-            gradient = np.asarray(var[yi, :, :], dtype="float64")
-        else:
-            raise ValueError(
-                f"gradient variable {variable!r} has dimensions {dims}; "
-                f"expected coefficient and year first"
-            )
-        vcv = np.asarray(ds.variables[vcv_variable][:], dtype="float64")
-        stored = None
-        if value_variable in ds.variables:
-            vv = ds.variables[value_variable]
-            if vv.dimensions[0] == "year":
-                stored = np.asarray(vv[yi, :], dtype="float64")
-            else:
-                stored = np.asarray(vv[:, yi], dtype="float64")
-    if vcv.ndim != 2 or vcv.shape[0] != vcv.shape[1]:
-        raise ValueError(f"covariance matrix has shape {vcv.shape}; expected square")
-    if gradient.shape[0] != vcv.shape[0]:
-        raise ValueError(
-            f"gradient has {gradient.shape[0]} coefficients but the "
-            f"covariance matrix is {vcv.shape[0]} by {vcv.shape[1]}"
-        )
-    return GradientLeaf(
-        regions=regions, gradient=gradient, vcv=vcv, stored_variance=stored
-    )
+    with GradientFile(
+        path,
+        variable=variable,
+        vcv_variable=vcv_variable,
+        value_variable=value_variable,
+        coefficient_dim="coefficient",
+        time="year",
+        region_labels="regions",
+    ) as held:
+        return held.leaf(year)
 
 
 def aggregate_gradient(
@@ -236,6 +309,12 @@ def window_gradient(
         return np.nanmean(gradients[inside], axis=0)
 
 
+def _quadratic_form(gradient: np.ndarray, covariance: np.ndarray) -> np.ndarray:
+    """g V g' of each row of ``gradient``, rows by coefficient, as the
+    arithmetic gives it. A rounding can leave one below zero."""
+    return np.sum((gradient @ covariance) * gradient, axis=1)
+
+
 def delta_method(
     aggregated: np.ndarray,
     vcv: np.ndarray,
@@ -254,8 +333,7 @@ def delta_method(
             f"aggregated gradient has {aggregated.shape[1]} coefficients "
             f"but the covariance matrix is {vcv.shape[0]} by {vcv.shape[1]}"
         )
-    variance = np.einsum("tc,cd,td->t", aggregated, vcv, aggregated)
-    out = pd.DataFrame({"sd": np.sqrt(variance)})
+    out = pd.DataFrame({"sd": np.sqrt(_quadratic_form(aggregated, vcv))})
     if coefficients is not None:
         coefficients = np.asarray(coefficients, dtype="float64")
         if coefficients.shape != (aggregated.shape[1],):
