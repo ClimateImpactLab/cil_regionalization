@@ -26,6 +26,12 @@ The reduce mixes the models. Each model of a scenario is a normal with
 its leaf's central value and the variance g V g' of its gradient at the
 target, and the statistics are the mean and the quantiles of the
 mixture of those normals by the models' weights.
+
+A total sums two runs, two fuels say, from the leaves each wrote. Model
+by model the central values add and the variances add, which holds only
+where the coefficients of the two have no covariance between them. No
+leaf holds that covariance, so the total's config declares it zero and
+names where the declaration comes from.
 """
 
 from __future__ import annotations
@@ -290,7 +296,8 @@ class DeltaPolicies(_Strict):
 
 
 class DeltaOutputConfig(_Strict):
-    """Where a delta run writes, and the name its files take."""
+    """Where a delta run or a total writes, and the name its files
+    take."""
 
     dir: str = Field(min_length=1)
     stem: str = Field(min_length=1)
@@ -378,6 +385,88 @@ class DeltaPipelineConfig(_Strict):
                 f"names the [[join]] that counts a target's people."
             )
         return self
+
+
+class TotalRuns(_Strict):
+    """The runs a total sums, each by the path of its leaves manifest,
+    and what the sum rests on. ``cross_covariance`` is the covariance
+    between the two runs' coefficients, and "zero" is the one value
+    there is, since the variances of the two add only then. No leaf
+    holds that covariance, so it is declared and not read, and
+    ``cross_covariance_source`` says in words where the declaration
+    comes from. Both are recorded."""
+
+    runs: list[str]
+    cross_covariance: Literal["zero"]
+    cross_covariance_source: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _two(self) -> "TotalRuns":
+        if len(self.runs) != 2:
+            raise ValueError(
+                f"total.runs names {len(self.runs)} runs. A total is over two."
+            )
+        return self
+
+
+class TotalStatsConfig(_Strict):
+    """The statistics of a total's mixture over the climate models,
+    with the keys a delta run's ``[stats]`` has for its reduce."""
+
+    include_mean: bool
+    quantiles: list[float] = Field(min_length=1)
+    model_weights: str = Field(min_length=1)
+    model_weight_level: str = Field(min_length=1)
+    model_weight_names: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _coherent(self) -> "TotalStatsConfig":
+        bad = [q for q in self.quantiles if not 0 < q < 1]
+        if bad:
+            raise ValueError(f"stats.quantiles {bad} are not between 0 and 1")
+        if len(set(self.quantiles)) != len(self.quantiles):
+            raise ValueError("stats.quantiles lists a quantile twice")
+        return self
+
+
+class DeltaTotalConfig(_Strict):
+    """The config of a total over two delta runs, read by `cilreg
+    pipeline` when it has a ``[total]`` table. A total aggregates
+    nothing. It reads the leaves the two runs wrote and is refused
+    where the runs differ in their levels, their models and scenarios,
+    their windows, their kind of value or their weights table, or where
+    a model's two leaves keep other targets."""
+
+    total: TotalRuns
+    stats: TotalStatsConfig
+    output: DeltaOutputConfig
+
+
+def is_total_config(path: str | Path) -> bool:
+    """Whether the TOML at ``path`` is the config of a total over delta
+    runs, by its ``[total]`` table."""
+    return "total" in _read_toml(Path(path))
+
+
+def load_total_config(path: str | Path) -> DeltaTotalConfig:
+    """The validated config of a total's TOML. A relative path in it
+    resolves against the config file's folder. Raises if the file does
+    not exist."""
+    p = Path(path).resolve()
+    if not p.exists():
+        raise FileNotFoundError(f"total config not found: {p}")
+    data = _read_toml(p)
+    total = data.get("total")
+    if isinstance(total, dict) and isinstance(total.get("runs"), list):
+        total["runs"] = [
+            _resolved(run, p.parent) if isinstance(run, str) else run
+            for run in total["runs"]
+        ]
+    for section, key in (("stats", "model_weights"), ("output", "dir")):
+        block = data.get(section)
+        if isinstance(block, dict) and isinstance(block.get(key), str):
+            block[key] = _resolved(block[key], p.parent)
+    return DeltaTotalConfig.model_validate(data)
 
 
 def is_delta_config(path: str | Path) -> bool:
@@ -2043,15 +2132,21 @@ def _normals(run: _WrittenRun, values: list[str]) -> _Normals:
 
 
 def _raised_rows(
-    rows: pd.DataFrame, scenario: dict[str, str], members: list[str], raised: np.ndarray
+    rows: pd.DataFrame,
+    scenario: dict[str, str],
+    members: list[str],
+    raised: np.ndarray,
+    run: Optional[str] = None,
 ) -> list[dict]:
     """The rows of a scenario with a variance raised to zero in some
     model, each with its target, its window and those models.
-    ``raised`` is row by member."""
+    ``raised`` is row by member, and ``run`` names the run where the
+    rows are of one of a total's two."""
     ids = [c for c in rows.columns if c not in ("window", SHARE_COLUMN)]
     targets = [list(key) for key in _ids(rows, ids)]
     return [
         {
+            **({} if run is None else {"run": run}),
             "scenario": scenario,
             "target": targets[at],
             "window": rows["window"].iloc[at],
@@ -2082,20 +2177,35 @@ def _say_raised(manifest: dict) -> None:
     said = manifest["variances_raised_to_zero"]
     if not said["count"]:
         return
+    both = said.get("in_every_model_of_both_runs")
     print(
         f"Variances below zero by a rounding, given as zero: {said['count']}, "
-        f"in {len(said['targets'])} targets and windows. One further below "
+        f"in {len(said['targets'])} targets and windows"
+        f"{'' if both is None else ' of a run'}. One further below "
         f"zero than {NEGATIVE_VARIANCE_TOLERANCE:.0e} of |g| |V| |g| is refused."
     )
     every = said["in_every_model"]
-    if every:
-        first = every[0]
+
+    def named(row: dict) -> str:
+        return (
+            f"{tuple(row['target'])} in {row['window']} of "
+            f"{'/'.join(row['scenario'].values())}"
+        )
+
+    if every and both is None:
         print(
             f"In {len(every)} of those targets and windows the variance is zero "
             f"in every model, so the quantiles there are those of the models' "
-            f"central values alone (first: {tuple(first['target'])} in "
-            f"{first['window']} of {'/'.join(first['scenario'].values())}). The "
-            f"manifest lists them."
+            f"central values alone (first: {named(every[0])}). The manifest "
+            f"lists them."
+        )
+    elif every:
+        print(
+            f"In {len(every)} of those the variance of the run is zero in every "
+            f"model. Zero in every model of both runs, where the quantiles are "
+            f"those of the models' central values alone: {len(both)}"
+            f"{f' (first: {named(both[0])})' if both else ''}. The manifest "
+            f"lists them."
         )
 
 
@@ -2297,6 +2407,260 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
     return dataclasses.replace(
         aggregated, stats_path=stats_path, stats_manifest=manifest
     )
+
+
+TOTAL_KIND = "delta total statistics"
+# What two runs have to share for their leaves to be summed.
+_SHARED = ("levels", "expect", "windows", "data", "weights")
+
+
+@dataclass
+class TotalResult:
+    """What a total wrote, the statistics' path and their manifest."""
+
+    stats_path: Path
+    stats_manifest: dict
+
+
+def _shared(said: dict) -> dict:
+    """What a run's leaves manifest says of the things two summed runs
+    have to share. They are the levels and their values, the windows,
+    the kind of value with its sources' version, and the weights table,
+    by its hash and not by its folder."""
+    weights = said["weights"]
+    return {
+        "levels": said["levels"],
+        "expect": said["expect"],
+        "windows": said["windows"],
+        "data": {key: said["data"][key] for key in ("kind", "version")},
+        "weights": {
+            "weight": weights["weight"],
+            "normalization": weights["normalization"],
+            "table": weights["sha256"]["table"],
+        },
+    }
+
+
+def _total_runs(cfg: DeltaTotalConfig) -> list[_WrittenRun]:
+    """The two runs of ``cfg``, read and set side by side. Raises
+    `DeltaRefused` where one is not a whole run or the two differ."""
+    one, other = (Path(run) for run in cfg.total.runs)
+    if one.resolve() == other.resolve():
+        raise DeltaRefused(
+            f"total.runs names one run twice, {one}. A total is over two "
+            f"runs. A run is wholly correlated with itself, which is not "
+            f"the zero covariance the total declares."
+        )
+    runs = [_written_run(one), _written_run(other)]
+    first, second = (_shared(run.said) for run in runs)
+    for key in _SHARED:
+        if first[key] != second[key]:
+            why = (
+                " Two runs are over the same targets where they have the same "
+                "weights table."
+                if key == "weights"
+                else ""
+            )
+            raise DeltaRefused(
+                f"the two runs differ in {key!r}: {one} has {first[key]!r} and "
+                f"{other} has {second[key]!r}. A total sums, model by model, "
+                f"leaves of the same scenario, windows and targets.{why}"
+            )
+    level = cfg.stats.model_weight_level
+    if level not in first["levels"]:
+        raise DeltaRefused(
+            f"stats.model_weight_level {level!r} is not one of the runs' "
+            f"levels ({first['levels']})."
+        )
+    return runs
+
+
+def plan_total(cfg: DeltaTotalConfig) -> list[str]:
+    """What a total would do, as lines, from the two leaves manifests
+    and the model weights, with no leaf read and nothing written. A
+    line that starts "REFUSED: " is a reason the total is refused for."""
+    try:
+        runs = _total_runs(cfg)
+        said = runs[0].said
+        level = cfg.stats.model_weight_level
+        members = said["expect"][level]
+        _model_weights(cfg.stats, members)
+    except DeltaRefused as refusal:
+        return [f"REFUSED: {refusal}"]
+    scenarios = 1
+    for name in said["levels"]:
+        if name != level:
+            scenarios *= len(said["expect"][name])
+    return [
+        f"2 runs, {scenarios} scenarios, {len(members)} models of {level}, "
+        f"{len(said['windows'])} windows",
+        *(f"run {run.manifest_path}" for run in runs),
+        f"the covariance between the two runs' coefficients is declared "
+        f"{cfg.total.cross_covariance} and not read: "
+        f"{cfg.total.cross_covariance_source}",
+    ]
+
+
+def run_total(cfg: DeltaTotalConfig) -> TotalResult:
+    """Sum the two runs of ``cfg`` and write the statistics of the sum
+    with their manifest. For each model, target and window the central
+    values add and the variances add, and the models are mixed as a
+    run's are. Raises `DeltaRefused` where the output folder holds the
+    statistics of a run of the stem, where a run is not a whole one,
+    where the two differ, or where a leaf is not the file recorded."""
+    out = Path(cfg.output.dir)
+    manifest_path = out / f"{cfg.output.stem}.manifest.json"
+    if manifest_path.exists():
+        raise DeltaRefused(
+            f"{out} already holds the statistics of a run under the stem "
+            f"{cfg.output.stem!r}, by {manifest_path.name}. Give output.stem "
+            f"or output.dir another value, or remove that run."
+        )
+    runs = _total_runs(cfg)
+    said = runs[0].said
+    levels = said["levels"]
+    level = cfg.stats.model_weight_level
+    members = said["expect"][level]
+    weights, by_member = _model_weights(cfg.stats, members)
+    mixed_at = levels.index(level)
+    others = [name for name in levels if name != level]
+    pieces: list[pd.DataFrame] = []
+    groups: list[dict] = []
+    raised: list[dict] = []
+    for scenario in itertools.product(*(said["expect"][name] for name in others)):
+        rows: Optional[pd.DataFrame] = None
+        means, variances = [], []
+        raised_in: tuple[list, list] = ([], [])
+        for member in members:
+            values = list(scenario)
+            values.insert(mixed_at, member)
+            one, other = (_normals(run, values) for run in runs)
+            if not _same_rows(one.rows, other.rows):
+                raise DeltaRefused(
+                    f"leaf {'/'.join(values)}: the two runs do not keep the "
+                    f"same targets and windows with the same weight share. "
+                    f"{runs[0].manifest_path} keeps {len(one.rows)} rows of it "
+                    f"and {runs[1].manifest_path} keeps {len(other.rows)}, or "
+                    f"other ones. A sum over the targets one run keeps is not "
+                    f"the total of either."
+                )
+            if rows is None:
+                rows = one.rows
+            elif not _same_rows(one.rows, rows):
+                raise DeltaRefused(
+                    f"the models of {'/'.join(scenario)} do not keep the same "
+                    f"targets and windows with the same weight share: "
+                    f"{member} keeps {len(one.rows)} rows and {members[0]} "
+                    f"keeps {len(rows)}, or other ones. A mixture is over the "
+                    f"same models in every target and window."
+                )
+            raised_in[0].append(one.raised)
+            raised_in[1].append(other.raised)
+            # the cross term of the two is the covariance declared zero
+            means.append(one.mean + other.mean)
+            variances.append(one.variance + other.variance)
+        pieces.append(
+            _mixed(
+                cfg.stats,
+                rows,
+                dict(zip(others, scenario)),
+                np.stack(means, axis=1),
+                np.stack(variances, axis=1),
+                by_member,
+            )
+        )
+        for run, of_run in zip(runs, raised_in):
+            raised += _raised_rows(
+                rows,
+                dict(zip(others, scenario)),
+                members,
+                np.stack(of_run, axis=1),
+                run=str(run.manifest_path),
+            )
+        groups.append(
+            {**dict(zip(others, scenario)), "n_models": len(members), "rows": len(rows)}
+        )
+    stats_path = out / f"{cfg.output.stem}.parquet"
+    out.mkdir(parents=True, exist_ok=True)
+    _write_statistics(stats_path, pieces)
+    manifest = {
+        "kind": TOTAL_KIND,
+        "format": STATISTICS_FORMAT,
+        "complete": True,
+        "statistics": file_record(stats_path, out),
+        "runs": [
+            {
+                "leaves_manifest": str(run.manifest_path),
+                "sha256": leaf_format.file_sha256(run.manifest_path),
+                "trees": run.said["trees"],
+                "units": run.said["units"],
+                "steps": run.said["steps"],
+                "versions_stated": run.said["versions_stated"],
+            }
+            for run in runs
+        ],
+        "sum": "model by model, the central values add and the variances add",
+        "cross_covariance": {
+            "declared": cfg.total.cross_covariance,
+            "source": cfg.total.cross_covariance_source,
+            "read": False,
+        },
+        "mixed": {"level": level, "members": list(members)},
+        "groups": groups,
+        "model_weights": _weights_record(cfg.stats, weights, members, by_member),
+        "include_mean": cfg.stats.include_mean,
+        "quantiles": list(cfg.stats.quantiles),
+        "variance": "g V g' of the gradient at the target",
+        "negative_variance_tolerance": NEGATIVE_VARIANCE_TOLERANCE,
+        "variances_raised_to_zero": _raised_in_both(
+            _raised_record(raised, len(members))
+        ),
+        "package_versions": collect_package_versions(),
+    }
+    leaf_format.write_json(manifest_path, manifest)
+    return TotalResult(stats_path=stats_path, stats_manifest=manifest)
+
+
+def _raised_in_both(record: dict) -> dict:
+    """``record`` of a total, with the targets and windows that have no
+    variance left in any model of either run."""
+    seen: dict[str, int] = {}
+    rows: dict[str, dict] = {}
+    for row in record["in_every_model"]:
+        at = {key: value for key, value in row.items() if key != "run"}
+        key = json.dumps(at, sort_keys=True)
+        seen[key] = seen.get(key, 0) + 1
+        rows[key] = at
+    return {
+        **record,
+        "in_every_model_of_both_runs": [rows[key] for key, n in seen.items() if n == 2],
+    }
+
+
+def main_total(args: argparse.Namespace) -> int:
+    """`cilreg pipeline` on the config of a total over delta runs."""
+    cfg = load_total_config(args.config)
+    if args.dry_run:
+        lines = plan_total(cfg)
+        print("\n".join(lines))
+        return 1 if any(line.startswith("REFUSED: ") for line in lines) else 0
+    if args.stage == "aggregate":
+        print(
+            "refused: a total reads leaves two runs wrote and aggregates "
+            "nothing. Run it without --stage, or with --stage reduce."
+        )
+        return 1
+    try:
+        result = run_total(cfg)
+    except DeltaRefused as refusal:
+        print(f"refused: {refusal}")
+        return 1
+    print(
+        f"the models of {len(result.stats_manifest['groups'])} scenarios mixed "
+        f"over the sum of 2 runs, statistics at {result.stats_path}"
+    )
+    _say_raised(result.stats_manifest)
+    return 0
 
 
 def main(args: argparse.Namespace) -> int:

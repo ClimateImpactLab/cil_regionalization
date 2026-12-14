@@ -16,6 +16,7 @@ their order, is in the [guide](guide/index.md).
 - [The combine config](#the-combine-config)
 - [The regroup config](#the-regroup-config)
 - [The delta config](#the-delta-config)
+- [The delta total config](#the-delta-total-config)
 
 ## Published weights
 
@@ -2760,7 +2761,8 @@ in ``[[sources.left_out]]`` with its reason.
 
 Required.
 
-Where a delta run writes, and the name its files take.
+Where a delta run or a total writes, and the name its files
+take.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2779,3 +2781,59 @@ flight and saying how the workers ended.
 | key | type | default |
 | --- | --- | --- |
 | `n_workers` | int, at least 1 | 1 |
+
+## The delta total config
+
+`cilreg pipeline <config.toml>` reads it when it has a `[total]` table.
+
+The config of a total over two delta runs, read by `cilreg
+pipeline` when it has a ``[total]`` table. A total aggregates
+nothing. It reads the leaves the two runs wrote and is refused
+where the runs differ in their levels, their models and scenarios,
+their windows, their kind of value or their weights table, or where
+a model's two leaves keep other targets.
+
+### `[total]`
+
+Required.
+
+The runs a total sums, each by the path of its leaves manifest,
+and what the sum rests on. ``cross_covariance`` is the covariance
+between the two runs' coefficients, and "zero" is the one value
+there is, since the variances of the two add only then. No leaf
+holds that covariance, so it is declared and not read, and
+``cross_covariance_source`` says in words where the declaration
+comes from. Both are recorded.
+
+| key | type | default |
+| --- | --- | --- |
+| `runs` | list[str] | required |
+| `cross_covariance` | "zero" | required |
+| `cross_covariance_source` | str, not empty | required |
+
+### `[stats]`
+
+Required.
+
+The statistics of a total's mixture over the climate models,
+with the keys a delta run's ``[stats]`` has for its reduce.
+
+| key | type | default |
+| --- | --- | --- |
+| `include_mean` | bool | required |
+| `quantiles` | list[float], not empty | required |
+| `model_weights` | str, not empty | required |
+| `model_weight_level` | str, not empty | required |
+| `model_weight_names` | dict[str, str] | {} |
+
+### `[output]`
+
+Required.
+
+Where a delta run or a total writes, and the name its files
+take.
+
+| key | type | default |
+| --- | --- | --- |
+| `dir` | str, not empty | required |
+| `stem` | str, not empty | required |

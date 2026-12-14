@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A config with a `[total]` table sums two delta runs from the leaves each wrote: model by model the central values add and the variances add, and the models are mixed as a run's are. It is refused unless it declares the covariance between the two runs' coefficients zero and names where that comes from, or over two runs that differ. Its manifest says, run by run, which variances were given as zero.
 - `delta_method` gives a standard deviation of zero for a variance a rounding below zero, where it gave NaN, with a warning that counts them, and raises for one further below.
 - `cilreg pipeline` on a delta config mixes the models of each scenario and writes the mean and the quantiles of a mixture of normals, one a model, each with its leaf's central value and the variance g V g' of its gradient at the target. `--stage reduce` mixes leaves written before. A variance that comes out a rounding below zero is given as zero, and the manifest lists the targets and windows it happened in with the models of each.
 - `read_gradient_leaf` reads a gradient over its three dimensions by name, in any order, and gives NaN for a value the file marks as missing, where it gave the number the file fills with.
