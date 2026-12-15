@@ -1177,7 +1177,9 @@ def _check_pass(cfg: "MonteCarloPipelineConfig") -> None:
                     f"{where} reads {step.by!r}, joined at {joins_at[step.by]}. A "
                     f"step reads a join made at its own point."
                 )
-        if step.op == "divide" and cfg.weights is not None:
+        # dividing by a constant scales every cell alike, so the weights
+        # sum what they would have summed
+        if step.op == "divide" and step.by is not None and cfg.weights is not None:
             raise ValueError(
                 f"{where} divides by {step.by!r} in a run with weights, which "
                 f"would sum or average ratios. Declare kind = 'ratio' with "
@@ -5003,8 +5005,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    from cil_regionalization.pipelines import combine, regroup
+    from cil_regionalization.pipelines import combine, delta, regroup
 
+    if Path(args.config).exists() and delta.is_delta_config(args.config):
+        # a run over gradient leaves has its own config and its own pass
+        if args.read_every_leaf or args.leaves_from is not None or args.verify_leaves:
+            parser.error(
+                "a delta run plans from what its files state, so it takes "
+                "none of --read-every-leaf, --leaves-from and --verify-leaves"
+            )
+        return delta.main(args)
+    if Path(args.config).exists() and delta.is_total_config(args.config):
+        # so has a total over two such runs, which only reduces
+        if args.read_every_leaf or args.leaves_from is not None or args.verify_leaves:
+            parser.error(
+                "a total over delta runs reads leaves already written, so it "
+                "takes none of --read-every-leaf, --leaves-from and "
+                "--verify-leaves"
+            )
+        return delta.main_total(args)
     if Path(args.config).exists() and combine.is_combine_config(args.config):
         # a combination of runs has its own config and only reduces
         if args.read_every_leaf or args.leaves_from is not None:

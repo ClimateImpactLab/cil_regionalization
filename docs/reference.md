@@ -15,6 +15,8 @@ their order, is in the [guide](guide/index.md).
 - [The pipeline config](#the-pipeline-config)
 - [The combine config](#the-combine-config)
 - [The regroup config](#the-regroup-config)
+- [The delta config](#the-delta-config)
+- [The delta total config](#the-delta-total-config)
 
 ## Published weights
 
@@ -1123,12 +1125,13 @@ read_gradient_leaf(
 
 One year of a delta-method leaf as a `GradientLeaf`.
 
-``variable`` holds the gradients, with coefficient and year as its
-first two dimensions in either order. ``vcv_variable`` holds the
-covariance matrix, and ``value_variable`` the stored variance, read
-when present. Raises if the file has no ``year``, if the gradient's
-first dimensions are not coefficient and year, or if the covariance
-matrix is not square or does not match the gradient's coefficients.
+``variable`` holds the gradients, over the dimensions "coefficient"
+and "year" and that of the regions, in any order. ``vcv_variable``
+holds the covariance matrix, and ``value_variable`` the stored
+variance, read when present. A value the file marks as missing is
+NaN. Raises if the file has no ``year``, if the gradient is not over
+those three dimensions, or if the covariance matrix is not square or
+does not match the gradient's coefficients.
 
 ### `window_gradient`
 
@@ -1180,7 +1183,10 @@ a rate, pass the per-region sizes (population) as ``scale`` and set
 ``normalize=True``, and each target becomes the size-weighted mean
 of its regions' gradients. The aggregation is linear, so aggregating
 a difference of gradients, such as one against histclim, equals
-differencing the aggregated ones.
+differencing the aggregated ones. A weight row whose share is NaN or
+zero takes nothing to its target, and a target none of whose rows has
+a weight is not returned, as `apply_weights` leaves it out. A row of
+zeros there would read as a gradient known to be zero.
 
 Raises if the share column is missing, if the artifact's source key
 is not one column, if a region has no weight rows, if ``scale`` is not
@@ -1203,7 +1209,11 @@ aggregated gradients, target by coefficient.
 The variance is the quadratic form G V G' of each target. The mean
 is G times ``coefficients``, exact when the response is linear in
 the coefficients. Without ``coefficients`` the frame has only 'sd'.
-Raises if the shapes of the inputs do not match.
+A variance a rounding below zero gives a standard deviation of
+zero, and a `VarianceGivenAsZero` warning says how many did. A
+target whose gradient has a missing value has a standard deviation
+of NaN. Raises if the shapes of the inputs do not match, or if a
+variance is further below zero than a rounding.
 
 ## Generating weights
 
@@ -1894,10 +1904,11 @@ One step of the per-cell transform, on the value column. ``op`` and
 ``at`` have no default, and steps run in the order listed. At "file"
 a step acts on a leaf and on its histclim sibling apart, before the
 difference. At "source" it acts on the difference, before the
-weights. "exp" takes no operand. "add", "multiply" and "min" take a
-joined column ``by`` or a ``constant``. "divide" takes ``by`` and runs
-only at "source" in a run without weights, since a run with weights
-divides totals with ``kind = "ratio"``. "recentre" subtracts the mean
+weights. "exp" takes no operand. "add", "multiply", "min" and "divide"
+take a joined column ``by`` or a ``constant``. "divide" runs only at
+"source". Dividing by a column is refused in a run with weights, which
+divides totals with ``kind = "ratio"``, and dividing by a constant is
+not, since it scales every cell alike. "recentre" subtracts the mean
 over its ``window`` of years, which every group of a leaf has to hold
 in full. A step that names an operand its op does not take is
 refused, and a step reads only a join made at its own point. The
@@ -2472,3 +2483,357 @@ flight and saying how the workers ended.
 | key | type | default |
 | --- | --- | --- |
 | `n_workers` | int, at least 1 | 1 |
+
+## The delta config
+
+`cilreg pipeline <config.toml>` reads it when it has a `[delta]` table.
+
+The config of a delta run, read by `cilreg pipeline` when it has
+a ``[delta]`` table. One run takes one pair of trees and one weights
+table.
+
+``[[join]]`` and ``[[step]]`` are the montecarlo pipeline's, and
+value each cell before the weights. A gradient passes only through a
+step that scales every cell by a number that does not depend on the
+cell, so a step has to multiply, or divide by a constant, at
+"source". A join is made at "source" and has to hold a value for
+every source and year the run takes, since a cell with no factor
+has no value. A source the tables cannot value is named in
+``[[sources.left_out]]`` with its reason.
+
+### `[delta]`
+
+Required.
+
+What only a gradient file has, by the names its variables go
+under. ``gradient_col`` holds the gradients, coefficient by year by
+region, ``covariance_col`` the coefficients' covariance, and
+``stored_variance_col`` the variance the file itself formed from the
+two, which a run only checks against. ``gradient_units_stated`` is
+what ``gradient_col`` states of its units, False where it states
+none, and a file that states anything else is refused.
+
+| key | type | default |
+| --- | --- | --- |
+| `gradient_col` | str, not empty | required |
+| `coefficient_dim` | str, not empty | required |
+| `covariance_col` | str, not empty | required |
+| `stored_variance_col` | str, not empty | required |
+| `gradient_units_stated` | false or str | required |
+
+### `[tree]`
+
+Required.
+
+The two trees of a delta run. ``levels`` and ``expect`` are
+declared once and read by both, so the two cannot be declared apart,
+and the leaves are every combination of the values. ``gradient`` is
+the delta-method tree and ``central`` the tree of point estimates.
+
+| key | type | default |
+| --- | --- | --- |
+| `levels` | list[str], not empty | required |
+| `expect` | dict[str, list[str]] | required |
+
+### `[tree.gradient]`
+
+Required.
+
+Where one of a delta run's two trees is. A leaf's file is at
+``root/<v1>/.../<vN>/filename``, and ``subtract_filename`` names the
+sibling whose values are taken off it.
+
+| key | type | default |
+| --- | --- | --- |
+| `root` | str, not empty | required |
+| `filename` | str, not empty | required |
+| `subtract_filename` | str, not empty | not set |
+
+### `[tree.central]`
+
+Required.
+
+Where one of a delta run's two trees is. A leaf's file is at
+``root/<v1>/.../<vN>/filename``, and ``subtract_filename`` names the
+sibling whose values are taken off it.
+
+| key | type | default |
+| --- | --- | --- |
+| `root` | str, not empty | required |
+| `filename` | str, not empty | required |
+| `subtract_filename` | str, not empty | not set |
+
+### `[data]`
+
+Required.
+
+What the files of the two trees hold. ``format``, ``region_dim``
+and ``region_labels`` are of both trees. ``value_col`` is the point
+estimate in the central tree's files. ``kind`` is "extensive" for a
+total and "intensive" for a rate, and ``version`` the version of the
+sources. ``units_stated`` is what ``value_col`` states of its units,
+False where it states none, and a file that states anything else is
+refused. ``units`` is what the values are. It is recorded, and
+nothing is converted by it.
+
+| key | type | default |
+| --- | --- | --- |
+| `format` | "netcdf" | required |
+| `region_dim` | str, not empty | required |
+| `region_labels` | str, not empty | required |
+| `value_col` | str, not empty | required |
+| `kind` | "extensive" or "intensive" | required |
+| `version` | str, not empty | required |
+| `units_stated` | false or str | required |
+| `units` | str, not empty | required |
+
+### `[weights]`
+
+Required.
+
+Where the weights artifact lives and which weight to apply.
+
+| key | type | default |
+| --- | --- | --- |
+| `dir` | str, not empty | required |
+| `stem` | str | "weights" |
+| `weight` | str, not empty | required |
+
+### `[[join]]`
+
+A list of tables, each with these keys.
+
+One table joined onto each leaf's rows as the column ``name``.
+``keys`` maps each key column of the table to a dimension of the
+run, which is a leaf column, a tree level or the column of an
+earlier join. Joins compose, so a table of region to country adds a
+column that only a later join keys on. ``fixed`` holds a key column
+of the table at one value. ``at`` has no default. At "file" a join
+is made on each file before the histclim difference and is gone
+after it. At "source" it is made on the difference before the
+weights, where a row is a source region in a year. "target" is not
+built yet.
+
+A run row with no table row, or with a NaN value, is refused under
+``on_missing = "error"`` and becomes NaN under "nan". Without weights
+the regions are known only in the leaves, so each leaf refuses its
+own. Before any leaf is read a table is refused if it holds
+statistics, if a key repeats, if a value a use computes with is not
+a number, if a key column holds another kind of value than its
+dimension, or if a key column matches none of the run's values.
+``path`` is a local file. The manifest records each table by its
+hash, with the values that match nothing and the rows it lacked.
+
+| key | type | default |
+| --- | --- | --- |
+| `name` | str, not empty | required |
+| `path` | str, not empty | required |
+| `format` | "parquet" or "csv" or "netcdf" | required |
+| `value` | str, not empty | required |
+| `keys` | dict[str, str], not empty | required |
+| `fixed` | dict[str, str or int or float] | {} |
+| `at` | "file" or "source" or "target" | required |
+| `on_missing` | "error" or "nan" | "error" |
+
+### `[join.reduce]`
+
+Can be left out.
+
+A reduction of a join's table over the columns ``over``, which are
+gone from it after, by ``by``. Only "max" is built. A NaN among the
+rows reduced leaves their value NaN.
+
+| key | type | default |
+| --- | --- | --- |
+| `over` | list[str], not empty | required |
+| `by` | "max" | required |
+
+### `[[step]]`
+
+A list of tables, each with these keys.
+
+One step of the per-cell transform, on the value column. ``op`` and
+``at`` have no default, and steps run in the order listed. At "file"
+a step acts on a leaf and on its histclim sibling apart, before the
+difference. At "source" it acts on the difference, before the
+weights. "exp" takes no operand. "add", "multiply", "min" and "divide"
+take a joined column ``by`` or a ``constant``. "divide" runs only at
+"source". Dividing by a column is refused in a run with weights, which
+divides totals with ``kind = "ratio"``, and dividing by a constant is
+not, since it scales every cell alike. "recentre" subtracts the mean
+over its ``window`` of years, which every group of a leaf has to hold
+in full. A step that names an operand its op does not take is
+refused, and a step reads only a join made at its own point. The
+manifest records the steps and the cells each "min" bounded.
+
+| key | type | default |
+| --- | --- | --- |
+| `op` | "exp" or "add" or "multiply" or "min" or "divide" or "recentre" | required |
+| `at` | "file" or "source" | required |
+| `by` | str, not empty | not set |
+| `constant` | float | not set |
+| `window` | tuple[int, int] | not set |
+
+### `[sources]`
+
+Can be left out.
+
+The sources a run leaves out. Each is named, with its reason, and
+a source with no value in a join that is not named here is
+refused.
+
+### `[[sources.left_out]]`
+
+A list of tables, each with these keys.
+
+A source the run leaves out, by its id, and the reason.
+
+| key | type | default |
+| --- | --- | --- |
+| `id` | str, not empty | required |
+| `why` | str, not empty | required |
+
+### `[targets]`
+
+Required.
+
+How a target with no people is found and what happens to it.
+``people`` names the join that counts a target's people over the
+run's years. ``no_people`` is the policy, and "leave out" is the one
+there is. ``no_people_by`` is the measure that decides. "weights"
+is the weights table's own count behind the run's weight, its raw
+column, summed over a target's rows, and "join" is the join named
+in ``people``, summed over the run's years and taken to the target
+by the weights. The two measures can disagree, and the manifest
+holds what each finds whichever decides.
+
+| key | type | default |
+| --- | --- | --- |
+| `people` | str, not empty | required |
+| `no_people` | "leave out" | required |
+| `no_people_by` | "weights" or "join" | required |
+
+### `[stats]`
+
+Required.
+
+The statistics of the mixture over the climate models.
+``sample_dims`` is the one level whose members are mixed, and it is
+``model_weight_level``. The weights of the members mixed in a target
+and window are rescaled to sum to one. ``windows`` are whole years,
+both ends included, and every leaf has to hold every year of each.
+
+| key | type | default |
+| --- | --- | --- |
+| `sample_dims` | list[str], not empty | required |
+| `time_col` | str, not empty | required |
+| `windows` | list[tuple[int, int]], not empty | required |
+| `include_mean` | bool | required |
+| `quantiles` | list[float], not empty | required |
+| `model_weights` | str, not empty | required |
+| `model_weight_level` | str, not empty | required |
+| `model_weight_names` | dict[str, str] | {} |
+
+### `[policies]`
+
+Can be left out.
+
+What a delta run does with a source that cannot take part in the
+weights. Each key is "error" or "skip". "error" refuses the run in
+its plan, naming the sources, and "skip" leaves them out and lists
+them in the manifest. ``on_unmatched`` is for a region of the leaves
+that is no source of the weights, whose value reaches no target.
+``on_absent_from_data`` is for a source of the weights that the
+leaves do not hold, whose targets lose what the weights gave them.
+
+A source whose weights are all zero or NaN has no key here. In a
+rate it has no say, as a region with no people has none in a mean
+over people, and the manifest lists it. In a total its value
+reaches no target, so the plan refuses it until the config names it
+in ``[[sources.left_out]]`` with its reason.
+
+| key | type | default |
+| --- | --- | --- |
+| `on_unmatched` | "error" or "skip" | "error" |
+| `on_absent_from_data` | "error" or "skip" | "error" |
+
+### `[output]`
+
+Required.
+
+Where a delta run or a total writes, and the name its files
+take.
+
+| key | type | default |
+| --- | --- | --- |
+| `dir` | str, not empty | required |
+| `stem` | str, not empty | required |
+
+### `[run]`
+
+Can be left out.
+
+``n_workers`` processes aggregate the leaves in waves, each wave on
+new workers, since a worker's resident memory grows with the leaves
+it has taken. A worker that dies stops the run, naming the leaves in
+flight and saying how the workers ended.
+
+| key | type | default |
+| --- | --- | --- |
+| `n_workers` | int, at least 1 | 1 |
+
+## The delta total config
+
+`cilreg pipeline <config.toml>` reads it when it has a `[total]` table.
+
+The config of a total over two delta runs, read by `cilreg
+pipeline` when it has a ``[total]`` table. A total aggregates
+nothing. It reads the leaves the two runs wrote and is refused
+where the runs differ in their levels, their models and scenarios,
+their windows, their kind of value or their weights table, or where
+a model's two leaves keep other targets.
+
+### `[total]`
+
+Required.
+
+The runs a total sums, each by the path of its leaves manifest,
+and what the sum rests on. ``cross_covariance`` is the covariance
+between the two runs' coefficients, and "zero" is the one value
+there is, since the variances of the two add only then. No leaf
+holds that covariance, so it is declared and not read, and
+``cross_covariance_source`` says in words where the declaration
+comes from. Both are recorded.
+
+| key | type | default |
+| --- | --- | --- |
+| `runs` | list[str] | required |
+| `cross_covariance` | "zero" | required |
+| `cross_covariance_source` | str, not empty | required |
+
+### `[stats]`
+
+Required.
+
+The statistics of a total's mixture over the climate models,
+with the keys a delta run's ``[stats]`` has for its reduce.
+
+| key | type | default |
+| --- | --- | --- |
+| `include_mean` | bool | required |
+| `quantiles` | list[float], not empty | required |
+| `model_weights` | str, not empty | required |
+| `model_weight_level` | str, not empty | required |
+| `model_weight_names` | dict[str, str] | {} |
+
+### `[output]`
+
+Required.
+
+Where a delta run or a total writes, and the name its files
+take.
+
+| key | type | default |
+| --- | --- | --- |
+| `dir` | str, not empty | required |
+| `stem` | str, not empty | required |
