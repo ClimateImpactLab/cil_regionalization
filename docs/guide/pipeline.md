@@ -68,6 +68,12 @@ budget, set under [`[reduce.pandas]`](../reference.md#reducepandas).
 
 ## What a run records
 
+A document names where the machine kept its files once, under `roots`.
+Below that, every file the run read is a root's name and the part under
+it, and every file the run wrote is named from the document's own
+folder. No path in a document starts at the root of the disk, so two
+runs on two machines can be set against each other field by field.
+
 A manifest sits beside each statistics file and names what made the
 numbers. It holds the hash of the weights and of each joined table, the
 config and the model weight rows used. It also says how much of each

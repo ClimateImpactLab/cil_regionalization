@@ -41,7 +41,11 @@ from cil_regionalization.schema import OutputSchema
 # subtracts NetCDF files and so compares them. A run that compares no
 # units writes no key, so from version 2 an absent key means nothing was
 # compared, and below it that nothing was recorded.
-STATISTICS_MANIFEST_VERSION = 2
+# 3: under "roots", the roots the document names, with every path the run
+# read as a root's name and the part below it, the leaves manifest by its
+# path from the document's own folder, and the leaves in the plan's order.
+# A reduce copies no path from the leaves manifest it names.
+STATISTICS_MANIFEST_VERSION = 3
 # The weights manifest.
 # 1: a gs:// write records each file's sha256 under "outputs", as a local
 # write does

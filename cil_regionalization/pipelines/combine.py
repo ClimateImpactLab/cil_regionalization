@@ -772,7 +772,8 @@ def run_combine(
         {"combine_digest": record["digest"]}, cfg.stats, model_weights, None
     )
     manifest = {
-        "manifest_version": STATISTICS_MANIFEST_VERSION,
+        # until its paths are written under roots
+        "manifest_version": STATISTICS_MANIFEST_VERSION - 1,
         "stage": "combine",
         "statistics": file_record(stats_path, out),
         "combine": record,

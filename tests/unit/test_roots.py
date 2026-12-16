@@ -108,6 +108,82 @@ class TestAPath:
         }
 
 
+class TestADocument:
+    ROOTS = {"cil": "/project/cil", "stage": "/scratch/me"}
+
+    def test_every_rooted_path_becomes_a_record_and_the_table_names_the_roots_used(
+        self,
+    ):
+        """Went red with a document written as it was given."""
+        document = {
+            "paths": {"tree_root": "/project/cil/gcp/outputs/x"},
+            "leaves": [
+                {"file": "k0/z0/leaf.parquet", "sources": ["/project/cil/a/b.nc4"]}
+            ],
+            "name": "relative/name.csv",
+            "table": "gs://bucket/t.parquet",
+        }
+        assert roots.with_roots(document, self.ROOTS) == {
+            "roots": {"cil": "/project/cil"},
+            "paths": {"tree_root": {"root": "cil", "path": "gcp/outputs/x"}},
+            "leaves": [
+                {
+                    "file": "k0/z0/leaf.parquet",
+                    "sources": [{"root": "cil", "path": "a/b.nc4"}],
+                }
+            ],
+            "name": "relative/name.csv",
+            "table": "gs://bucket/t.parquet",
+        }
+
+    def test_a_path_under_no_root_is_refused_by_where_it_is(self):
+        with pytest.raises(
+            ValueError,
+            match=r"leaves\[0\].made_up is /nowhere/else, a path from the root of the disk",
+        ):
+            roots.with_roots({"leaves": [{"made_up": "/nowhere/else"}]}, self.ROOTS)
+
+    def test_a_key_that_is_a_path_is_refused(self):
+        with pytest.raises(ValueError, match=r"a key of runs is /project/cil/one"):
+            roots.with_roots({"runs": {"/project/cil/one": 1}}, self.ROOTS)
+
+    def test_a_document_that_already_has_a_table_is_refused(self):
+        with pytest.raises(ValueError, match="already holds a table of roots"):
+            roots.with_roots({"roots": {}}, self.ROOTS)
+
+    def test_a_record_under_a_root_the_table_lacks_is_refused(self):
+        """A record copied from another document names a root of that
+        document's table."""
+        with pytest.raises(
+            ValueError, match="names the root 'elsewhere', which is not among"
+        ):
+            roots.with_roots({"copied": {"root": "elsewhere", "path": "x"}}, self.ROOTS)
+
+
+class TestAPathInWords:
+    ROOTS = {"cil": "/project/cil"}
+    RECORD = {"root": "cil", "path": "a/b.nc4"}
+
+    def test_a_sentence_gives_the_whole_path_where_the_table_has_the_root(self):
+        assert roots.shown(self.RECORD, self.ROOTS) == "/project/cil/a/b.nc4"
+
+    def test_a_sentence_names_the_root_where_no_table_has_it(self):
+        assert roots.shown(self.RECORD) == "a/b.nc4 under the root cil"
+        assert roots.shown(self.RECORD, {"other": "/x"}) == "a/b.nc4 under the root cil"
+
+    def test_a_sentence_gives_any_other_value_as_it_is(self):
+        assert roots.shown("/as/it/was") == "/as/it/was"
+
+    def test_a_note_names_a_path_by_its_root_and_never_from_the_disk(self):
+        assert roots.in_a_note("/project/cil/a", self.ROOTS) == "'a under the root cil'"
+        assert roots.in_a_note(self.RECORD, {}) == "'a/b.nc4 under the root cil'"
+        assert roots.in_a_note("weights", self.ROOTS) == "'weights'"
+        assert (
+            roots.in_a_note("/nowhere/a", self.ROOTS)
+            == "a place under no root the config declares"
+        )
+
+
 class TestTheSettings:
     def test_a_rooted_path_under_no_root_is_refused_with_a_line_to_add(self):
         with pytest.raises(ValueError) as refusal:

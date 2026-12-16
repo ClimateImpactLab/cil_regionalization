@@ -506,7 +506,8 @@ class TestTheRecord:
         _combine(_combine_raw(tmp_path, [("a", a), ("b", b)], op="difference"))
         manifest = _manifest(tmp_path)
         stats = tmp_path / "combined" / "combined.parquet"
-        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION
+        # its paths are not written under roots, so it keeps the version before
+        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION - 1
         assert manifest["statistics"] == {
             "file": "combined.parquet",
             "size": stats.stat().st_size,

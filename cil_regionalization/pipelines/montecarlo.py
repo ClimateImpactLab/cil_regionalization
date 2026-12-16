@@ -143,7 +143,14 @@ from cil_regionalization.manifest import (
     file_record,
 )
 from cil_regionalization.model_weights import ModelWeights, read_model_weights
-from cil_regionalization.roots import check_paths, check_roots, declare_config_root
+from cil_regionalization.roots import (
+    check_paths,
+    check_roots,
+    declare_config_root,
+    in_a_note,
+    rooted,
+    shown,
+)
 from cil_regionalization.model_weights import _listed as _quoted_list
 from cil_regionalization.reduce import (
     LeafRequest,
@@ -888,7 +895,8 @@ class PipelineOutputConfig(_Strict):
     under ``leaves``. A run that subtracts NetCDF files lists in
     both manifests, under ``units``, the units its leaves state, and a
     run that compares no units writes no such key. Leaves are written
-    in format version 5 and version 4 is read as well."""
+    in format version 6 and versions 4 and 5 are read as well. Both
+    manifests list their leaves in the plan's order."""
 
     dir: str = Field(min_length=1)
     write_leaves: bool = False
@@ -1675,6 +1683,7 @@ def _aggregation(
             "target_digest": targets.digest,
             "aggregation": identity,
             "aggregation_digest": start["aggregation_digest"],
+            "roots": cfg.roots,
         }
     common_task = (
         cfg.tree.levels,
@@ -1821,7 +1830,7 @@ def run_pipeline(
     if setup.start is not None:
         # Nothing has been created under the output directory so far.
         # The config, the level names and the model weights are checked.
-        leaves_document = _begin_leaves(plan, setup.start, setup.targets)
+        leaves_document = _begin_leaves(plan, setup.start, setup.targets, cfg.roots)
     tasks, process, name = _tasks(cfg, plan, setup)
     initargs = setup.initargs
     # the log states which code ran: an editable install picks up
@@ -1946,7 +1955,9 @@ def run_pipeline(
     files = {tuple(o["leaf"]): o.pop("leaf_file") for o in outcomes}
     common = _split_targets(outcomes)
     if leaves_document is not None:
-        _finish_leaves(plan, leaves_document, outcomes, files, common, units)
+        _finish_leaves(
+            plan, leaves_document, outcomes, files, common, units, roots=cfg.roots
+        )
         if not by_blocks:
             # the second pass prints it
             print(_unlisted_report(plan.leaves_manifest_path.parent), flush=True)
@@ -2026,6 +2037,10 @@ def run_pipeline(
         # pooled, and in what order, is as it was
         _ordered(combined, cfg).to_parquet(reduced_path, index=False)
     _log_memory("after writes")
+    # the leaves in the plan's order, whatever order they finished in, so
+    # that two runs of one config list them alike
+    place = {leaf.values: i for i, leaf in enumerate(plan.leaves)}
+    in_plan = sorted(outcomes, key=lambda o: place[tuple(o["leaf"])])
     if plan.leaves_manifest_path is not None:
         # the leaves manifest holds each leaf's record, and this run
         # keeps what it alone knows of each
@@ -2036,7 +2051,7 @@ def run_pipeline(
                     "rows_reduced": o["rows_reduced"],
                     "worker_peak_gb": o["worker_peak_gb"],
                 }
-                for o in outcomes
+                for o in in_plan
             ],
             "leaves_manifest_sha256": leaf_format.file_sha256(
                 plan.leaves_manifest_path
@@ -2050,7 +2065,7 @@ def run_pipeline(
                     "file": Path(o["output"]).relative_to(out_root).as_posix(),
                     **written,
                 }
-        of_leaves = {"leaves": outcomes}
+        of_leaves = {"leaves": in_plan}
     made = _statistics_identity(
         {
             "aggregation_digest": leaf_format.canonical_digest(identity),
@@ -2069,11 +2084,7 @@ def run_pipeline(
         **_made_by(cfg, identity),
         "statistics_identity": made,
         "statistics_digest": leaf_format.canonical_digest(made),
-        "leaves_manifest": (
-            str(plan.leaves_manifest_path)
-            if plan.leaves_manifest_path is not None
-            else None
-        ),
+        "leaves_manifest": _from_folder(plan.leaves_manifest_path, out_root),
         "artifact_sha256": artifact_sha256,
         "weight": cfg.weights.weight if cfg.weights is not None else None,
         "spatial_aggregation": (
@@ -2127,7 +2138,7 @@ def run_pipeline(
         **({"joins": _with_missing(join_records, outcomes)} if join_records else {}),
         **({"steps": _with_bounded(_steps_record(cfg), outcomes)} if cfg.step else {}),
     }
-    leaf_format.write_json(plan.manifest_path, manifest)
+    leaf_format.write_document(plan.manifest_path, manifest, cfg.roots)
 
     return PipelineResult(
         stats=stats,
@@ -2142,6 +2153,12 @@ def run_pipeline(
             ),
         },
     )
+
+
+def _from_folder(path: Optional[Path], folder: Path) -> Optional[str]:
+    """A file the run wrote, as a document in ``folder`` names it, by
+    its path from that folder. None for no file."""
+    return None if path is None else Path(path).relative_to(folder).as_posix()
 
 
 def _paths(cfg: MonteCarloPipelineConfig) -> dict:
@@ -2897,7 +2914,7 @@ def _leaves_start(
 
 
 def _begin_leaves(
-    plan: PipelinePlan, document: dict, targets: leaf_format.TargetTable
+    plan: PipelinePlan, document: dict, targets: leaf_format.TargetTable, roots: dict
 ) -> dict:
     """Write the target table and ``document``, the leaves manifest of
     this stem as `_leaves_start` gives it, and return it. It lists the
@@ -2910,7 +2927,7 @@ def _begin_leaves(
         _claimed_elsewhere(leaves_dir, path, files)
     leaves_dir.mkdir(parents=True, exist_ok=True)
     targets.write(leaves_dir)
-    leaf_format.write_json(path, document)
+    leaf_format.write_document(path, document, roots)
     try:
         # a run under another stem may have started in between
         _claimed_elsewhere(leaves_dir, path, files)
@@ -2927,12 +2944,15 @@ def _finish_leaves(
     files: dict,
     common: Optional[dict],
     units: Optional[dict] = None,
+    *,
+    roots: dict,
 ) -> None:
     """Write the leaves manifest again, complete, as `_complete_leaves`
     gives it."""
-    leaf_format.write_json(
+    leaf_format.write_document(
         plan.leaves_manifest_path,
         _complete_leaves(plan, document, outcomes, files, common, units),
+        roots,
     )
 
 
@@ -3041,7 +3061,7 @@ def _refused_run(
     stores = [store.record for store in plan.stores]
     holder = None
     if leaves_document is not None:
-        leaf_format.write_json(
+        leaf_format.write_document(
             plan.leaves_manifest_path,
             {
                 **leaves_document,
@@ -3050,11 +3070,12 @@ def _refused_run(
                 "leaves": entries,
                 "package_versions": collect_package_versions(),
             },
+            cfg.roots,
         )
         holder = plan.leaves_manifest_path
     if stage != "aggregate":
         plan.manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        leaf_format.write_json(
+        leaf_format.write_document(
             plan.manifest_path,
             {
                 "manifest_version": STATISTICS_MANIFEST_VERSION,
@@ -3063,7 +3084,7 @@ def _refused_run(
                 **_made_by(cfg, identity),
                 "n_leaves": len(plan.leaves),
                 "stage": stage,
-                "leaves_manifest": str(holder) if holder is not None else None,
+                "leaves_manifest": _from_folder(holder, plan.manifest_path.parent),
                 "leaves_manifest_sha256": (
                     leaf_format.file_sha256(holder) if holder is not None else None
                 ),
@@ -3077,18 +3098,20 @@ def _refused_run(
                 "aggregate_threads": threads,
                 "package_versions": collect_package_versions(),
             },
+            cfg.roots,
         )
         holder = holder or plan.manifest_path
     # the message is the record's, as it was written
     document = json.loads(holder.read_text())
     raise ValueError(
-        f"pipeline: the run is refused. {_refusal_said(document['refused'])} Its "
+        f"pipeline: the run is refused. "
+        f"{_refusal_said(document['refused'], document.get('roots'))} Its "
         f"manifest, {holder}, records {_outcomes_said(document['leaves'])}, and "
         f"no statistics were written."
     )
 
 
-def _refusal_said(record: dict) -> str:
+def _refusal_said(record: dict, roots: Optional[dict] = None) -> str:
     """Why the run was refused at a leaf, from its ``refused`` record, and
     what to do. For a member with no values that is the cell of
     tree.exclude that leaves the leaf out, and how a cell with "*" leaves
@@ -3101,14 +3124,15 @@ def _refusal_said(record: dict) -> str:
         said = ["no unit" if u is None else repr(u) for u in stated]
         return (
             f"leaf {'/'.join(record['leaf'])}: {record['variable']} is in "
-            f"{said[0]} in {record['file']} and in {said[1]} in "
-            f"{record['subtract_file']}. A difference needs one unit, and no "
+            f"{said[0]} in {shown(record['file'], roots)} and in {said[1]} in "
+            f"{shown(record['subtract_file'], roots)}. A difference needs one "
+            f"unit, and no "
             f"setting can treat two units as the same. Run it again once both "
             f"files state the same units."
         )
     years = f"{record['years']:,} year{'' if record['years'] == 1 else 's'}"
     where = (
-        f"{record['variable']} in {record['store']} is NaN in all "
+        f"{record['variable']} in {shown(record['store'], roots)} is NaN in all "
         f"{record['cells']:,} cells, {record['regions']:,} regions in {years}"
     )
     if record["refusal"] == 18:
@@ -3178,7 +3202,8 @@ def _load_leaves_document(path: Path) -> tuple[dict, str]:
         )
         raise ValueError(
             f"the leaves manifest {path} records a run refused at a leaf. "
-            f"{_refusal_said(record)} Its leaves are not all there, so they "
+            f"{_refusal_said(record, document.get('roots'))} Its leaves are "
+            f"not all there, so they "
             f"are not reduced.{again}"
         )
     if not document.get("complete"):
@@ -3219,9 +3244,9 @@ def _check_identity(cfg: MonteCarloPipelineConfig, document: dict) -> list[str]:
             found = file_sha256(path)
         except OSError:
             notes.append(
-                f"the table of join {entry['name']!r} is not at {path}. The "
-                f"leaves manifest holds its hash, and the leaves are reduced "
-                f"as they are."
+                f"the table of join {entry['name']!r} is not at "
+                f"{in_a_note(path, cfg.roots)}. The leaves manifest holds its "
+                f"hash, and the leaves are reduced as they are."
             )
             continue
         if found != entry["sha256"]:
@@ -3234,9 +3259,9 @@ def _check_identity(cfg: MonteCarloPipelineConfig, document: dict) -> list[str]:
         found = _artifact_sha256(cfg.weights.dir, cfg.weights.stem)
     except OSError:
         notes.append(
-            f"the weights artifact is not at {cfg.weights.dir}. The leaves "
-            f"manifest holds its hashes, and the leaves are reduced as they "
-            f"are."
+            f"the weights artifact is not at "
+            f"{in_a_note(cfg.weights.dir, cfg.roots)}. The leaves manifest "
+            f"holds its hashes, and the leaves are reduced as they are."
         )
     else:
         if found != recorded["artifact"]["sha256"]:
@@ -3251,13 +3276,24 @@ def _check_identity(cfg: MonteCarloPipelineConfig, document: dict) -> list[str]:
         "weights_stem": cfg.weights.stem,
         "tree_root": cfg.tree.root,
     }
+    # a manifest of version 3 names a path by its root and the part
+    # below, with its own table of roots, and an older one from the root
+    # of the disk
+    table = document.get("roots") or {}
     for name, value in now.items():
-        if document["paths"][name] != value:
-            notes.append(
-                f"{name} was {document['paths'][name]!r} when the leaves "
-                f"were written and is {value!r} in the config. Paths are "
-                f"recorded and not compared."
-            )
+        recorded = document["paths"][name]
+        if recorded == rooted(value, cfg.roots):
+            continue
+        # one place under another root's name has not moved
+        if value.startswith("/") and shown(recorded, table) == os.path.normpath(value):
+            continue
+        # a note is kept in the reduce's document, so it says a path as
+        # that document would
+        notes.append(
+            f"{name} was {in_a_note(recorded, cfg.roots)} when the leaves "
+            f"were written and is {in_a_note(value, cfg.roots)} in the "
+            f"config. Paths are recorded and not compared."
+        )
     return notes
 
 
@@ -3980,11 +4016,12 @@ def _run_reduce(
         # was checked against
         "aggregation": document["aggregation"],
         "aggregation_digest": document["aggregation_digest"],
-        "paths": document["paths"],
+        # where the aggregate read from is the leaves manifest's to say,
+        # and this document names that manifest
         "group_col": document["group_col"],
         "statistics_identity": made,
         "statistics_digest": leaf_format.canonical_digest(made),
-        "leaves_manifest": str(plan.leaves_manifest_path),
+        "leaves_manifest": _from_folder(plan.leaves_manifest_path, out_root),
         "leaves_manifest_sha256": document_sha256,
         "leaves_left_out": [
             entry["leaf"]
@@ -4058,10 +4095,21 @@ def _run_reduce(
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": document.get("aggregate_threads"),
         "package_versions": collect_package_versions(),
-        **({"joins": document["joins"]} if "joins" in document else {}),
+        **(
+            {
+                # each join as the leaves manifest has it, but for where
+                # its table was
+                "joins": [
+                    {key: value for key, value in join.items() if key != "path"}
+                    for join in document["joins"]
+                ]
+            }
+            if "joins" in document
+            else {}
+        ),
         **({"steps": document["steps"]} if "steps" in document else {}),
     }
-    leaf_format.write_json(plan.manifest_path, manifest)
+    leaf_format.write_document(plan.manifest_path, manifest, cfg.roots)
     return PipelineResult(
         stats=stats,
         leaf_reports=entries,
@@ -4664,8 +4712,13 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                     "aggregation": job["leaf_file"]["aggregation"],
                     "aggregation_digest": job["leaf_file"]["aggregation_digest"],
                     "levels": labels,
-                    "sources": [str(leaf.path)]
-                    + ([str(leaf.subtract_path)] if leaf.subtract_path else []),
+                    # by a root's name and the part below it, so that a
+                    # leaf's bytes say nothing of the machine
+                    "sources": [
+                        rooted(str(source), job["leaf_file"]["roots"])
+                        for source in (leaf.path, leaf.subtract_path)
+                        if source
+                    ],
                 },
                 targets_per_group=job["leaf_file"]["targets_per_group"],
             )

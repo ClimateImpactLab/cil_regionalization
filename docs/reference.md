@@ -1769,7 +1769,8 @@ means came to and the peak memory of its worker, under
 under ``leaves``. A run that subtracts NetCDF files lists in
 both manifests, under ``units``, the units its leaves state, and a
 run that compares no units writes no such key. Leaves are written
-in format version 5 and version 4 is read as well.
+in format version 6 and versions 4 and 5 are read as well. Both
+manifests list their leaves in the plan's order.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2147,7 +2148,8 @@ means came to and the peak memory of its worker, under
 under ``leaves``. A run that subtracts NetCDF files lists in
 both manifests, under ``units``, the units its leaves state, and a
 run that compares no units writes no such key. Leaves are written
-in format version 5 and version 4 is read as well.
+in format version 6 and versions 4 and 5 are read as well. Both
+manifests list their leaves in the plan's order.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2437,7 +2439,8 @@ means came to and the peak memory of its worker, under
 under ``leaves``. A run that subtracts NetCDF files lists in
 both manifests, under ``units``, the units its leaves state, and a
 run that compares no units writes no such key. Leaves are written
-in format version 5 and version 4 is read as well.
+in format version 6 and versions 4 and 5 are read as well. Both
+manifests list their leaves in the plan's order.
 
 | key | type | default |
 | --- | --- | --- |

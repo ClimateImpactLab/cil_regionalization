@@ -320,7 +320,8 @@ class TestAgainstACountryRun:
             (states / "leaves" / "statistics.leaves.manifest.json").read_text()
         )
         stats = Path(result.paths["statistics"])
-        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION
+        # its paths are not written under roots, so it keeps the version before
+        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION - 1
         assert manifest["statistics"] == {
             "file": stats.name,
             "size": stats.stat().st_size,

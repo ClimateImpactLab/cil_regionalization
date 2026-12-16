@@ -23,6 +23,8 @@ from cil_regionalization.pipelines.montecarlo import (
     run_pipeline,
 )
 
+from tests import under_disk
+
 from .test_montecarlo_pipeline import _LEVELS, _pipeline_cfg, _weights_artifact
 
 USD = "2019 USD"
@@ -110,9 +112,9 @@ class TestTwoUnitsAreRefused:
             "leaf": ["k0", "z1"],
             "refusal": 34,
             "variable": "value",
-            "file": str(leaf),
+            "file": under_disk(leaf),
             "units": there[0],
-            "subtract_file": str(histclim),
+            "subtract_file": under_disk(histclim),
             "subtract_units": there[1],
         }
         assert document["statistics"] is None
@@ -177,7 +179,7 @@ class TestTheUnitsAreRecorded:
         ):
             document = json.loads((out / name).read_text())
             assert document["units"] == {"value": listed}, name
-            assert document["manifest_version"] == version == 2, name
+            assert document["manifest_version"] == version == 3, name
 
     def test_a_run_without_leaves_lists_them_in_its_statistics_manifest(
         self, weights_dir, tmp_path

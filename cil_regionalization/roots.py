@@ -113,9 +113,9 @@ def check_paths(
 def rooted(path: str, roots: Mapping[str, str]):
     """``path`` as a document writes it: the root that holds it and the
     part below, as ``{"root": name, "path": part}``. A path of another
-    scheme is the same on every machine and comes back as it is. Raises
-    for a rooted path under no root."""
-    if _remote(path):
+    scheme is the same on every machine and comes back as it is, and so
+    does a relative one. Raises for a rooted path under no root."""
+    if _remote(path) or not path.startswith("/"):
         return path
     name = holder(path, roots)
     if name is None:
@@ -141,4 +141,88 @@ def named(records, roots: Mapping[str, str]) -> dict[str, str]:
                 walk(inner)
 
     walk(records)
+    unknown = sorted(used - set(roots))
+    if unknown:
+        raise ValueError(
+            f"a record names the root {unknown[0]!r}, which is not among the "
+            f"declared roots {sorted(roots)}"
+        )
     return {name: roots[name] for name in sorted(used)}
+
+
+class UnderNoRoot(ValueError):
+    """A path from the root of the disk that no root holds, with where
+    it stood, as ``at`` and ``path``."""
+
+    def __init__(self, at: str, path: str):
+        super().__init__(
+            f"{at} is {path}, a path from the root of the disk under no "
+            f"declared root, and a document holds no such path"
+        )
+        self.at, self.path = at, path
+
+
+def under_roots(value, roots: Mapping[str, str]):
+    """``value`` with every string in it that is a path from the root of
+    the disk written as the root that holds it and the part below.
+    Raises `UnderNoRoot` for such a path under no root, and for a key
+    that is one."""
+
+    def walk(value, at: str):
+        if isinstance(value, dict):
+            for key in value:
+                if isinstance(key, str) and key.startswith("/"):
+                    raise ValueError(
+                        f"a key of {at or 'the document'} is {key}, a path from "
+                        f"the root of the disk, and a key cannot be written as "
+                        f"a root and the part below it"
+                    )
+            return {
+                key: walk(inner, f"{at}.{key}" if at else str(key))
+                for key, inner in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [walk(inner, f"{at}[{i}]") for i, inner in enumerate(value)]
+        if isinstance(value, str) and value.startswith("/"):
+            if holder(value, roots) is None:
+                raise UnderNoRoot(at, value)
+            return rooted(value, roots)
+        return value
+
+    return walk(value, "")
+
+
+def with_roots(document: dict, roots: Mapping[str, str]) -> dict:
+    """``document`` as it is written: what `under_roots` makes of it,
+    with the roots it then names in a table under ``roots``. Raises as
+    `under_roots` does, and for a document that has a table already."""
+    if "roots" in document:
+        raise ValueError(
+            "the document already holds a table of roots, so its paths were "
+            "written under them once and are not written again"
+        )
+    written = under_roots(document, roots)
+    return {"roots": named(written, roots), **written}
+
+
+def shown(value, table: Optional[Mapping[str, str]] = None) -> str:
+    """A path a document holds, as a sentence says it. A root's name and
+    the part below it come back as the whole path where ``table`` has
+    the root, and as the part and the root's name where it does not."""
+    if isinstance(value, dict) and set(value) == {"root", "path"}:
+        if table and value["root"] in table:
+            return os.path.normpath(os.path.join(table[value["root"]], value["path"]))
+        return f"{value['path']} under the root {value['root']}"
+    return str(value)
+
+
+def in_a_note(value, roots: Mapping[str, str]) -> str:
+    """A path as a note a document keeps says it, by the part below its
+    root and the root's name, since a document holds no path from the
+    root of the disk. One under no root is said to be so and is not
+    given."""
+    if isinstance(value, str) and value.startswith("/"):
+        if holder(value, roots) is None:
+            return "a place under no root the config declares"
+        value = rooted(value, roots)
+    return repr(shown(value))
