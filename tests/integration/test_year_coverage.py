@@ -25,6 +25,7 @@ from tests.integration.test_montecarlo_pipeline import (
     _pipeline_cfg,
     _weights_artifact,
 )
+from tests import ROOTS
 
 # what the refusal says of leaf k0/z0 without 2081, the last year of the
 # second window
@@ -132,6 +133,7 @@ class TestTheRefusal:
         stats = {k: v for k, v in raw["stats"].items()}
         cfg = CombinePipelineConfig.model_validate(
             {
+                "roots": ROOTS,
                 "combine": {
                     "op": "sum",
                     "input": [

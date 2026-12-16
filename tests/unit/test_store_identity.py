@@ -16,6 +16,7 @@ from cil_regionalization.pipelines.montecarlo import (
     _aggregation_identity,
     _config_identity,
 )
+from tests import ROOTS
 
 ARTIFACT = SimpleNamespace(source_version="source-v1", regions_version="regions-v1")
 SHA = {"table": "0" * 64, "manifest": "1" * 64}
@@ -34,6 +35,7 @@ _STATS = {
 # the config of the integration tests' parquet tree
 FIXTURE = {
     "weights": {"dir": "/nowhere/weights", "weight": "area"},
+    "roots": ROOTS,
     "tree": {
         "root": "/nowhere/tree",
         "levels": ["kumquat", "zeppelin"],
@@ -48,6 +50,7 @@ FIXTURE = {
 # the agriculture valued config of the runner comparison
 AGVAL = {
     "weights": {"dir": "/nowhere/weights", "weight": "pop"},
+    "roots": ROOTS,
     "tree": {
         "root": "/nowhere/tree",
         "levels": ["batch", "rcp", "gcm", "iam", "ssp"],

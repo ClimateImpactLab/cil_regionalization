@@ -17,6 +17,10 @@
 # lacks precipitation for some models after 2098, so the projections
 # stop there.
 
+# where this machine keeps what the run reads
+[roots]
+cil = "/project/cil"
+
 [weights]
 dir = "/project/cil/home_dirs/scadavidsanchez/repos/climate-and-damages-aggregations/data/weights/ir_adm2_croparea_rice"
 weight = "croparea"

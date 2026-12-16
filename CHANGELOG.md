@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A config says where the machine keeps what a run reads in a `[roots]` table of names and absolute paths, and is refused where a rooted path it names lies under none of them, where two roots lie one inside the other, or where a root is not an absolute path. The paths a config gives relative have a root of their own, `config`, the folder that holds them and the config file.
+  A config of a pipeline, a combine, a regroup, a delta run or a total that names a rooted path has to declare `[roots]`.
 - A config with a `[total]` table sums two delta runs from the leaves each wrote: model by model the central values add and the variances add, and the models are mixed as a run's are. It is refused unless it declares the covariance between the two runs' coefficients zero and names where that comes from, or over two runs that differ. Its manifest says, run by run, which variances were given as zero.
 - `delta_method` gives a standard deviation of zero for a variance a rounding below zero, where it gave NaN, with a warning that counts them, and raises for one further below.
 - `cilreg pipeline` on a delta config mixes the models of each scenario and writes the mean and the quantiles of a mixture of normals, one a model, each with its leaf's central value and the variance g V g' of its gradient at the target. `--stage reduce` mixes leaves written before. A variance that comes out a rounding below zero is given as zero, and the manifest lists the targets and windows it happened in with the models of each.

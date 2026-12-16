@@ -37,6 +37,7 @@ from tests.integration.test_delta_plan import (
     write_central,
     write_gradient,
 )
+from tests import ROOTS
 
 netCDF4 = pytest.importorskip("netCDF4")
 
@@ -73,6 +74,7 @@ def two_runs(root: Path) -> tuple[dict, dict, dict]:
     for raw in (one, other):
         delta.run_delta(config(raw), stage="aggregate")
     total = {
+        "roots": ROOTS,
         "total": {
             "runs": [
                 str(root / "one" / "out" / "leaves" / "delta.leaves.manifest.json"),
@@ -145,6 +147,7 @@ class TestTheTotal:
             raw["stats"]["model_weight_names"] = {}
             delta.run_delta(config(raw), stage="aggregate")
         total = {
+            "roots": ROOTS,
             "total": {
                 "runs": [
                     str(
@@ -593,3 +596,24 @@ def test_the_two_runs_of_the_tests_are_two(tmp_path):
     key = ("m2", ("T1", "2025"))
     assert not np.isclose(first[key][0], second[key][0])
     assert not np.isclose(2 * first[key][1], second[key][1])
+
+
+def test_a_run_of_a_total_under_no_declared_root_is_refused():
+    raw = {
+        "total": {
+            "runs": ["/data/one.json", "/data/other.json"],
+            "cross_covariance": "zero",
+            "cross_covariance_source": SOURCE,
+        },
+        "stats": {
+            "include_mean": True,
+            "quantiles": [0.05, 0.95],
+            "model_weights": "/data/models.tsv",
+            "model_weight_level": "gcm",
+        },
+        "output": {"dir": "/anywhere", "stem": "fuels"},
+    }
+    with pytest.raises(
+        ValueError, match=r"total.runs\[0\] is /data/one.json, which is under no root"
+    ):
+        delta.DeltaTotalConfig.model_validate(raw)

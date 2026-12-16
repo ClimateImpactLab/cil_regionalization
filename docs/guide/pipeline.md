@@ -38,6 +38,25 @@ A [`[[join]]`](../reference.md#join) adds a column from a table. A
 [`[[step]]`](../reference.md#step) changes each value. Joins and steps
 listed out of this order are refused before any leaf is read.
 
+## Roots
+
+A config says once where the machine keeps the files a run reads, in a
+`[roots]` table of names and absolute paths:
+
+```toml
+[roots]
+cil = "/project/cil"
+```
+
+Every rooted path the config names has to lie under one of them. A run
+that reads from two places declares two. The same config then runs on
+another machine with that table changed and nothing else.
+
+A path given relative needs no root of its own. It is read from the
+config file's folder, and the root `config` is the folder that holds
+the config file and every such path. `output.dir` needs no root, and
+neither does a `gs://` path.
+
 ## Stages
 
 A run has two halves. `--stage aggregate` applies the weights and keeps

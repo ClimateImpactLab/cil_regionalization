@@ -81,6 +81,7 @@ from cil_regionalization.joins import (
 )
 from cil_regionalization.manifest import collect_package_versions, file_record
 from cil_regionalization.model_weights import read_model_weights
+from cil_regionalization.roots import check_paths, check_roots, declare_config_root
 from cil_regionalization.pipelines.montecarlo import (
     RunConfig,
     WeightsRef,
@@ -329,6 +330,26 @@ class DeltaPipelineConfig(_Strict):
     policies: DeltaPolicies = Field(default_factory=DeltaPolicies)
     output: DeltaOutputConfig
     run: RunConfig = Field(default_factory=RunConfig)
+    # where this machine keeps what the run reads, each a name and an
+    # absolute path, and in no identity
+    roots: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _paths_under_roots(self) -> "DeltaPipelineConfig":
+        check_roots(self.roots)
+        check_paths(self.roots, self.read_paths())
+        return self
+
+    def read_paths(self) -> dict[str, Optional[str]]:
+        """Every path the run reads, by the setting that names it. Each
+        rooted one has to lie under a declared root."""
+        return {
+            "weights.dir": self.weights.dir,
+            "tree.gradient.root": self.tree.gradient.root,
+            "tree.central.root": self.tree.central.root,
+            "stats.model_weights": self.stats.model_weights,
+            **{f"the path of join {j.name!r}": j.path for j in self.join},
+        }
 
     @model_validator(mode="after")
     def _coherent(self) -> "DeltaPipelineConfig":
@@ -440,6 +461,23 @@ class DeltaTotalConfig(_Strict):
     total: TotalRuns
     stats: TotalStatsConfig
     output: DeltaOutputConfig
+    # where this machine keeps what the run reads, each a name and an
+    # absolute path, and in no identity
+    roots: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _paths_under_roots(self) -> "DeltaTotalConfig":
+        check_roots(self.roots)
+        check_paths(self.roots, self.read_paths())
+        return self
+
+    def read_paths(self) -> dict[str, Optional[str]]:
+        """Every path the run reads, by the setting that names it. Each
+        rooted one has to lie under a declared root."""
+        return {
+            **{f"total.runs[{i}]": run for i, run in enumerate(self.total.runs)},
+            "stats.model_weights": self.stats.model_weights,
+        }
 
 
 def is_total_config(path: str | Path) -> bool:
@@ -456,16 +494,20 @@ def load_total_config(path: str | Path) -> DeltaTotalConfig:
     if not p.exists():
         raise FileNotFoundError(f"total config not found: {p}")
     data = _read_toml(p)
+    relative: list[str] = []
     total = data.get("total")
     if isinstance(total, dict) and isinstance(total.get("runs"), list):
         total["runs"] = [
-            _resolved(run, p.parent) if isinstance(run, str) else run
+            _resolved(run, p.parent, relative) if isinstance(run, str) else run
             for run in total["runs"]
         ]
     for section, key in (("stats", "model_weights"), ("output", "dir")):
         block = data.get(section)
         if isinstance(block, dict) and isinstance(block.get(key), str):
-            block[key] = _resolved(block[key], p.parent)
+            block[key] = _resolved(
+                block[key], p.parent, None if section == "output" else relative
+            )
+    declare_config_root(data, p.parent, relative)
     return DeltaTotalConfig.model_validate(data)
 
 
@@ -483,22 +525,24 @@ def load_delta_config(path: str | Path) -> DeltaPipelineConfig:
     if not p.exists():
         raise FileNotFoundError(f"delta config not found: {p}")
     data = _read_toml(p)
+    relative: list[str] = []
 
-    def resolve(block, key: str) -> None:
+    def resolve(block, key: str, read: bool = True) -> None:
         if isinstance(block, dict) and isinstance(block.get(key), str):
-            block[key] = _resolved(block[key], p.parent)
+            block[key] = _resolved(block[key], p.parent, relative if read else None)
 
     tree = data.get("tree") if isinstance(data.get("tree"), dict) else {}
     for block, key in (
         (data.get("weights"), "dir"),
         (tree.get("gradient"), "root"),
         (tree.get("central"), "root"),
-        (data.get("output"), "dir"),
         (data.get("stats"), "model_weights"),
     ):
         resolve(block, key)
+    resolve(data.get("output"), "dir", read=False)
     for entry in data.get("join") or []:
         resolve(entry, "path")
+    declare_config_root(data, p.parent, relative)
     return DeltaPipelineConfig.model_validate(data)
 
 

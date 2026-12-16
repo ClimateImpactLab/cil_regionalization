@@ -41,6 +41,7 @@ from cil_regionalization.pipelines.montecarlo import (
 )
 from cil_regionalization.regions import RegionSet
 from cil_regionalization.weights import from_config_list
+from tests import ROOTS
 
 SOURCE_VERSION = "units-v1"
 
@@ -139,6 +140,7 @@ def _pipeline_cfg(
     return MonteCarloPipelineConfig.model_validate(
         {
             "weights": {"dir": str(weights_dir), "weight": "area"},
+            "roots": ROOTS,
             "tree": {
                 "root": str(tree_root),
                 "levels": list(levels),
@@ -916,6 +918,7 @@ class TestLabelPlacement:
             ).to_parquet(leaf_dir / "damages.parquet", index=False)
         cfg = MonteCarloPipelineConfig.model_validate(
             {
+                "roots": ROOTS,
                 "tree": {
                     "root": str(tree),
                     "levels": list(_LEVELS),
@@ -965,6 +968,7 @@ class TestConfigurableTree:
         cfg = MonteCarloPipelineConfig.model_validate(
             {
                 "weights": {"dir": str(weights_dir), "weight": "area"},
+                "roots": ROOTS,
                 "tree": {
                     "root": str(tree),
                     "levels": list(levels),
@@ -1334,6 +1338,7 @@ class TestNetcdfVariant:
         nc_cfg = MonteCarloPipelineConfig.model_validate(
             {
                 "weights": {"dir": str(weights_dir), "weight": "area"},
+                "roots": ROOTS,
                 "tree": {
                     "root": str(nc_tree),
                     "levels": list(_LEVELS),
@@ -2009,6 +2014,7 @@ class TestPassthrough:
 
     def _cfg_dict(self, tree: Path, out: Path, *, windows=None) -> dict:
         return {
+            "roots": ROOTS,
             "tree": {
                 "root": str(tree),
                 "levels": list(_LEVELS),

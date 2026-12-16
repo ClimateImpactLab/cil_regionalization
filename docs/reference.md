@@ -1473,6 +1473,10 @@ passthrough, with statistics per source region and no spatial
 aggregation. A config that needs an extra the environment lacks is
 refused before the tree is walked, by the dry run as well.
 
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
+
 ### `[weights]`
 
 Can be left out.
@@ -1943,6 +1947,10 @@ writes its statistics and their manifest and nothing else, and the
 manifest records each input by the hash of its leaves manifest, with
 its sign and its kind. `combine` is the same arithmetic on frames.
 
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
+
 ### `[combine]`
 
 Required.
@@ -2229,6 +2237,10 @@ limitation and not a rule. A regroup writes its statistics and their
 manifest and nothing else, and the manifest records the run by the
 hash of its leaves manifest.
 
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
+
 ### `[regroup]`
 
 Required.
@@ -2500,6 +2512,10 @@ cell, so a step has to multiply, or divide by a constant, at
 every source and year the run takes, since a cell with no factor
 has no value. A source the tables cannot value is named in
 ``[[sources.left_out]]`` with its reason.
+
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
 
 ### `[delta]`
 
@@ -2792,6 +2808,10 @@ nothing. It reads the leaves the two runs wrote and is refused
 where the runs differ in their levels, their models and scenarios,
 their windows, their kind of value or their weights table, or where
 a model's two leaves keep other targets.
+
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
 
 ### `[total]`
 

@@ -143,6 +143,7 @@ from cil_regionalization.manifest import (
     file_record,
 )
 from cil_regionalization.model_weights import ModelWeights, read_model_weights
+from cil_regionalization.roots import check_paths, check_roots, declare_config_root
 from cil_regionalization.model_weights import _listed as _quoted_list
 from cil_regionalization.reduce import (
     LeafRequest,
@@ -921,6 +922,31 @@ class MonteCarloPipelineConfig(_Strict):
     reduce: ReduceConfig = Field(default_factory=ReduceConfig)
     join: list[JoinConfig] = Field(default_factory=list)
     step: list[StepConfig] = Field(default_factory=list)
+    # where this machine keeps what the run reads, each a name and an
+    # absolute path, and in no identity
+    roots: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _paths_under_roots(self) -> "MonteCarloPipelineConfig":
+        check_roots(self.roots)
+        check_paths(self.roots, self.read_paths())
+        return self
+
+    def read_paths(self) -> dict[str, Optional[str]]:
+        """Every path the run reads, by the setting that names it. Each
+        rooted one has to lie under a declared root."""
+        warming = self.stats.warming_levels
+        return {
+            **({"weights.dir": self.weights.dir} if self.weights is not None else {}),
+            "tree.root": self.tree.root,
+            "stats.model_weights": self.stats.model_weights,
+            **(
+                {"stats.warming_levels.gmst": warming.gmst}
+                if warming is not None
+                else {}
+            ),
+            **{f"the path of join {j.name!r}": j.path for j in self.join},
+        }
 
     @model_validator(mode="after")
     def _store_matches_format(self) -> "MonteCarloPipelineConfig":
@@ -1228,8 +1254,10 @@ def load_pipeline_config(path: str | Path) -> MonteCarloPipelineConfig:
         raise FileNotFoundError(f"pipeline config not found: {p}")
     data = _read_toml(p)
 
+    relative: list[str] = []
+
     def _resolve(value: str) -> str:
-        return _resolved(value, p.parent)
+        return _resolved(value, p.parent, relative)
 
     for *sections, key in (
         ("weights", "dir"),
@@ -1242,10 +1270,16 @@ def load_pipeline_config(path: str | Path) -> MonteCarloPipelineConfig:
         for section in sections:
             block = block.get(section) if isinstance(block, dict) else None
         if isinstance(block, dict) and isinstance(block.get(key), str):
-            block[key] = _resolve(block[key])
+            # where a run writes needs no root, so it is not under config's
+            block[key] = (
+                _resolved(block[key], p.parent)
+                if (sections, key) == (["output"], "dir")
+                else _resolve(block[key])
+            )
     for entry in data.get("join") or []:
         if isinstance(entry, dict) and isinstance(entry.get("path"), str):
             entry["path"] = _resolve(entry["path"])
+    declare_config_root(data, p.parent, relative)
     return MonteCarloPipelineConfig.model_validate(data)
 
 
@@ -1256,10 +1290,16 @@ def _read_toml(path: Path) -> dict:
         return tomllib.load(f)
 
 
-def _resolved(value: str, base: Path) -> str:
+def _resolved(value: str, base: Path, relative: Optional[list] = None) -> str:
+    """``value`` as a path from the root of the disk, taken from ``base``
+    where it is relative. A path that was relative is added to
+    ``relative``."""
     if "://" in value or value.startswith("/"):
         return value
-    return str((base / value).resolve())
+    resolved = str((base / value).resolve())
+    if relative is not None:
+        relative.append(resolved)
+    return resolved
 
 
 def load_model_weight_names(path: str | Path) -> dict[str, str]:

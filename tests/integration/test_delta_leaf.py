@@ -50,6 +50,7 @@ from tests.integration.test_delta_plan import (
     write_central,
     write_gradient,
 )
+from tests import ROOTS
 
 netCDF4 = pytest.importorskip("netCDF4")
 
@@ -185,6 +186,7 @@ class TestALeaf:
         draws = MonteCarloPipelineConfig.model_validate(
             {
                 "weights": raw["weights"],
+                "roots": ROOTS,
                 "tree": {
                     "root": raw["tree"]["central"]["root"],
                     "levels": list(levels),

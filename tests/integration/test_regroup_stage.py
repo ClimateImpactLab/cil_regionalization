@@ -40,6 +40,7 @@ from cil_regionalization.regroup import regroup, target_basis
 from cil_regionalization.stats import pooled_statistics
 from cil_regionalization.weights import from_config_list
 from tests.integration.weights_tables import write_table
+from tests import ROOTS
 
 SOURCE_VERSION = "units-v1"
 LEVELS = {"kumquat": ["k0", "k1"], "zeppelin": ["z0", "z1", "z2"]}
@@ -142,6 +143,7 @@ def _tree(root: Path, gdp=None, drop=(), with_gdp=True) -> Path:
 def _run_cfg(weights: Path, tree: Path, out: Path, kind: str) -> dict:
     return {
         "weights": {"dir": str(weights), "weight": "area"},
+        "roots": ROOTS,
         "tree": {
             "root": str(tree),
             "levels": list(LEVELS),
@@ -215,6 +217,7 @@ def _without_basis(setup, isos: list[str]) -> None:
 
 def _regroup_cfg(leaves_dir: Path, out: Path, **extra) -> dict:
     cfg = {
+        "roots": ROOTS,
         "regroup": {
             "leaves_manifest": str(
                 leaves_dir / "leaves" / "statistics.leaves.manifest.json"
@@ -661,3 +664,14 @@ class TestPlannedBeforeTheLeaves:
             "reduce: the dry run does not refuse on it. Under "
             "stats.time_reduction = 'per_year'"
         )
+
+
+def test_a_leaves_manifest_under_no_declared_root_is_refused(tmp_path):
+    raw = _regroup_cfg(Path("/data/run"), tmp_path / "out")
+    raw.pop("roots")
+    with pytest.raises(
+        ValueError,
+        match=r"regroup.leaves_manifest is /data/run/leaves/statistics.leaves.manifest.json, "
+        r"which is under no root",
+    ):
+        RegroupPipelineConfig.model_validate(raw)

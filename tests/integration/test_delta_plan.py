@@ -20,6 +20,7 @@ from cil_regionalization.pipelines import delta
 from cil_regionalization.pipelines.montecarlo import main as pipeline_main
 from cil_regionalization.schema import SourceUnits
 from tests.integration import test_montecarlo_pipeline as pipeline_tests
+from tests import ROOTS
 
 netCDF4 = pytest.importorskip("netCDF4")
 
@@ -153,6 +154,7 @@ def build(root: Path) -> dict:
             "stored_variance_col": "rebased",
             "gradient_units_stated": False,
         },
+        "roots": ROOTS,
         "tree": {
             "levels": list(LEVELS),
             "expect": copy.deepcopy(LEVELS),
@@ -1031,3 +1033,10 @@ class TestTheCommandLine:
         assert cfg.tree.gradient.root == str((tmp_path / "gradient").resolve())
         assert cfg.weights.dir == str((tmp_path / "weights_out").resolve())
         assert cfg.join[0].path == str((tmp_path / "pop.parquet").resolve())
+
+
+def test_what_a_delta_run_reads_under_no_declared_root_is_refused(tmp_path):
+    raw = build(tmp_path)
+    raw.pop("roots")
+    with pytest.raises(ValueError, match=r"weights.dir is \S+, which is under no root"):
+        delta.DeltaPipelineConfig.model_validate(raw)

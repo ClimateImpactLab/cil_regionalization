@@ -32,6 +32,7 @@ from cil_regionalization.manifest import (
     file_record,
 )
 from cil_regionalization.model_weights import read_model_weights
+from cil_regionalization.roots import check_paths, check_roots, declare_config_root
 from cil_regionalization.pipelines.combine import (
     _LEAVES_KEYS,
     _footer,
@@ -126,6 +127,24 @@ class RegroupPipelineConfig(_Strict):
     output: PipelineOutputConfig
     reduce: ReduceConfig = Field(default_factory=ReduceConfig)
     run: RunConfig = Field(default_factory=RunConfig)
+    # where this machine keeps what the run reads, each a name and an
+    # absolute path, and in no identity
+    roots: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _paths_under_roots(self) -> "RegroupPipelineConfig":
+        check_roots(self.roots)
+        check_paths(self.roots, self.read_paths())
+        return self
+
+    def read_paths(self) -> dict[str, Optional[str]]:
+        """Every path the run reads, by the setting that names it. Each
+        rooted one has to lie under a declared root."""
+        return {
+            "regroup.leaves_manifest": self.regroup.leaves_manifest,
+            **({"weights.dir": self.weights.dir} if self.weights is not None else {}),
+            "stats.model_weights": self.stats.model_weights,
+        }
 
     @model_validator(mode="before")
     @classmethod
@@ -163,6 +182,7 @@ def load_regroup_config(path: str | Path) -> RegroupPipelineConfig:
     if not p.exists():
         raise FileNotFoundError(f"regroup config not found: {p}")
     data = _read_toml(p)
+    relative: list[str] = []
     for section, key in (
         ("output", "dir"),
         ("stats", "model_weights"),
@@ -171,7 +191,10 @@ def load_regroup_config(path: str | Path) -> RegroupPipelineConfig:
     ):
         block = data.get(section)
         if isinstance(block, dict) and isinstance(block.get(key), str):
-            block[key] = _resolved(block[key], p.parent)
+            block[key] = _resolved(
+                block[key], p.parent, None if section == "output" else relative
+            )
+    declare_config_root(data, p.parent, relative)
     return RegroupPipelineConfig.model_validate(data)
 
 

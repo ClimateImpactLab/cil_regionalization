@@ -33,6 +33,7 @@ from tests.integration.test_montecarlo_pipeline import (
     _weights_artifact,
 )
 from tests.integration.weights_tables import write_table
+from tests import ROOTS
 
 YEARS = [2050, 2051, 2080, 2081]
 
@@ -109,6 +110,7 @@ def _plain(tmp: Path, name: str, weights, *, stats=None, levels=_LEVELS, **tree)
 def _combine_raw(tmp: Path, inputs, op="sum", stats=None, **combine) -> dict:
     stats_of = _raw(Path("w"), Path("t"), tmp / "x", stats=stats)["stats"]
     return {
+        "roots": ROOTS,
         "combine": {
             "op": op,
             "input": [{"name": n, "leaves_manifest": str(p)} for n, p in inputs],
@@ -580,3 +582,13 @@ def test_the_cli_runs_a_combine_config(weights_dir, tmp_path, capsys):
     assert not (tmp_path / "combined").exists()
     assert cli_main(["pipeline", str(config)]) == 0
     assert (tmp_path / "combined" / "combined.parquet").exists()
+
+
+def test_an_input_under_no_declared_root_is_refused(tmp_path):
+    raw = _combine_raw(tmp_path, [("a", "/data/a.json"), ("b", "/data/b.json")])
+    raw.pop("roots")
+    with pytest.raises(
+        ValueError,
+        match=r"the leaves_manifest of input 'a' is /data/a.json, which is under no root",
+    ):
+        CombinePipelineConfig.model_validate(raw)
