@@ -40,7 +40,7 @@ from cil_regionalization.regroup import regroup, target_basis
 from cil_regionalization.stats import pooled_statistics
 from cil_regionalization.weights import from_config_list
 from tests.integration.weights_tables import write_table
-from tests import ROOTS
+from tests import ROOTS, absolute, under_disk
 
 SOURCE_VERSION = "units-v1"
 LEVELS = {"kumquat": ["k0", "k1"], "zeppelin": ["z0", "z1", "z2"]}
@@ -320,8 +320,7 @@ class TestAgainstACountryRun:
             (states / "leaves" / "statistics.leaves.manifest.json").read_text()
         )
         stats = Path(result.paths["statistics"])
-        # its paths are not written under roots, so it keeps the version before
-        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION - 1
+        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION == 3
         assert manifest["statistics"] == {
             "file": stats.name,
             "size": stats.stat().st_size,
@@ -331,6 +330,18 @@ class TestAgainstACountryRun:
         identity = manifest["statistics_identity"]
         assert identity["regroup_digest"] == manifest["regroup"]["digest"]
         assert manifest["statistics_digest"] == canonical_digest(identity)
+
+    def test_the_manifest_names_its_roots_and_no_path_from_the_root(self, setup):
+        """Went red with the leaves manifest named from the root of the
+        disk."""
+        states, _ = _aggregate(setup, "extensive")
+        result = _regroup(_regroup_cfg(states, setup["root"] / "regrouped"))
+        manifest = json.loads(Path(result.paths["manifest"]).read_text())
+        assert absolute(manifest) == []
+        assert manifest["roots"] == ROOTS
+        assert manifest["regroup"]["leaves_manifest"] == under_disk(
+            states / "leaves" / "statistics.leaves.manifest.json"
+        )
 
     def test_without_a_basis_a_share_is_the_smallest_of_its_states(self, setup):
         states, _ = _aggregate(setup, "ratio")

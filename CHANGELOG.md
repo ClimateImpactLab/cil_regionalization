@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A combined and a regrouped run's manifests name their roots under `roots`, and each leaves manifest and table of model weights they read by a root's name and the part below it.
+  From version 3 a reader of an input's `leaves_manifest`, of `regroup.leaves_manifest` or of `model_weights` finds the new form.
 - A statistics manifest lists its leaves in the plan's order, where it listed them in the order they finished.
 - A reduce's notes name a path by its root's name and the part below it, and weights or a tree at the same place under another root's name are not noted.
 - The leaf writer refuses a footer given a path from the root of the disk, since a footer has no table of roots.

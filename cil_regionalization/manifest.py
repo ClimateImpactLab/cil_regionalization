@@ -44,7 +44,9 @@ from cil_regionalization.schema import OutputSchema
 # 3: under "roots", the roots the document names, with every path the run
 # read as a root's name and the part below it, the leaves manifest by its
 # path from the document's own folder, and the leaves in the plan's order.
-# A reduce copies no path from the leaves manifest it names.
+# A reduce copies no path from the leaves manifest it names. A combined
+# and a regrouped run read their leaves manifests, so they name each by
+# a root and the part below it.
 STATISTICS_MANIFEST_VERSION = 3
 # The weights manifest.
 # 1: a gs:// write records each file's sha256 under "outputs", as a local

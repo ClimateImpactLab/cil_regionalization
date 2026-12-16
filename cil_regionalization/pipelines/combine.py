@@ -772,8 +772,7 @@ def run_combine(
         {"combine_digest": record["digest"]}, cfg.stats, model_weights, None
     )
     manifest = {
-        # until its paths are written under roots
-        "manifest_version": STATISTICS_MANIFEST_VERSION - 1,
+        "manifest_version": STATISTICS_MANIFEST_VERSION,
         "stage": "combine",
         "statistics": file_record(stats_path, out),
         "combine": record,
@@ -807,7 +806,7 @@ def run_combine(
         ),
         "package_versions": collect_package_versions(),
     }
-    leaf_format.write_json(manifest_path, manifest)
+    leaf_format.write_document(manifest_path, manifest, cfg.roots)
     return PipelineResult(
         stats=stats,
         leaf_reports=[{"leaf": list(m)} for m in planned["members"]],

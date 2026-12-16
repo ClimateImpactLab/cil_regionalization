@@ -13,14 +13,22 @@ import pyarrow.parquet as pq
 import pytest
 
 from cil_regionalization import leaves as leaf_format
-from cil_regionalization.manifest import compare_manifests
+from cil_regionalization.manifest import STATISTICS_MANIFEST_VERSION, compare_manifests
 from cil_regionalization.pipelines import montecarlo
 from cil_regionalization.pipelines.montecarlo import (
     MonteCarloPipelineConfig,
     run_pipeline,
 )
 from tests import absolute, from_the_disk
-from tests.integration.test_combine import _artifact, _tree
+from tests.integration.test_combine import (
+    _artifact,
+    _combine,
+    _combine_raw,
+    _manifest,
+    _model_weights,
+    _tree,
+)
+from tests.integration.test_combine import _leaves as _aggregated
 from tests.integration.test_montecarlo_pipeline import (
     _LEVELS,
     _last_first_waves,
@@ -231,3 +239,34 @@ class TestTheOrderOfTheLeaves:
         run_pipeline(_cfg(tmp_path / "one", below, n_workers=2))
         statistics = _statistics(tmp_path / "one")
         assert [entry["leaf"] for entry in statistics["leaf_runs"]] == PLAN_ORDER
+
+
+class TestACombination:
+    def test_its_document_names_the_roots_of_its_inputs(self, tmp_path):
+        """Two inputs under two roots and a table of model weights under
+        a third. Went red with each named from the root of the disk."""
+        weights = _artifact(tmp_path / "w", ["T1", "T2"])
+        a = _aggregated(tmp_path / "first", "a", weights)
+        b = _aggregated(tmp_path / "second", "b", weights, scale=3.0, offset=5.0)
+        (tmp_path / "third").mkdir()
+        raw = _combine_raw(
+            tmp_path,
+            [("a", a), ("b", b)],
+            op="difference",
+            stats=_model_weights(tmp_path / "third"),
+        )
+        raw["roots"] = {
+            name: str(tmp_path / name) for name in ("first", "second", "third")
+        }
+        _combine(raw)
+        manifest = _manifest(tmp_path)
+        assert absolute(manifest) == []
+        assert manifest["roots"] == raw["roots"]
+        assert [i["leaves_manifest"] for i in manifest["combine"]["inputs"]] == [
+            {"root": "first", "path": "a/leaves/a.leaves.manifest.json"},
+            {"root": "second", "path": "b/leaves/b.leaves.manifest.json"},
+        ]
+        weights_table = {"root": "third", "path": "model_weights.tsv"}
+        assert manifest["model_weights"] == weights_table
+        assert manifest["model_weights_record"]["path"] == weights_table
+        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION == 3
