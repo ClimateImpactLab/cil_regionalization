@@ -57,7 +57,7 @@ def test_two_runs_differ_only_in_what_they_measured(weights_dir, tmp_path, monke
     # One config, so one stem on both sides. The manifest names its
     # statistics file, and each side's is read before the other's run
     # writes over it.
-    written: dict[str, list[dict]] = {"reduce": [], "all": []}
+    written: dict[str, list[dict]] = {"reduce": [], "all": [], "all with leaves": []}
     for side, gb in (("a", 1.0), ("b", 2.0)):
         _reading(monkeypatch, gb)
         red = json.loads(json.dumps(raw))
@@ -72,6 +72,14 @@ def test_two_runs_differ_only_in_what_they_measured(weights_dir, tmp_path, monke
         run_pipeline(MonteCarloPipelineConfig.model_validate(whole))
         written["all"].append(
             json.loads((tmp_path / "out" / "all.manifest.json").read_text())
+        )
+        # a run that writes its leaves names their manifest, whose bytes
+        # hold the readings
+        kept = json.loads(json.dumps(raw))
+        kept["output"].update(dir=str(tmp_path / "kept"), stem="all")
+        run_pipeline(MonteCarloPipelineConfig.model_validate(kept))
+        written["all with leaves"].append(
+            json.loads((tmp_path / "kept" / "all.manifest.json").read_text())
         )
 
     for stage, (a, b) in written.items():
@@ -175,6 +183,15 @@ def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
             whole = json.loads(json.dumps(raw))
             whole["output"].update(stem="all", write_leaves=False)
             run_pipeline(_config(whole, link))
+            # a run that writes its leaves names their manifest by the
+            # hash of its file, whose bytes hold the machine's fields
+            kept = json.loads(json.dumps(raw))
+            kept["output"].update(dir=str(tmp_path / "kept"), stem="all")
+            run_pipeline(_config(kept, link))
+            written.setdefault("whole run with leaves", []).append(
+                json.loads((tmp_path / "kept" / "all.manifest.json").read_text())
+            )
+            (tmp_path / "kept").rename(tmp_path / f"kept_{side}")
             # built twice at one path, so the two configs hash alike
             build = tmp_path / "weights"
             build.mkdir()

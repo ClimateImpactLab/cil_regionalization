@@ -599,9 +599,12 @@ class TestTheManifest:
         assert said["statistics"] == delta.file_record(
             result.stats_path, tmp_path / "out"
         )
-        assert said["leaves_manifest"] == delta.file_record(
-            leaves_manifest(tmp_path), tmp_path / "out"
-        )
+        assert said["leaves_manifest"] == {
+            **delta.file_record(leaves_manifest(tmp_path), tmp_path / "out"),
+            "content_sha256": delta.leaf_format.content_sha256(
+                json.loads(leaves_manifest(tmp_path).read_text())
+            ),
+        }
         assert said["mixed"] == {"level": "gcm", "members": ["m1", "m2", "m3"]}
         assert said["groups"] == [
             {"rcp": "rcp85", "iam": "low", "ssp": "SSP3", "n_models": 3, "rows": 6}

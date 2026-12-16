@@ -2450,7 +2450,11 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
         "format": STATISTICS_FORMAT,
         "complete": True,
         "statistics": file_record(stats_path, out),
-        "leaves_manifest": file_record(run.manifest_path, out),
+        # its file, and beside that the hash of what it says
+        "leaves_manifest": {
+            **file_record(run.manifest_path, out),
+            "content_sha256": leaf_format.content_sha256(run.said),
+        },
         "mixed": {"level": level, "members": list(members)},
         "groups": groups,
         "model_weights": _weights_record(cfg.stats, weights, members, by_member),
@@ -2661,6 +2665,7 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
             {
                 "leaves_manifest": str(run.manifest_path),
                 "sha256": leaf_format.file_sha256(run.manifest_path),
+                "content_sha256": leaf_format.content_sha256(run.said),
                 # what each tree was read as. Where it was is the run's
                 # leaves manifest's to say, under its own roots.
                 "trees": {

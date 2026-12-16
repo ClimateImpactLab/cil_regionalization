@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `compare_manifests` leaves out the hash and the size of a document's file where the hash of what the document says stands beside them, and across machines the `leaves_manifest_sha256` of a statistics manifest.
+- A combined and a regrouped run's identity is made of the hash of what each leaves manifest says, where it was made of the hash of the file, which moved with the number of processes the leaves were aggregated with.
+  `combine.digest`, `regroup.digest` and the `statistics_digest` of such a run differ from those written before over the same leaves.
+- A document that names another records the hash of what it says beside the hash of its file, as `leaves_manifest_content_sha256` in a statistics manifest and in each input of a combined or regrouped run, and as `content_sha256` in a delta run's and a total's record of a leaves manifest, and `leaves.content_sha256` gives it.
 - A document's `roots` is a machine field, so `compare_manifests` leaves it out across machines and shows both sides, and `judged` gives what it judges of one manifest.
 - `compare_manifests` leaves out the seconds each leaf of a delta run took, under `seconds`.
 - A delta run's leaves manifest and statistics and a total's statistics name their roots under `roots`, and every file the run read by a root's name and the part below it, in format 2, and a reduce and a total still read leaves by a manifest of format 1.

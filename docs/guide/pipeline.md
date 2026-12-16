@@ -97,3 +97,12 @@ the data is read, the levels and the policies. `statistics_digest` adds
 the statistics settings and the leaves pooled. Two statistics files
 with the same `statistics_digest` were made the same way. Each manifest
 says which version of its layout it is, under `manifest_version`.
+
+A manifest that names another document records two hashes of it, as a
+statistics manifest does of its leaves manifest.
+`leaves_manifest_sha256` is of the file, and says whether a file at
+hand is the one the run read. `leaves_manifest_content_sha256` is of
+what the file says, without its roots, the fields that describe a
+machine and what its run measured. Two machines that wrote the same
+leaves give the second the same value and the first two values. A
+combined and a regrouped run are told apart by the second.

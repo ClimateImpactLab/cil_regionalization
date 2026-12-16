@@ -26,6 +26,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from cil_regionalization.manifest import judged
 from cil_regionalization.roots import UnderNoRoot, under_roots, with_roots
 from cil_regionalization.apply import DENOMINATOR_COLUMN, NUMERATOR_COLUMN, SHARE_COLUMN
 
@@ -70,6 +71,14 @@ def canonical_digest(document) -> str:
     spaces."""
     text = json.dumps(document, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def content_sha256(document) -> str:
+    """SHA256 of what ``document`` says: `canonical_digest` of what
+    `judged` gives of it across machines. Two documents the comparison
+    finds equal across machines have the same one, unless a number is
+    written two ways in them, as 1 and 1.0 are."""
+    return canonical_digest(judged(document, across_machines=True))
 
 
 def file_sha256(path: str | Path) -> str:

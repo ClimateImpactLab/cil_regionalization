@@ -640,15 +640,19 @@ def _basis(runs: list[_Run]):
 
 def _record(cfg: CombinePipelineConfig, planned: dict) -> dict:
     """The manifest's record of the combination. Its digest is of the
-    operation, the member rule and each input's sign and leaves manifest
-    hash, in order."""
+    operation, the member rule and each input's sign and the hash of
+    what its leaves manifest says, in order. The hash of that manifest's
+    file is recorded and is no part of it, since the file also holds how
+    many processes aggregated the leaves."""
     runs = planned["runs"]
+    said = [leaf_format.content_sha256(run.document) for run in runs]
     inputs = [
         {
             "name": run.name,
             "sign": run.sign,
             "leaves_manifest": str(run.path),
             "leaves_manifest_sha256": run.sha256,
+            "leaves_manifest_content_sha256": said[i],
             "aggregation_digest": run.document["aggregation_digest"],
             "aggregation": run.document["aggregation"],
             "kind": run.kind,
@@ -666,7 +670,7 @@ def _record(cfg: CombinePipelineConfig, planned: dict) -> dict:
     identity = {
         "op": cfg.combine.op,
         "members": cfg.combine.members,
-        "inputs": [[run.sign, run.sha256] for run in runs],
+        "inputs": [[run.sign, content] for run, content in zip(runs, said)],
     }
     return {
         "op": cfg.combine.op,

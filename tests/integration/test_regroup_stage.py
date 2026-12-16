@@ -343,6 +343,29 @@ class TestAgainstACountryRun:
             states / "leaves" / "statistics.leaves.manifest.json"
         )
 
+    def test_its_identity_is_of_what_the_leaves_manifest_says(self, setup):
+        """Went red with the identity made of the hash of the leaves
+        manifest's file, which holds what its run measured."""
+        from cil_regionalization.leaves import canonical_digest, content_sha256
+
+        states, _ = _aggregate(setup, "extensive")
+        result = _regroup(_regroup_cfg(states, setup["root"] / "regrouped"))
+        record = json.loads(Path(result.paths["manifest"]).read_text())["regroup"]
+        path = states / "leaves" / "statistics.leaves.manifest.json"
+        assert (
+            record["leaves_manifest_sha256"]
+            == hashlib.sha256(path.read_bytes()).hexdigest()
+        )
+        said = content_sha256(json.loads(path.read_text()))
+        assert record["leaves_manifest_content_sha256"] == said
+        assert record["digest"] == canonical_digest(
+            {
+                "by": ["iso"],
+                "leaves_manifest_content_sha256": said,
+                "weights_sha256": record["weights_sha256"],
+            }
+        )
+
     def test_without_a_basis_a_share_is_the_smallest_of_its_states(self, setup):
         states, _ = _aggregate(setup, "ratio")
         got = _regroup(_regroup_cfg(states, setup["root"] / "regrouped")).stats

@@ -1762,8 +1762,9 @@ A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It
 holds no share, since a share is taken over the years of a window,
 and only the statistics know the windows. Where a leaves manifest
-is written, the statistics manifest names it by path and hash and
-keeps of each leaf only what its own run knows, the rows its window
+is written, the statistics manifest names it by its path, the hash
+of its file and the hash of what it says, and keeps of each leaf
+only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
 under ``leaves``. A run that subtracts NetCDF files lists in
@@ -2141,8 +2142,9 @@ A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It
 holds no share, since a share is taken over the years of a window,
 and only the statistics know the windows. Where a leaves manifest
-is written, the statistics manifest names it by path and hash and
-keeps of each leaf only what its own run knows, the rows its window
+is written, the statistics manifest names it by its path, the hash
+of its file and the hash of what it says, and keeps of each leaf
+only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
 under ``leaves``. A run that subtracts NetCDF files lists in
@@ -2432,8 +2434,9 @@ A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It
 holds no share, since a share is taken over the years of a window,
 and only the statistics know the windows. Where a leaves manifest
-is written, the statistics manifest names it by path and hash and
-keeps of each leaf only what its own run knows, the rows its window
+is written, the statistics manifest names it by its path, the hash
+of its file and the hash of what it says, and keeps of each leaf
+only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
 under ``leaves``. A run that subtracts NetCDF files lists in

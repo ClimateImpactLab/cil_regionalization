@@ -888,8 +888,9 @@ class PipelineOutputConfig(_Strict):
     ``n_without_basis``, those with no basis in any of its years. It
     holds no share, since a share is taken over the years of a window,
     and only the statistics know the windows. Where a leaves manifest
-    is written, the statistics manifest names it by path and hash and
-    keeps of each leaf only what its own run knows, the rows its window
+    is written, the statistics manifest names it by its path, the hash
+    of its file and the hash of what it says, and keeps of each leaf
+    only what its own run knows, the rows its window
     means came to and the peak memory of its worker, under
     ``leaf_runs``. A run that writes no leaves keeps each leaf's record
     under ``leaves``. A run that subtracts NetCDF files lists in
@@ -2053,9 +2054,7 @@ def run_pipeline(
                 }
                 for o in in_plan
             ],
-            "leaves_manifest_sha256": leaf_format.file_sha256(
-                plan.leaves_manifest_path
-            ),
+            **_two_hashes(plan.leaves_manifest_path),
         }
     else:
         for o in outcomes:
@@ -2153,6 +2152,20 @@ def run_pipeline(
             ),
         },
     )
+
+
+def _two_hashes(path: Optional[Path]) -> dict:
+    """How a statistics manifest names the leaves manifest at ``path``
+    beside where it is: the SHA256 of its file, and the
+    `content_sha256` of what it says, from one read. Both are None for
+    no leaves manifest."""
+    if path is None:
+        return {"leaves_manifest_sha256": None, "leaves_manifest_content_sha256": None}
+    raw = Path(path).read_bytes()
+    return {
+        "leaves_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "leaves_manifest_content_sha256": leaf_format.content_sha256(json.loads(raw)),
+    }
 
 
 def _from_folder(path: Optional[Path], folder: Path) -> Optional[str]:
@@ -3085,9 +3098,7 @@ def _refused_run(
                 "n_leaves": len(plan.leaves),
                 "stage": stage,
                 "leaves_manifest": _from_folder(holder, plan.manifest_path.parent),
-                "leaves_manifest_sha256": (
-                    leaf_format.file_sha256(holder) if holder is not None else None
-                ),
+                **_two_hashes(holder),
                 **({"leaves": entries} if holder is None else {}),
                 "weight": cfg.weights.weight,
                 "kind": cfg.data.kind,
@@ -4023,6 +4034,7 @@ def _run_reduce(
         "statistics_digest": leaf_format.canonical_digest(made),
         "leaves_manifest": _from_folder(plan.leaves_manifest_path, out_root),
         "leaves_manifest_sha256": document_sha256,
+        "leaves_manifest_content_sha256": leaf_format.content_sha256(document),
         "leaves_left_out": [
             entry["leaf"]
             for entry in document["leaves"]

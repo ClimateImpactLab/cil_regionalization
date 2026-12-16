@@ -7,6 +7,7 @@ import json
 import shutil
 from pathlib import Path
 
+from cil_regionalization import leaves as leaf_format
 from cil_regionalization.manifest import compare_manifests
 from cil_regionalization.pipelines import delta
 from tests import absolute, from_the_disk
@@ -93,13 +94,29 @@ class TestARun:
             assert documents["one"].pop("roots") == {"data": str(one)}
             assert documents["two"].pop("roots") == {"data": str(two)}
         assert compare_manifests(leaves["one"], leaves["two"]).differences == ()
-        # the statistics name the leaves manifest by the size and the hash
-        # of its file, whose bytes hold the root's value and the seconds
-        differ = set(
-            compare_manifests(statistics["one"], statistics["two"]).differences
+        assert compare_manifests(statistics["one"], statistics["two"]).differences == ()
+
+    def test_its_statistics_name_the_leaves_manifest_by_what_it_says(self, tmp_path):
+        """Beside the size and the hash of its file, whose bytes hold
+        the root's value and the seconds each leaf took. Went red with
+        the file's alone, which set two runs' statistics apart."""
+        one, two = tmp_path / "one", tmp_path / "two"
+        raw = _under(one)
+        shutil.copytree(one, two)
+        delta.run_delta(config(raw), stage="all")
+        delta.run_delta(
+            config(json.loads(json.dumps(raw).replace(str(one), str(two)))),
+            stage="all",
         )
-        assert "leaves_manifest.sha256" in differ
-        assert differ <= {"leaves_manifest.sha256", "leaves_manifest.size"}
+        first, second = _statistics(one), _statistics(two)
+        record = first["leaves_manifest"]
+        assert record == {
+            **delta.file_record(_leaves_path(one), one / "out"),
+            "content_sha256": leaf_format.content_sha256(_leaves(one)),
+        }
+        assert record["content_sha256"] == second["leaves_manifest"]["content_sha256"]
+        assert record["sha256"] != second["leaves_manifest"]["sha256"]
+        assert compare_manifests(first, second, across_machines=True).equal
 
     def test_the_seconds_a_leaf_took_are_not_compared(self):
         """Went red with the name off the list of what a run measures."""
@@ -165,6 +182,12 @@ class TestATotal:
             "path": "one/models.tsv",
         }
         assert document["format"] == 2
+        for run, name in zip(document["runs"], ("one", "other")):
+            path = tmp_path / name / "out" / "leaves" / "delta.leaves.manifest.json"
+            assert run["sha256"] == leaf_format.file_sha256(path)
+            assert run["content_sha256"] == leaf_format.content_sha256(
+                json.loads(path.read_text())
+            )
 
     def test_runs_of_format_1_are_still_summed(self, tmp_path):
         """Went red with them refused for their format."""

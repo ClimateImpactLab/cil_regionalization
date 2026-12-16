@@ -499,18 +499,21 @@ def _coverage(planned: dict, zero: list) -> tuple[dict, list[dict]]:
 
 def _record(cfg: RegroupPipelineConfig, planned: dict) -> dict:
     """The manifest's record of the regroup. Its ``digest`` is a hash of
-    the id fields of a group, the run's leaves manifest hash and the
-    hash of the weights the shares took their basis from."""
+    the id fields of a group, the hash of what the run's leaves manifest
+    says and the hash of the weights the shares took their basis from.
+    The hash of that manifest's file is recorded and is not in it."""
     document = planned["document"]
+    said = leaf_format.content_sha256(document)
     identity = {
         "by": planned["by"],
-        "leaves_manifest_sha256": planned["sha256"],
+        "leaves_manifest_content_sha256": said,
         "weights_sha256": planned["weights_sha256"],
     }
     return {
         "by": planned["by"],
         "leaves_manifest": str(planned["path"]),
         "leaves_manifest_sha256": planned["sha256"],
+        "leaves_manifest_content_sha256": said,
         "aggregation_digest": document["aggregation_digest"],
         "aggregation": document["aggregation"],
         "kind": planned["kind"],

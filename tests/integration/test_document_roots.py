@@ -92,10 +92,32 @@ class TestTwoFolders:
             assert documents["two"].pop("roots") == {"data": str(tmp_path / "two")}
         assert compare_manifests(leaves["one"], leaves["two"]).differences == ()
         # the statistics manifest names the leaves manifest by the hash of
-        # its file, whose bytes hold the root's value
+        # its file too, whose bytes hold the root's value
         assert compare_manifests(statistics["one"], statistics["two"]).differences == (
             "leaves_manifest_sha256",
         )
+
+    def test_each_names_its_leaves_manifest_by_the_same_hash(self, tmp_path):
+        """The hash of what the leaves manifest says, beside the hash
+        of its file, which holds the root's value. Went red with the
+        file's hash alone."""
+        below = _two(tmp_path)
+        for name in ("one", "two"):
+            run_pipeline(_cfg(tmp_path / name, below, n_workers=2))
+        one, two = _statistics(tmp_path / "one"), _statistics(tmp_path / "two")
+        assert one["leaves_manifest_content_sha256"] == leaf_format.content_sha256(
+            _leaves(tmp_path / "one")
+        )
+        assert (
+            one["leaves_manifest_content_sha256"]
+            == two["leaves_manifest_content_sha256"]
+        )
+        for name, statistics in (("one", one), ("two", two)):
+            assert statistics["leaves_manifest_sha256"] == _sha256(
+                tmp_path / name / "out" / statistics["leaves_manifest"]
+            )
+        assert one["leaves_manifest_sha256"] != two["leaves_manifest_sha256"]
+        assert compare_manifests(one, two, across_machines=True).equal
 
     def test_across_machines_they_are_equal_with_their_roots_in(self, tmp_path):
         """Went red with the table of roots judged across machines."""
@@ -163,6 +185,9 @@ class TestNothingBelowIsAbsolute:
         assert absolute(statistics) == []
         assert "paths" not in statistics
         assert statistics["leaves_manifest"] == "leaves/run.leaves.manifest.json"
+        assert statistics[
+            "leaves_manifest_content_sha256"
+        ] == leaf_format.content_sha256(_leaves(tmp_path / "one"))
         assert statistics["manifest_version"] == 3
 
     def test_a_reduce_reads_a_leaves_manifest_of_version_2(self, tmp_path):
@@ -281,3 +306,90 @@ class TestACombination:
         assert manifest["model_weights"] == weights_table
         assert manifest["model_weights_record"]["path"] == weights_table
         assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION == 3
+
+
+class TestWhatACombinationIsMadeOf:
+    """A combined run names each input by the hash of what its leaves
+    manifest says, and its identity is made of those."""
+
+    @staticmethod
+    def _inputs(tmp_path: Path) -> Path:
+        """One weights folder and the trees of two inputs under two
+        folders laid out the same, and where the weights are below
+        each."""
+        one = tmp_path / "one"
+        below = _artifact(one / "w", ["T1", "T2"]).relative_to(one)
+        _tree(one / "a_tree")
+        _tree(one / "b_tree", scale=3.0, offset=5.0)
+        shutil.copytree(one, tmp_path / "two")
+        return below
+
+    @staticmethod
+    def _combined(folder: Path, below: Path, workers: int) -> dict:
+        inputs = []
+        for name in ("a", "b"):
+            raw = _pipeline_cfg(
+                folder / below, folder / f"{name}_tree", folder / name, levels=_LEVELS
+            ).model_dump()
+            raw["roots"] = {"data": str(folder)}
+            raw["output"].update(write_leaves=True, stem=name)
+            raw["run"]["n_workers"] = workers
+            run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+            inputs.append(
+                (name, folder / name / "leaves" / f"{name}.leaves.manifest.json")
+            )
+        raw = _combine_raw(folder, inputs, op="difference")
+        raw["roots"] = {"data": str(folder)}
+        _combine(raw)
+        return _manifest(folder)
+
+    def test_its_identity_does_not_move_with_how_its_inputs_were_aggregated(
+        self, tmp_path
+    ):
+        """One process and then two, under two folders. The leaves
+        manifest records the processes, so the hash of its file moves
+        and the hash of what it says does not. Went red with the
+        identity made of the file's hash, which gave two combined runs
+        of the same leaves two identities."""
+        below = self._inputs(tmp_path)
+        one = self._combined(tmp_path / "one", below, workers=1)
+        two = self._combined(tmp_path / "two", below, workers=2)
+        for a, b in zip(one["combine"]["inputs"], two["combine"]["inputs"]):
+            assert a["leaves_manifest_sha256"] != b["leaves_manifest_sha256"]
+            assert (
+                a["leaves_manifest_content_sha256"]
+                == b["leaves_manifest_content_sha256"]
+            )
+        assert one["combine"]["digest"] == two["combine"]["digest"]
+        assert one["statistics_digest"] == two["statistics_digest"]
+        assert one["statistics"]["sha256"] == two["statistics"]["sha256"]
+        assert compare_manifests(one, two, across_machines=True).equal
+
+    def test_its_identity_moves_with_what_an_input_says(self, tmp_path):
+        below = self._inputs(tmp_path)
+        shutil.rmtree(tmp_path / "two" / "b_tree")
+        _tree(tmp_path / "two" / "b_tree", scale=4.0, offset=5.0)
+        one = self._combined(tmp_path / "one", below, workers=1)
+        other = self._combined(tmp_path / "two", below, workers=1)
+        assert (
+            one["combine"]["inputs"][0]["leaves_manifest_content_sha256"]
+            == other["combine"]["inputs"][0]["leaves_manifest_content_sha256"]
+        )
+        assert one["combine"]["digest"] != other["combine"]["digest"]
+        assert one["statistics_digest"] != other["statistics_digest"]
+
+    def test_its_identity_is_of_the_inputs_signs_and_what_they_say(self, tmp_path):
+        from cil_regionalization.leaves import canonical_digest
+
+        below = self._inputs(tmp_path)
+        record = self._combined(tmp_path / "one", below, workers=1)["combine"]
+        assert record["digest"] == canonical_digest(
+            {
+                "op": "difference",
+                "members": "same",
+                "inputs": [
+                    [entry["sign"], entry["leaves_manifest_content_sha256"]]
+                    for entry in record["inputs"]
+                ],
+            }
+        )

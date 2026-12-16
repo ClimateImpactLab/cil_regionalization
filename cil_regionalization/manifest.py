@@ -266,8 +266,21 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         # a document's table of roots, which says where the machine kept
         # the files the document names
         "roots",
+        # the hash of a leaves manifest's file, whose bytes hold its
+        # roots and its machine fields and nothing a run measured
+        "leaves_manifest_sha256",
     }
 )
+
+# The hash of what a document says, where one document names another by
+# a record. Beside it, "sha256" and "size" are those of the document's
+# file. A document may hold what its run measured, as the leaves
+# manifest of a delta run holds the seconds each leaf took, so those two
+# vary between two runs on one machine and are left out as a measured
+# field is. A file named by its bytes alone has no such hash beside
+# them, and its two values are judged.
+CONTENT_FIELD = "content_sha256"
+_OF_THE_FILE: frozenset[str] = frozenset({"sha256", "size"})
 
 
 @dataclass(frozen=True)
@@ -301,24 +314,28 @@ class ManifestComparison:
         return "\n".join(lines)
 
 
-def _left_out(key: Any, across_machines: bool) -> bool:
+def _left_out(key: Any, beside: Any, across_machines: bool) -> bool:
     """Whether the comparison leaves the field ``key`` out of its
-    verdict."""
-    return key in MEASURED_FIELDS or (across_machines and key in MACHINE_FIELDS)
+    verdict. ``beside`` is the fields it stands among."""
+    if key in MEASURED_FIELDS or (key in _OF_THE_FILE and CONTENT_FIELD in beside):
+        return True
+    return across_machines and key in MACHINE_FIELDS
 
 
 def judged(manifest: Any, *, across_machines: bool = False) -> Any:
     """What `compare_manifests` judges of ``manifest``: the manifest
-    without the fields `MEASURED_FIELDS` names and, across machines,
-    without those `MACHINE_FIELDS` names. Two manifests agree where
-    what is judged of each is the same."""
+    without the fields `MEASURED_FIELDS` names, without the hash and
+    the size of a document's file where the hash of what the document
+    says stands beside them, and, across machines, without the fields
+    `MACHINE_FIELDS` names. Two manifests agree where what is judged of
+    each is the same."""
 
     def walk(value: Any) -> Any:
         if isinstance(value, dict):
             return {
                 key: walk(inner)
                 for key, inner in value.items()
-                if not _left_out(key, across_machines)
+                if not _left_out(key, value, across_machines)
             }
         if isinstance(value, list):
             return [walk(inner) for inner in value]
@@ -361,9 +378,10 @@ def compare_manifests(a: Any, b: Any, *, across_machines: bool = False):
         if isinstance(x, dict) and isinstance(y, dict):
             for key in sorted(set(x) | set(y), key=str):
                 path = f"{at}.{key}" if at else str(key)
-                if _left_out(key, False):
+                beside = set(x) | set(y)
+                if _left_out(key, beside, False):
                     continue
-                if _left_out(key, True):
+                if _left_out(key, beside, True):
                     machine.append((path, x.get(key), y.get(key)))
                 elif key in x and key in y:
                     sides(x[key], y[key], path)
