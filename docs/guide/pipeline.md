@@ -49,8 +49,9 @@ cil = "/project/cil"
 ```
 
 Every rooted path the config names has to lie under one of them. A run
-that reads from two places declares two. The same config then runs on
-another machine with that table changed and nothing else.
+that reads from two places declares two. On another machine the table's
+values change and the rooted paths with them, and the documents the two
+runs write name the same roots and the same parts below.
 
 A path given relative needs no root of its own. It is read from the
 config file's folder, and the root `config` is the folder that holds
