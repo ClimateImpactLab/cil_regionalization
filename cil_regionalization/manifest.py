@@ -245,6 +245,7 @@ MEASURED_FIELDS: frozenset[str] = frozenset(
         "unavailable",
         "judged",
         "timing_seconds",
+        "seconds",
     }
 )
 

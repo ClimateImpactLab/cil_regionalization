@@ -18,6 +18,7 @@ from scipy.special import ndtr, ndtri
 from cil_regionalization import gradients
 from cil_regionalization.pipelines import delta
 from cil_regionalization.pipelines.montecarlo import main as pipeline_main
+from tests import under_disk
 from tests.integration.test_delta_leaf import (
     SHARES,
     TARGETS,
@@ -412,7 +413,9 @@ class TestTheReduceRefuses:
         staged(raw)
         said = json.loads(leaves_manifest(tmp_path).read_text())
         leaves_manifest(tmp_path).write_text(json.dumps({**said, "kind": "leaves"}))
-        assert "is not the leaves manifest of a delta run of format 1" in refused(raw)
+        assert "is not the leaves manifest of a delta run of format 1 or 2." in refused(
+            raw
+        )
 
     @pytest.mark.parametrize(
         "rows, said",
@@ -603,7 +606,9 @@ class TestTheManifest:
         assert said["groups"] == [
             {"rcp": "rcp85", "iam": "low", "ssp": "SSP3", "n_models": 3, "rows": 6}
         ]
-        assert said["model_weights"]["path"] == raw["stats"]["model_weights"]
+        assert said["model_weights"]["path"] == under_disk(
+            raw["stats"]["model_weights"]
+        )
         assert said["model_weights"]["rows"] == {
             "m1": {"row": "m1", "weight": 0.2},
             "m2": {"row": "m2", "weight": 0.5},

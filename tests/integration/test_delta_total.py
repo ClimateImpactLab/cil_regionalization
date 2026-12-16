@@ -37,7 +37,7 @@ from tests.integration.test_delta_plan import (
     write_central,
     write_gradient,
 )
-from tests import ROOTS
+from tests import ROOTS, under_disk
 
 netCDF4 = pytest.importorskip("netCDF4")
 
@@ -280,13 +280,17 @@ class TestTheDeclaration:
         assert said["statistics"] == delta.file_record(
             result.stats_path, tmp_path / "total"
         )
-        assert [run["leaves_manifest"] for run in said["runs"]] == total["total"][
-            "runs"
+        assert [run["leaves_manifest"] for run in said["runs"]] == [
+            under_disk(run) for run in total["total"]["runs"]
         ]
         for run, path in zip(said["runs"], total["total"]["runs"]):
             theirs = json.loads(Path(path).read_text())
             assert run["sha256"] == delta.leaf_format.file_sha256(path)
-            assert run["trees"] == theirs["trees"]
+            # what each tree was read as, and not where it was
+            assert run["trees"] == {
+                name: {key: value for key, value in tree.items() if key != "root"}
+                for name, tree in theirs["trees"].items()
+            }
             assert run["versions_stated"] == theirs["versions_stated"]
         assert said["mixed"] == {"level": "gcm", "members": ["m1", "m2", "m3"]}
         assert said["groups"] == [
@@ -318,7 +322,7 @@ class TestAVarianceOfRounding:
         raised_in(monkeypatch, RAISED_IN_A_TOTAL)
         delta.run_total(total_config(total))
         said = json.loads((tmp_path / "total" / "fuels.manifest.json").read_text())
-        one, other = total["total"]["runs"]
+        one, other = (under_disk(run) for run in total["total"]["runs"])
         every = ["m1", "m2", "m3"]
 
         def row(run, target, window, models=None):

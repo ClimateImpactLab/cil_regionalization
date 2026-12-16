@@ -81,7 +81,13 @@ from cil_regionalization.joins import (
 )
 from cil_regionalization.manifest import collect_package_versions, file_record
 from cil_regionalization.model_weights import read_model_weights
-from cil_regionalization.roots import check_paths, check_roots, declare_config_root
+from cil_regionalization.roots import (
+    check_paths,
+    check_roots,
+    declare_config_root,
+    places,
+    under_roots,
+)
 from cil_regionalization.pipelines.montecarlo import (
     RunConfig,
     WeightsRef,
@@ -1148,7 +1154,15 @@ VARIANCE_ROUNDINGS = 4
 # The central value by `aggregate_gradient` against `apply_weights`.
 TWO_AGGREGATIONS_TOLERANCE = 1e-10
 LEAVES_KIND = "delta leaves"
-LEAVES_FORMAT = 1
+# The layout of a leaf file, which its footer states.
+LEAF_FORMAT = 1
+# What the leaves manifest holds, under "format".
+# 2: under "roots", the roots the manifest names, and every path the run
+# read by a root's name and the part below it
+LEAVES_FORMAT = 2
+# A reduce and a total read leaves by a manifest of either format, since
+# the leaf files are the same.
+READ_LEAVES_FORMATS = (1, 2)
 LEAF_KEY = b"cil_regionalization.delta_leaf"
 COVARIANCE_KEY = b"cil_regionalization.delta_covariance"
 EVERY_SOURCE_LEFT_OUT = "every source left out"
@@ -1681,7 +1695,7 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
     ).reshape(len(frame), n_coefficients)
     path = run.folder.joinpath(*leaf.values[:-1], f"{leaf.values[-1]}.parquet")
     record = {
-        "format": LEAVES_FORMAT,
+        "format": LEAF_FORMAT,
         "leaf": list(leaf.values),
         "coefficients": n_coefficients,
         "covariance": covariance_sha,
@@ -2014,7 +2028,8 @@ def _aggregate(cfg: DeltaPipelineConfig) -> DeltaResult:
         "package_versions": collect_package_versions(),
     }
     folder.mkdir(parents=True, exist_ok=True)
-    leaf_format.write_json(manifest_path, manifest)
+    # as it is on disk, which is what a result hands back
+    manifest = leaf_format.write_document(manifest_path, manifest, cfg.roots)
     if refused:
         # one refusal stops the run, so it is the first met and says
         # nothing of the leaves after it
@@ -2043,7 +2058,10 @@ def _aggregate(cfg: DeltaPipelineConfig) -> DeltaResult:
 
 
 STATISTICS_KIND = "delta statistics"
-STATISTICS_FORMAT = 1
+# 2: under "roots", the roots the document names, and every path the run
+# read by a root's name and the part below it. A total copies of each
+# run's trees what they were read as, and not where they were.
+STATISTICS_FORMAT = 2
 # The rows whose quantiles are solved at once.
 _ROWS_AT_ONCE = 16384
 
@@ -2101,10 +2119,10 @@ def _written_run(manifest_path: Path) -> _WrittenRun:
             f"aggregate wrote. Run --stage aggregate first, or the whole run."
         )
     said = json.loads(manifest_path.read_bytes())
-    if said.get("kind") != LEAVES_KIND or said.get("format") != LEAVES_FORMAT:
+    if said.get("kind") != LEAVES_KIND or said.get("format") not in READ_LEAVES_FORMATS:
         raise DeltaRefused(
             f"{manifest_path} is not the leaves manifest of a delta run of "
-            f"format {LEAVES_FORMAT}."
+            f"format {' or '.join(str(f) for f in READ_LEAVES_FORMATS)}."
         )
     if not said.get("complete"):
         at = said.get("refused") or {}
@@ -2364,12 +2382,17 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
     out = Path(cfg.output.dir)
     run = _written_run(_leaves_manifest_path(cfg))
     declared = _declared(cfg)
+    ours = under_roots(declared, cfg.roots)
     theirs = _as_declared(run.said, declared)
+    table = run.said.get("roots") or {}
     for key in declared:
-        if theirs[key] != declared[key]:
+        # the same root and part below it, as on another machine, or the
+        # same place under another root's name
+        there = places(theirs[key], table)
+        if theirs[key] != ours[key] and there != declared[key]:
             raise DeltaRefused(
                 f"the leaves by {run.manifest_path} and the config differ in "
-                f"{key!r}: the leaves were written under {theirs[key]!r} and "
+                f"{key!r}: the leaves were written under {there!r} and "
                 f"the config declares {declared[key]!r}. Aggregate again "
                 f"under another output.stem, or reduce with the config the "
                 f"leaves were written under."
@@ -2438,7 +2461,9 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
         "variances_raised_to_zero": _raised_record(raised, len(members)),
         "package_versions": collect_package_versions(),
     }
-    leaf_format.write_json(out / f"{cfg.output.stem}.manifest.json", manifest)
+    manifest = leaf_format.write_document(
+        out / f"{cfg.output.stem}.manifest.json", manifest, cfg.roots
+    )
     if aggregated is None:
         aggregated = DeltaResult(
             leaves_manifest_path=run.manifest_path,
@@ -2636,7 +2661,12 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
             {
                 "leaves_manifest": str(run.manifest_path),
                 "sha256": leaf_format.file_sha256(run.manifest_path),
-                "trees": run.said["trees"],
+                # what each tree was read as. Where it was is the run's
+                # leaves manifest's to say, under its own roots.
+                "trees": {
+                    name: {key: value for key, value in tree.items() if key != "root"}
+                    for name, tree in run.said["trees"].items()
+                },
                 "units": run.said["units"],
                 "steps": run.said["steps"],
                 "versions_stated": run.said["versions_stated"],
@@ -2661,7 +2691,7 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
         ),
         "package_versions": collect_package_versions(),
     }
-    leaf_format.write_json(manifest_path, manifest)
+    manifest = leaf_format.write_document(manifest_path, manifest, cfg.roots)
     return TotalResult(stats_path=stats_path, stats_manifest=manifest)
 
 

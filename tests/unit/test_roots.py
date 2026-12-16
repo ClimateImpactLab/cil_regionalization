@@ -160,6 +160,25 @@ class TestADocument:
             roots.with_roots({"copied": {"root": "elsewhere", "path": "x"}}, self.ROOTS)
 
 
+class TestThePlaces:
+    ROOTS = {"cil": "/project/cil", "stage": "/scratch/me"}
+
+    def test_places_gives_back_what_under_roots_started_from(self):
+        given = {
+            "trees": {"central": {"root": "/project/cil/central", "filename": "x"}},
+            "joins": [{"name": "pop", "path": "/scratch/me/pop.parquet"}],
+            "table": "gs://bucket/t.parquet",
+        }
+        written = roots.under_roots(given, self.ROOTS)
+        assert written["trees"]["central"]["root"] == {"root": "cil", "path": "central"}
+        assert written["joins"][0]["path"] == {"root": "stage", "path": "pop.parquet"}
+        assert roots.places(written, self.ROOTS) == given
+
+    def test_a_root_the_table_lacks_stays_as_it_is(self):
+        record = {"root": "cil", "path": "x"}
+        assert roots.places({"at": record}, {"other": "/x"}) == {"at": record}
+
+
 class TestAPathInWords:
     ROOTS = {"cil": "/project/cil"}
     RECORD = {"root": "cil", "path": "a/b.nc4"}

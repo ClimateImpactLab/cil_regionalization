@@ -205,13 +205,27 @@ def with_roots(document: dict, roots: Mapping[str, str]) -> dict:
     return {"roots": named(written, roots), **written}
 
 
+def places(value, table: Mapping[str, str]):
+    """``value`` with every root's name and part below it written as
+    the whole path ``table`` gives it, which is what `under_roots`
+    started from. A root the table does not have stays as it is."""
+    if isinstance(value, dict):
+        if set(value) == {"root", "path"} and value["root"] in table:
+            return os.path.normpath(os.path.join(table[value["root"]], value["path"]))
+        return {key: places(inner, table) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [places(inner, table) for inner in value]
+    return value
+
+
 def shown(value, table: Optional[Mapping[str, str]] = None) -> str:
     """A path a document holds, as a sentence says it. A root's name and
     the part below it come back as the whole path where ``table`` has
     the root, and as the part and the root's name where it does not."""
     if isinstance(value, dict) and set(value) == {"root", "path"}:
-        if table and value["root"] in table:
-            return os.path.normpath(os.path.join(table[value["root"]], value["path"]))
+        whole = places(value, table or {})
+        if isinstance(whole, str):
+            return whole
         return f"{value['path']} under the root {value['root']}"
     return str(value)
 

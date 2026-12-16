@@ -50,7 +50,7 @@ from tests.integration.test_delta_plan import (
     write_central,
     write_gradient,
 )
-from tests import ROOTS
+from tests import ROOTS, under_disk
 
 netCDF4 = pytest.importorskip("netCDF4")
 
@@ -1508,8 +1508,9 @@ class TestTheRun:
         said = manifest_of(tmp_path)
         assert said["kind"] == "delta leaves" and said["complete"] is True
         assert said["levels"] == list(LEVELS) and said["expect"] == LEVELS
-        assert said["trees"]["gradient"] == raw["tree"]["gradient"]
-        assert said["trees"]["central"] == raw["tree"]["central"]
+        for name in ("gradient", "central"):
+            given = raw["tree"][name]
+            assert said["trees"][name] == {**given, "root": under_disk(given["root"])}
         assert said["units"] == {
             "stated": "kWh/pc",
             "declared": "GJ per capita",
@@ -1543,7 +1544,7 @@ class TestTheRun:
         assert entry["size"] == path.stat().st_size
         assert entry["rows"] == 6 and entry["targets"]["kept"] == 2
         central = entry["sources"]["the central tree's file"]
-        assert central["path"] == str(leaf_file(tmp_path, "central"))
+        assert central["path"] == under_disk(leaf_file(tmp_path, "central"))
         assert central["version_stated"] == "impact.2026-10-16"
         assert said["versions_stated"] == {
             "gradient": {"none": 6},
