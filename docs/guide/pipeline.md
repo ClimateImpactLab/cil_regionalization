@@ -73,6 +73,9 @@ Below that, every file the run read is a root's name and the part under
 it, and every file the run wrote is named from the document's own
 folder. No path in a document starts at the root of the disk, so two
 runs on two machines can be set against each other field by field.
+`compare_manifests` does that. Told the two are from two machines, it
+leaves the roots and the fields that describe a machine out of its
+verdict and gives both sides' values of each.
 
 A manifest sits beside each statistics file and names what made the
 numbers. It holds the hash of the weights and of each joined table, the

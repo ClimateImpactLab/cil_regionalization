@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A document's `roots` is a machine field, so `compare_manifests` leaves it out across machines and shows both sides, and `judged` gives what it judges of one manifest.
 - `compare_manifests` leaves out the seconds each leaf of a delta run took, under `seconds`.
 - A delta run's leaves manifest and statistics and a total's statistics name their roots under `roots`, and every file the run read by a root's name and the part below it, in format 2, and a reduce and a total still read leaves by a manifest of format 1.
   From format 2 a reader of `trees.*.root`, `weights.dir`, a join's `path`, a leaf's `sources`, `model_weights.path`, a total's `runs[*].leaves_manifest` or the `run` of a variance raised to zero finds the new form, and a total's `runs[*].trees` hold no `root`.

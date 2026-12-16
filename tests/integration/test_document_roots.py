@@ -97,6 +97,17 @@ class TestTwoFolders:
             "leaves_manifest_sha256",
         )
 
+    def test_across_machines_they_are_equal_with_their_roots_in(self, tmp_path):
+        """Went red with the table of roots judged across machines."""
+        below = _two(tmp_path)
+        for name in ("one", "two"):
+            run_pipeline(_cfg(tmp_path / name, below, n_workers=2))
+        one, two = _leaves(tmp_path / "one"), _leaves(tmp_path / "two")
+        assert compare_manifests(one, two).differences == ("roots.data",)
+        across = compare_manifests(one, two, across_machines=True)
+        assert across.equal
+        assert ("roots", one["roots"], two["roots"]) in across.machine
+
     def test_a_leaf_file_says_nothing_of_the_machine(self, tmp_path):
         """Went red with the footer's sources from the root of the disk,
         which made a leaf's bytes those of its folder."""

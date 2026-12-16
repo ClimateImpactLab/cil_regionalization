@@ -263,6 +263,9 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "not_judged_here",
         "start_method",
         "zarr_python",
+        # a document's table of roots, which says where the machine kept
+        # the files the document names
+        "roots",
     }
 )
 
@@ -298,9 +301,35 @@ class ManifestComparison:
         return "\n".join(lines)
 
 
+def _left_out(key: Any, across_machines: bool) -> bool:
+    """Whether the comparison leaves the field ``key`` out of its
+    verdict."""
+    return key in MEASURED_FIELDS or (across_machines and key in MACHINE_FIELDS)
+
+
+def judged(manifest: Any, *, across_machines: bool = False) -> Any:
+    """What `compare_manifests` judges of ``manifest``: the manifest
+    without the fields `MEASURED_FIELDS` names and, across machines,
+    without those `MACHINE_FIELDS` names. Two manifests agree where
+    what is judged of each is the same."""
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: walk(inner)
+                for key, inner in value.items()
+                if not _left_out(key, across_machines)
+            }
+        if isinstance(value, list):
+            return [walk(inner) for inner in value]
+        return value
+
+    return walk(manifest)
+
+
 def compare_manifests(a: Any, b: Any, *, across_machines: bool = False):
-    """Whether two manifests agree once `MEASURED_FIELDS` are left out, as
-    a `ManifestComparison`. On one machine `MACHINE_FIELDS` are compared
+    """Whether two manifests agree in what `judged` gives of each, as a
+    `ManifestComparison`. On one machine `MACHINE_FIELDS` are compared
     like any field. With ``across_machines`` they are left out of the
     verdict and their values on both sides are kept in the result. NaN
     agrees with NaN."""
@@ -311,11 +340,7 @@ def compare_manifests(a: Any, b: Any, *, across_machines: bool = False):
         if isinstance(x, dict) and isinstance(y, dict):
             for key in sorted(set(x) | set(y), key=str):
                 path = f"{at}.{key}" if at else str(key)
-                if key in MEASURED_FIELDS:
-                    continue
-                if across_machines and key in MACHINE_FIELDS:
-                    machine.append((path, x.get(key), y.get(key)))
-                elif key not in x or key not in y:
+                if key not in x or key not in y:
                     differences.append(path)
                 else:
                     walk(x[key], y[key], path)
@@ -331,7 +356,28 @@ def compare_manifests(a: Any, b: Any, *, across_machines: bool = False):
         ):
             differences.append(at)
 
-    walk(a, b, "")
+    def sides(x: Any, y: Any, at: str) -> None:
+        """Both sides' values of each field left out for the machine."""
+        if isinstance(x, dict) and isinstance(y, dict):
+            for key in sorted(set(x) | set(y), key=str):
+                path = f"{at}.{key}" if at else str(key)
+                if _left_out(key, False):
+                    continue
+                if _left_out(key, True):
+                    machine.append((path, x.get(key), y.get(key)))
+                elif key in x and key in y:
+                    sides(x[key], y[key], path)
+        elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
+            for i, (u, v) in enumerate(zip(x, y)):
+                sides(u, v, f"{at}[{i}]")
+
+    walk(
+        judged(a, across_machines=across_machines),
+        judged(b, across_machines=across_machines),
+        "",
+    )
+    if across_machines:
+        sides(a, b, "")
     return ManifestComparison(
         equal=not differences,
         differences=tuple(differences),
