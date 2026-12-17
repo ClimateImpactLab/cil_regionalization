@@ -49,6 +49,11 @@ from cil_regionalization.pipelines.montecarlo import (
     WeightsRef,
     _check_methods_supported,
     _LeafPlanning,
+    check_exclude,
+    check_expect,
+    declared_leaves,
+    fewer_leaves_said,
+    refuse_leaves_not_aggregated,
     _planned_lines,
     _PlanRefused,
     load_pipeline_config,
@@ -87,10 +92,32 @@ class RegroupTable(_Strict):
     aggregation wrote, never by a statistics file. ``by`` names the id
     fields of a group. They are a leading run of the leaves' own id
     fields, and fewer of them. So the targets of a group are next to
-    each other, as the states of a country are."""
+    each other, as the states of a country are.
+
+    ``expect`` and ``exclude`` take fewer leaves than the run aggregated,
+    as ``[tree]`` does for a reduce, by the same rule: the leaves are
+    every combination of the values ``expect`` gives each level of the
+    run's tree, less the cells of ``exclude``, where ``"*"`` stands for
+    every value of its level. Each of them has to be a leaf the run
+    aggregated. Left out, a regroup takes every leaf. With ``expect``
+    the statistics hold ``n_members`` whatever the config asks, the
+    leaves taken are part of what the regroup's ``digest`` is a hash of,
+    and a model weight is asked only of the models among them."""
 
     leaves_manifest: str = Field(min_length=1)
     by: list[str] = Field(min_length=1)
+    expect: Optional[dict[str, list[str]]] = None
+    exclude: list[list[str]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _exclude_takes_cells_out_of_expect(self) -> "RegroupTable":
+        if self.exclude and self.expect is None:
+            raise ValueError(
+                "regroup.exclude takes cells out of the leaves regroup.expect "
+                "declares, and regroup.expect is not set. A regroup with "
+                "neither takes every leaf the run aggregated."
+            )
+        return self
 
 
 class RegroupPipelineConfig(_Strict):
@@ -314,6 +341,24 @@ def _plan_of(
             f"group are next to each other"
         )
     check_stats(cfg.stats, document)
+    levels = document["aggregation"]["levels"]
+    aggregated = document["leaves"]
+    entries = aggregated
+    if cfg.regroup.expect is not None:
+        check_expect(levels, cfg.regroup.expect, "regroup", "the levels of the leaves")
+        check_exclude(levels, cfg.regroup.expect, cfg.regroup.exclude, "regroup")
+        declared = declared_leaves(levels, cfg.regroup.expect, cfg.regroup.exclude)
+        refuse_leaves_not_aggregated(
+            declared,
+            {tuple(entry["leaf"]) for entry in aggregated},
+            path,
+            "A regroup can take",
+        )
+        taken = set(declared)
+        # in the order the run aggregated them, as a regroup of every
+        # leaf takes them
+        entries = [entry for entry in aggregated if tuple(entry["leaf"]) in taken]
+    reasons = fewer_leaves_said(len(entries), len(aggregated))
     lead = _leads(targets.ids, len(by))
     position = {ids: i for i, ids in enumerate(targets.ids)}
 
@@ -346,19 +391,18 @@ def _plan_of(
     every_gone = gone(common)
     model_weights = None
     weight_level = None
-    levels = document["aggregation"]["levels"]
     if cfg.stats.model_weights is not None:
         weight_level = levels.index(cfg.stats.model_weight_level)
         model_weights = read_model_weights(
             cfg.stats.model_weights, table_names=cfg.stats.model_weight_names
         )
         model_weights.check(
-            list(dict.fromkeys(e["leaf"][weight_level] for e in document["leaves"]))
+            list(dict.fromkeys(e["leaf"][weight_level] for e in entries))
         )
     time_col = cfg.stats.time_col
     windows = tuple((_window_label(lo, hi), lo, hi) for lo, hi in _windows(cfg))
     leaves, own_gone = [], []
-    for entry in document["leaves"]:
+    for entry in entries:
         values = tuple(entry["leaf"])
         profile = document["profiles"][entry["profile"]].get(time_col)
         if profile is None:
@@ -407,7 +451,7 @@ def _plan_of(
         leaves=tuple(leaves),
         footer=_footer(document),
         targets_file=document["targets"]["file"],
-        rows_per_group=tuple(document["rows_per_group"]),
+        rows_per_group=_rows_per_group(document, entries),
         schema=tuple(document["schema"]),
         id_fields=tuple(by),
         level_names=tuple(levels),
@@ -417,8 +461,8 @@ def _plan_of(
         sample_dims=tuple(cfg.stats.sample_dims),
         quantiles=tuple(cfg.stats.quantiles),
         include_mean=cfg.stats.include_mean,
-        include_n_members=cfg.stats.include_n_members,
-        model_dims=tuple(_model_dims(cfg, [], None)),
+        include_n_members=cfg.stats.include_n_members or bool(reasons),
+        model_dims=tuple(_model_dims(cfg, reasons, None)),
         quantile_method=cfg.stats.quantile_method,
         summation=cfg.stats.summation,
         time_reduction=cfg.stats.time_reduction,
@@ -442,7 +486,8 @@ def _plan_of(
         "by": by,
         "request": request,
         "levels": levels,
-        "members": [tuple(e["leaf"]) for e in document["leaves"]],
+        "entries": entries,
+        "members": [tuple(e["leaf"]) for e in entries],
         "n_groups": len(groups),
         "n_targets": len(targets),
         "group_ids": group_ids,
@@ -455,6 +500,17 @@ def _plan_of(
         "model_weights": model_weights,
         "weight_level": weight_level,
     }
+
+
+def _rows_per_group(document: dict, entries: list[dict]) -> tuple:
+    """The rows of each row group over the leaves ``entries``. The
+    manifest has them summed over every leaf the run aggregated, so
+    fewer leaves take their share of that, by their rows."""
+    every = sum(leaf_file_rows(entry) for entry in document["leaves"])
+    if len(entries) == len(document["leaves"]) or not every:
+        return tuple(document["rows_per_group"])
+    scale = sum(leaf_file_rows(entry) for entry in entries) / every
+    return tuple(n * scale for n in document["rows_per_group"])
 
 
 def _coverage(planned: dict, zero: list) -> tuple[dict, list[dict]]:
@@ -500,8 +556,11 @@ def _coverage(planned: dict, zero: list) -> tuple[dict, list[dict]]:
 def _record(cfg: RegroupPipelineConfig, planned: dict) -> dict:
     """The manifest's record of the regroup. Its ``digest`` is a hash of
     the id fields of a group, the hash of what the run's leaves manifest
-    says and the hash of the weights the shares took their basis from.
-    The hash of that manifest's file is recorded and is not in it."""
+    says and the hash of the weights the shares took their basis from,
+    and of the leaves taken where ``regroup.expect`` declares them, in
+    the order they are pooled. A regroup that declares none takes every
+    leaf, and its digest holds no word of them. The hash of that
+    manifest's file is recorded and is not in it."""
     document = planned["document"]
     said = leaf_format.content_sha256(document)
     identity = {
@@ -509,7 +568,16 @@ def _record(cfg: RegroupPipelineConfig, planned: dict) -> dict:
         "leaves_manifest_content_sha256": said,
         "weights_sha256": planned["weights_sha256"],
     }
+    narrowed = {}
+    if cfg.regroup.expect is not None:
+        identity["leaves"] = [list(member) for member in planned["members"]]
+        narrowed = {
+            "expect": cfg.regroup.expect,
+            "exclude": cfg.regroup.exclude,
+            "n_leaves_aggregated": len(document["leaves"]),
+        }
     return {
+        **narrowed,
         "by": planned["by"],
         "leaves_manifest": str(planned["path"]),
         "leaves_manifest_sha256": planned["sha256"],
@@ -519,7 +587,7 @@ def _record(cfg: RegroupPipelineConfig, planned: dict) -> dict:
         "kind": planned["kind"],
         "value_col": document["aggregation"]["value_col"],
         "stem": document["stem"],
-        "n_leaves": len(document["leaves"]),
+        "n_leaves": len(planned["entries"]),
         "n_targets": planned["n_targets"],
         "n_groups": planned["n_groups"],
         "share": (
@@ -540,8 +608,14 @@ def _said(cfg: RegroupPipelineConfig, planned: dict, backend) -> list[str]:
     """What a regroup says of itself before it reduces, its blocks as
     the backend plans them."""
     document = planned["document"]
+    taken, aggregated = len(planned["entries"]), len(document["leaves"])
+    of_leaves = (
+        f"{taken} leaves"
+        if cfg.regroup.expect is None
+        else f"{taken} of the {aggregated} leaves it aggregated"
+    )
     lines = [
-        f"regroup: {planned['kind']} run of {len(document['leaves'])} leaves, "
+        f"regroup: {planned['kind']} run of {of_leaves}, "
         f"{planned['n_targets']} targets into {planned['n_groups']} groups by "
         f"{planned['by']}"
     ]
@@ -642,14 +716,14 @@ def run_regroup(
         return RegroupPlan(tuple(lines))
 
     leaves_dir = planned["path"].parent
-    for entry in document["leaves"]:
+    for entry in planned["entries"]:
         file = leaves_dir / entry["file"]
         if not file.exists() or file.stat().st_size != entry["size"]:
             raise ValueError(
                 f"leaf file {file} is not the one its leaves manifest lists"
             )
     if verify_leaves:
-        _verify_leaves(leaves_dir, list(document["leaves"]), cfg.run.n_workers)
+        _verify_leaves(leaves_dir, list(planned["entries"]), cfg.run.n_workers)
     for line in lines:
         print(line, flush=True)
     _warn_if_unweighted_models(
