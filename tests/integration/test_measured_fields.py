@@ -98,6 +98,7 @@ def _machine(monkeypatch, other: bool) -> None:
     for module in (manifest, montecarlo, pandas_blocks):
         monkeypatch.setattr(module, "collect_package_versions", lambda *a: versions)
     monkeypatch.setattr(manifest, "python_version", lambda: "another")
+    monkeypatch.setattr(manifest, "collect_environment", lambda: {"machine": "another"})
     real_threads, real_pin = montecarlo.reader_threads, pandas_blocks.pin_reader_threads
     monkeypatch.setattr(
         montecarlo,

@@ -29,9 +29,11 @@ import shapely
 from cil_regionalization.manifest import (
     TARGETS_MANIFEST_VERSION,
     check_file_set_unchanged,
+    collect_environment,
     collect_package_versions,
     geometry_file_set,
     hash_file,
+    python_version,
 )
 
 
@@ -245,7 +247,9 @@ def prepare_target_layers(
     checksum, every file of the source's set, each level's file with its
     size and checksum, per-level
     counts and area accounting, the version label to
-    use as ``regions.version`` in weight configs, and package versions.
+    use as ``regions.version`` in weight configs, the package versions,
+    the Python, and the machine and geometry libraries as
+    `collect_environment` gives them.
     ``source_set`` and ``source_not_read`` are what `geometry_file_set`
     gives of the source, taken before it is read, and ``source_sha256``
     stays the checksum of the file named. A GeoPackage's layer is under
@@ -354,6 +358,8 @@ def prepare_target_layers(
         "repair": repair_record,
         "version": version,
         "package_versions": collect_package_versions(),
+        "python_version": python_version(),
+        "environment": collect_environment(),
         "levels": {},
         "note": (
             "Name columns are carried verbatim from the source for "

@@ -152,6 +152,25 @@ class TestPrepareTargetLayers:
             == hashlib.sha256(level.read_bytes()).hexdigest()
         )
 
+    def test_manifest_says_what_machine_and_libraries_made_the_layers(self, tmp_path):
+        """It went red with a manifest that named the packages and
+        neither Python, the machine, GEOS, PROJ nor GDAL."""
+        from cil_regionalization.manifest import collect_environment, python_version
+
+        source = tmp_path / "combined.parquet"
+        _pieces().to_parquet(source)
+        prepare_target_layers(
+            source,
+            [LevelSpec("adm0", ("iso",), ("name1",))],
+            tmp_path / "targets",
+            version="synthetic-combined-v1",
+        )
+        on_disk = json.loads(
+            (tmp_path / "targets" / "targets.manifest.json").read_text()
+        )
+        assert on_disk["environment"] == collect_environment()
+        assert on_disk["python_version"] == python_version()
+
     def test_shapefile_source_named_file_by_file(self, tmp_path):
         """It went red with the source named by its .shp alone."""
         import hashlib
@@ -191,7 +210,7 @@ class TestPrepareTargetLayers:
         assert by_name["combined.cpg"] == {"file": "combined.cpg", "absent": True}
         assert on_disk["source_not_read"] == ["combined.dbf~", "combined.fgh"]
         assert on_disk["source_sha256"] == by_name["combined.shp"]["sha256"]
-        assert on_disk["manifest_version"] == 2
+        assert on_disk["manifest_version"] == 3
 
     def test_parquet_source_is_a_set_of_one(self, tmp_path):
         import hashlib

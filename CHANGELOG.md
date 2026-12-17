@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A weights manifest and a target layers manifest say, under `environment`, the machine, its system and its processor, GEOS, PROJ, and the GDAL of each of pyogrio and rasterio, and a target layers manifest names its Python. `compare_manifests` treats `environment` as a machine field.
 - `prepare_target_layers` names every file behind its source under `source_set`, a shapefile's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` each by its size and sha256 or as absent, with the other files of the same stem under `source_not_read`. It takes the record before it reads the source, and is refused if a file has another size after the read or a file has come to lie beside it.
 - `prepare_target_layers` reads the layer of a GeoPackage that `layer` names and records it under `source_layer` with the features it holds. A GeoPackage with a `-wal`, `-shm` or `-journal` beside it is refused, since its bytes are then not what a reader reads.
   A call that reads a GeoPackage has to name its layer.

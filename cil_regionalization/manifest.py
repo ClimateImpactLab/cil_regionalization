@@ -15,6 +15,8 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import platform
+import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -53,14 +55,18 @@ STATISTICS_MANIFEST_VERSION = 3
 # write does
 # 2: under "input_sets", every file behind each geometry input read from
 # a local path, as `geometry_file_set` gives it
-WEIGHTS_MANIFEST_VERSION = 2
+# 3: under "environment", the machine and the geometry libraries the run
+# was made with, as `collect_environment` gives them
+WEIGHTS_MANIFEST_VERSION = 3
 # The manifest of the target layers `prepare_target_layers` writes.
 # 1: each level's file by its size and sha256
 # 2: every file of the source's set by its size and sha256, or as absent,
 # under "source_set", the other files of the source's stem under
 # "source_not_read" where the format's set is known, and the layer read
 # from a GeoPackage with its feature count under "source_layer"
-TARGETS_MANIFEST_VERSION = 2
+# 3: under "environment", the machine and the geometry libraries the
+# layers were made with, and the Python under "python_version"
+TARGETS_MANIFEST_VERSION = 3
 
 
 _TRACKED_PACKAGES: tuple[str, ...] = (
@@ -127,6 +133,11 @@ class Manifest:
     # attributes, which hold its keys, are in a file ``inputs`` does not
     # name. Empty on a manifest written before version 2.
     input_sets: dict[str, Any] = field(default_factory=dict)
+    # The machine and the geometry libraries the run was made with, as
+    # `collect_environment` gives them. A segment's area comes out of
+    # them, and two machines have given two areas for one segment. Empty
+    # on a manifest written before version 3.
+    environment: dict[str, Any] = field(default_factory=dict)
     # SHA256 of each written output file, keyed by filename, recorded by
     # the writer after the file lands. The fetch layer verifies a
     # downloaded weights file against this before loading it; a manifest
@@ -332,6 +343,62 @@ def collect_package_versions(
     return out
 
 
+def _cpu_model(cpuinfo: str | Path = "/proc/cpuinfo") -> str:
+    """The processor's model as the system names it, from ``cpuinfo`` on
+    Linux and from sysctl on macOS, or "unavailable"."""
+    try:
+        if platform.system() == "Darwin":
+            named = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            return named or "unavailable"
+        for line in Path(cpuinfo).read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() == "model name" and value.strip():
+                return value.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unavailable"
+
+
+def _gdal_of(module_name: str, attribute: str) -> str:
+    """The GDAL the reader ``module_name`` was built with, which it holds
+    under ``attribute``, or "unavailable" where the reader is not
+    installed."""
+    try:
+        module = __import__(module_name)
+    except ImportError:
+        return "unavailable"
+    return str(getattr(module, attribute, "unavailable"))
+
+
+def collect_environment() -> dict:
+    """The machine and the geometry libraries of this process, as a
+    manifest records them: the machine's architecture, its system and
+    release, its processor's model, GEOS as shapely holds it, PROJ as
+    pyproj holds it, and GDAL as each of pyogrio and rasterio holds it.
+    The two readers bring a GDAL each, and they need not be the same
+    one. A reader that is not installed is "unavailable"."""
+    import pyproj
+    import shapely
+
+    return {
+        "machine": platform.machine(),
+        "system": platform.system(),
+        "release": platform.release(),
+        "cpu": _cpu_model(),
+        "geos": shapely.geos_version_string,
+        "proj": pyproj.proj_version_str,
+        "gdal": {
+            "pyogrio": _gdal_of("pyogrio", "__gdal_version_string__"),
+            "rasterio": _gdal_of("rasterio", "__gdal_version__"),
+        },
+    }
+
+
 def record_schema(manifest: Manifest, schema: OutputSchema) -> None:
     """Copy the schema's id fields, source key columns and weight names
     into the manifest, which `WeightsArtifact.load` needs to rebuild the
@@ -362,6 +429,7 @@ def build_manifest(cfg: Config) -> Manifest:
         grid_resolution=cfg.grid.resolution if cfg.grid is not None else None,
         package_versions=collect_package_versions(),
         python_version=python_version(),
+        environment=collect_environment(),
         normalization=cfg.normalization,
         source_mode="polygons" if cfg.source is not None else "grid",
         regions_version=cfg.regions.version,
@@ -418,6 +486,9 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         # the hash of a leaves manifest's file, whose bytes hold its
         # roots and its machine fields and nothing a run measured
         "leaves_manifest_sha256",
+        # the machine and the geometry libraries, as
+        # `collect_environment` gives them
+        "environment",
     }
 )
 
