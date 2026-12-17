@@ -49,11 +49,18 @@ from cil_regionalization.pipelines.montecarlo import (
     WeightsRef,
     _check_methods_supported,
     _LeafPlanning,
+    _level_windows,
     check_exclude,
     check_expect,
     declared_leaves,
     fewer_leaves_said,
+    levels_of_members,
+    member_of,
     refuse_leaves_not_aggregated,
+    refuse_level_columns,
+    warming_record,
+    windows_at_levels,
+    with_warming_level,
     _planned_lines,
     _PlanRefused,
     load_pipeline_config,
@@ -143,8 +150,16 @@ class RegroupPipelineConfig(_Strict):
     has any basis is measured by their weights, as `apply_weights`
     measures a target fed by the area fallback alone. Without ``[weights]``, the share
     is the smallest of its targets', which can only be lower. Other weights, by their hash, or another weight name are
-    refused. ``[stats.warming_levels]`` is refused in this version, a
-    limitation and not a rule. A regroup writes its statistics and their
+    refused.
+
+    With ``[stats.warming_levels]`` the statistics are over the members
+    at a level in a period, as a reduce's are and by its code. A leaf's
+    groups are taken year by year, then their mean over a period, and
+    the leaves are pooled by the level their member has in it. The
+    members are those of the leaves the regroup takes. A group with a
+    value for some years of a period and not for all of them is refused.
+
+    A regroup writes its statistics and their
     manifest and nothing else, and the manifest records the run by the
     hash of its leaves manifest."""
 
@@ -171,20 +186,12 @@ class RegroupPipelineConfig(_Strict):
             "regroup.leaves_manifest": self.regroup.leaves_manifest,
             **({"weights.dir": self.weights.dir} if self.weights is not None else {}),
             "stats.model_weights": self.stats.model_weights,
+            **(
+                {"stats.warming_levels.gmst": self.stats.warming_levels.gmst}
+                if self.stats.warming_levels is not None
+                else {}
+            ),
         }
-
-    @model_validator(mode="before")
-    @classmethod
-    def _no_warming_levels(cls, data):
-        stats = data.get("stats") if isinstance(data, dict) else None
-        if isinstance(stats, dict) and stats.get("warming_levels") is not None:
-            raise ValueError(
-                "[stats.warming_levels] is not built for a regroup, a "
-                "limitation of this version. Its groups would take their "
-                "periods from the GMST table it declares, as stage 'reduce' "
-                "takes them, and that path has no test yet."
-            )
-        return data
 
     @model_validator(mode="after")
     def _writes_statistics_only(self) -> "RegroupPipelineConfig":
@@ -203,23 +210,27 @@ class RegroupPipelineConfig(_Strict):
 
 def load_regroup_config(path: str | Path) -> RegroupPipelineConfig:
     """The validated config of a regroup TOML. ``leaves_manifest``,
-    ``weights.dir``, ``output.dir`` and ``stats.model_weights`` given as
-    relative paths resolve against the config file's directory."""
+    ``weights.dir``, ``output.dir``, ``stats.model_weights`` and
+    ``stats.warming_levels.gmst`` given as relative paths resolve
+    against the config file's directory."""
     p = Path(path).resolve()
     if not p.exists():
         raise FileNotFoundError(f"regroup config not found: {p}")
     data = _read_toml(p)
     relative: list[str] = []
-    for section, key in (
+    for *sections, key in (
         ("output", "dir"),
         ("stats", "model_weights"),
+        ("stats", "warming_levels", "gmst"),
         ("weights", "dir"),
         ("regroup", "leaves_manifest"),
     ):
-        block = data.get(section)
+        block = data
+        for section in sections:
+            block = block.get(section) if isinstance(block, dict) else None
         if isinstance(block, dict) and isinstance(block.get(key), str):
             block[key] = _resolved(
-                block[key], p.parent, None if section == "output" else relative
+                block[key], p.parent, None if sections == ["output"] else relative
             )
     declare_config_root(data, p.parent, relative)
     return RegroupPipelineConfig.model_validate(data)
@@ -400,9 +411,19 @@ def _plan_of(
             list(dict.fromkeys(e["leaf"][weight_level] for e in entries))
         )
     time_col = cfg.stats.time_col
-    windows = tuple((_window_label(lo, hi), lo, hi) for lo, hi in _windows(cfg))
+    # With warming levels a leaf has the periods in which its member is
+    # at a level, and the members are those of the leaves taken.
+    warming, bin_members = None, None
+    if cfg.stats.warming_levels is not None:
+        refuse_level_columns([c["name"] for c in document["schema"]])
+        bin_members = [
+            member_of(levels, cfg.stats.warming_levels, entry["leaf"])
+            for entry in entries
+        ]
+        warming = levels_of_members(cfg.stats.warming_levels, bin_members)
+    common = tuple((_window_label(lo, hi), lo, hi) for lo, hi in _windows(cfg))
     leaves, own_gone = [], []
-    for entry in entries:
+    for at, entry in enumerate(entries):
         values = tuple(entry["leaf"])
         profile = document["profiles"][entry["profile"]].get(time_col)
         if profile is None:
@@ -410,6 +431,11 @@ def _plan_of(
                 f"the leaves manifest has no profile of {time_col!r}, so the "
                 f"windows cannot be checked or the blocks sized"
             )
+        windows = (
+            common
+            if warming is None
+            else tuple(windows_at_levels(warming, bin_members[at]))
+        )
         for _, lo, hi in windows:
             if not any(lo <= value <= hi for value in profile["values"]):
                 raise ValueError(
@@ -434,6 +460,7 @@ def _plan_of(
                     else None
                 ),
                 drop=tuple(sorted(own | every_gone)),
+                bin_member=bin_members[at] if warming is not None else None,
             )
         )
 
@@ -442,10 +469,12 @@ def _plan_of(
         if cfg.weights is not None
         else (None, None, None)
     )
-    if cfg.stats.time_reduction == "per_year":
-        labels = [label for label, _, _ in windows]
+    if warming is not None:
+        labels = list(_level_windows(cfg))
+    elif cfg.stats.time_reduction == "per_year":
+        labels = [label for label, _, _ in common]
     else:
-        labels = list(dict.fromkeys(label for label, _, _ in windows))
+        labels = list(dict.fromkeys(label for label, _, _ in common))
     request = ReduceRequest(
         leaves_root=str(path.parent),
         leaves=tuple(leaves),
@@ -461,11 +490,16 @@ def _plan_of(
         sample_dims=tuple(cfg.stats.sample_dims),
         quantiles=tuple(cfg.stats.quantiles),
         include_mean=cfg.stats.include_mean,
-        include_n_members=cfg.stats.include_n_members or bool(reasons),
-        model_dims=tuple(_model_dims(cfg, reasons, None)),
+        # a statistic of a warming level is always written with its counts
+        include_n_members=(
+            cfg.stats.include_n_members or bool(reasons) or warming is not None
+        ),
+        model_dims=tuple(_model_dims(cfg, reasons, warming)),
         quantile_method=cfg.stats.quantile_method,
         summation=cfg.stats.summation,
         time_reduction=cfg.stats.time_reduction,
+        include_n_bin_members=warming is not None,
+        whole_spans=warming is not None,
         n_workers=cfg.run.n_workers,
         regroup=RegroupSpec(
             kind=kind,
@@ -499,6 +533,8 @@ def _plan_of(
         "measured_by_weights": (group_ids(measured) if measured is not None else None),
         "model_weights": model_weights,
         "weight_level": weight_level,
+        "warming": warming,
+        "bin_members": bin_members,
     }
 
 
@@ -726,15 +762,20 @@ def run_regroup(
         _verify_leaves(leaves_dir, list(planned["entries"]), cfg.run.n_workers)
     for line in lines:
         print(line, flush=True)
-    _warn_if_unweighted_models(
-        cfg.stats.model_dims,
-        planned["model_weights"] is not None,
-        "stats.model_weights",
-    )
+    warming = planned["warming"]
+    if warming is None:
+        # the members at a warming level count equally by design
+        _warn_if_unweighted_models(
+            cfg.stats.model_dims,
+            planned["model_weights"] is not None,
+            "stats.model_weights",
+        )
     _log_memory("regroup start")
     stats, report = backend.run(request)
     zero = report.pop("zero_denominator", [])
     stats = stats[request.columns]
+    if warming is not None:
+        stats = with_warming_level(stats, cfg)
     for id_field, column in zip(request.id_fields, document["schema"][1:]):
         recorded = column["pandas"]
         if recorded.startswith(("int", "uint")):
@@ -756,7 +797,7 @@ def run_regroup(
     model_weights = planned["model_weights"]
     record = _record(cfg, planned)
     made = _statistics_identity(
-        {"regroup_digest": record["digest"]}, cfg.stats, model_weights, None
+        {"regroup_digest": record["digest"]}, cfg.stats, model_weights, warming
     )
     manifest = {
         "manifest_version": STATISTICS_MANIFEST_VERSION,
@@ -780,6 +821,16 @@ def run_regroup(
         "time_reduction": cfg.stats.time_reduction,
         "years": list(cfg.stats.years) if cfg.stats.years else None,
         "target_coverage": targets,
+        # a regroup with no warming levels has no word of them
+        **(
+            {
+                "warming_levels": warming_record(
+                    cfg.stats, warming, planned["bin_members"]
+                )
+            }
+            if warming is not None
+            else {}
+        ),
         "model_weights": cfg.stats.model_weights,
         "model_weight_level": cfg.stats.model_weight_level,
         "model_weight_names": cfg.stats.model_weight_names,
