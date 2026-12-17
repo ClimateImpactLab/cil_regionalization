@@ -2255,10 +2255,22 @@ fields of a group. They are a leading run of the leaves' own id
 fields, and fewer of them. So the targets of a group are next to
 each other, as the states of a country are.
 
+``expect`` and ``exclude`` take fewer leaves than the run aggregated,
+as ``[tree]`` does for a reduce, by the same rule: the leaves are
+every combination of the values ``expect`` gives each level of the
+run's tree, less the cells of ``exclude``, where ``"*"`` stands for
+every value of its level. Each of them has to be a leaf the run
+aggregated. Left out, a regroup takes every leaf. With ``expect``
+the statistics hold ``n_members`` whatever the config asks, the
+leaves taken are part of what the regroup's ``digest`` is a hash of,
+and a model weight is asked only of the models among them.
+
 | key | type | default |
 | --- | --- | --- |
 | `leaves_manifest` | str, not empty | required |
 | `by` | list[str], not empty | required |
+| `expect` | dict[str, list[str]] | not set |
+| `exclude` | list[list[str]] | [] |
 
 ### `[weights]`
 

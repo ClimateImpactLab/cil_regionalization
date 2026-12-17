@@ -710,3 +710,215 @@ def test_a_leaves_manifest_under_no_declared_root_is_refused(tmp_path):
         r"which is under no root",
     ):
         RegroupPipelineConfig.model_validate(raw)
+
+
+FEWER = {"kumquat": ["k0", "k1"], "zeppelin": ["z0", "z2"]}
+
+
+def _narrowed(states: Path, out: Path, expect=FEWER, exclude=(), **extra) -> dict:
+    cfg = _regroup_cfg(states, out, **extra)
+    cfg["regroup"]["expect"] = expect
+    if exclude:
+        cfg["regroup"]["exclude"] = [list(cell) for cell in exclude]
+    return cfg
+
+
+def _manifest(out: Path) -> dict:
+    return json.loads((out / "statistics.manifest.json").read_text())
+
+
+def _same_bits(a: pd.DataFrame, b: pd.DataFrame) -> None:
+    keys = [c for c in a.columns if c not in ("value", "weight_share")]
+    a = a.sort_values(keys).reset_index(drop=True)
+    b = b.sort_values(keys).reset_index(drop=True)
+    assert list(a.columns) == list(b.columns)
+    for column in a.columns:
+        if a[column].dtype.kind == "f":
+            assert (
+                a[column].to_numpy().view("i8") == b[column].to_numpy().view("i8")
+            ).all(), column
+        else:
+            assert a[column].astype(str).tolist() == b[column].astype(str).tolist()
+
+
+class TestFewerLeaves:
+    """A regroup takes fewer leaves than its run aggregated, as a reduce
+    does, by ``expect`` and ``exclude``."""
+
+    @pytest.mark.parametrize("kind", ["extensive", "ratio"])
+    def test_it_is_the_regroup_of_a_run_of_those_leaves(self, setup, kind):
+        """It went red with a regroup that took every leaf its run
+        aggregated and had no word to take fewer."""
+        root = setup["root"]
+        states, tree = _aggregate(setup, kind)
+        fewer = _regroup(_narrowed(states, root / "fewer")).stats
+        # the same leaves, as a run that aggregated no others gives them
+        cfg = _run_cfg(setup["states"], tree, root / "only_those", kind)
+        cfg["tree"]["expect"] = FEWER
+        run_pipeline(MonteCarloPipelineConfig.model_validate(cfg))
+        whole = _regroup(_regroup_cfg(root / "only_those", root / "whole")).stats
+        _same_bits(fewer, whole)
+        assert set(fewer["n_members"]) == {4}
+
+    def test_a_cell_of_exclude_comes_out_and_a_star_is_every_value(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        by_expect = _regroup(_narrowed(states, root / "by_expect"))
+        by_exclude = _regroup(
+            _narrowed(states, root / "by_exclude", expect=LEVELS, exclude=[("*", "z1")])
+        )
+        _same_bits(by_expect.stats, by_exclude.stats)
+        # the same leaves, so one identity, however they were declared
+        assert (
+            _manifest(root / "by_expect")["regroup"]["digest"]
+            == _manifest(root / "by_exclude")["regroup"]["digest"]
+        )
+
+    def test_the_leaves_taken_are_in_what_made_the_statistics(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        _regroup(_regroup_cfg(states, root / "every"))
+        _regroup(_narrowed(states, root / "fewer"))
+        _regroup(
+            _narrowed(
+                states, root / "others", expect={**FEWER, "zeppelin": ["z0", "z1"]}
+            )
+        )
+        made = {name: _manifest(root / name) for name in ("every", "fewer", "others")}
+        for key in ("statistics_digest",):
+            assert len({m[key] for m in made.values()}) == 3
+        assert len({m["regroup"]["digest"] for m in made.values()}) == 3
+        # a regroup of every leaf is made by what it was made by before
+        # the key: the three fields and no other
+        every = made["every"]["regroup"]
+        assert every["digest"] == leaves.canonical_digest(
+            {
+                "by": ["iso"],
+                "leaves_manifest_content_sha256": every[
+                    "leaves_manifest_content_sha256"
+                ],
+                "weights_sha256": every["weights_sha256"],
+            }
+        )
+        assert "expect" not in every and "n_leaves_aggregated" not in every
+        assert every["n_leaves"] == 6
+
+    def test_the_record_says_what_was_declared_and_what_was_taken(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        _regroup(
+            _narrowed(states, root / "fewer", expect=LEVELS, exclude=[("k1", "z1")])
+        )
+        record = _manifest(root / "fewer")["regroup"]
+        assert record["expect"] == LEVELS
+        assert record["exclude"] == [["k1", "z1"]]
+        assert record["n_leaves"] == 5
+        assert record["n_leaves_aggregated"] == 6
+
+    def test_a_regroup_that_declares_every_leaf_says_so(self, setup):
+        """Its statistics are those of a regroup that declares none, and
+        its identity holds the leaves it named."""
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        every = _regroup(_regroup_cfg(states, root / "every")).stats
+        named = _regroup(_narrowed(states, root / "named", expect=LEVELS)).stats
+        _same_bits(every, named)
+        assert (
+            _manifest(root / "every")["regroup"]["digest"]
+            != _manifest(root / "named")["regroup"]["digest"]
+        )
+
+    def test_the_counts_are_written_whatever_the_config_asks(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        asked_for_none = _narrowed(
+            states, root / "fewer", stats=_stats(include_n_members=False)
+        )
+        stats = _regroup(asked_for_none).stats
+        assert set(stats["n_members"]) == {4}
+        unnamed = _stats(include_n_members=False)
+        del unnamed["model_dims"]
+        with pytest.raises(
+            ValueError, match="2 of the 6 aggregated leaves are not declared"
+        ):
+            _regroup(_narrowed(states, root / "unnamed", stats=unnamed))
+
+    def test_a_model_weight_is_asked_only_of_the_models_taken(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        table = root / "model_weights.tsv"
+        table.write_text("quantile\tmodel\tweight\n1\tz0\t0.25\n1\tz2\t0.75\n")
+        weighted = _stats(
+            model_weights=str(table),
+            model_weight_level="zeppelin",
+            quantile_method="inverted_cdf",
+        )
+        with pytest.raises(ValueError, match="z1"):
+            _regroup(_regroup_cfg(states, root / "every", stats=weighted))
+        taken = _regroup(_narrowed(states, root / "fewer", stats=weighted))
+        assert not taken.stats.empty
+        record = _manifest(root / "fewer")["model_weights_record"]
+        assert "z1" not in json.dumps(record)
+
+    def test_a_leaf_it_does_not_take_is_not_read(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        (states / "leaves" / "k0" / "z1" / "damages.aggregated.parquet").unlink()
+        with pytest.raises(ValueError, match="is not the one its leaves manifest"):
+            _regroup(_regroup_cfg(states, root / "every"))
+        assert not _regroup(_narrowed(states, root / "fewer")).stats.empty
+
+    def test_the_dry_run_says_how_many_leaves_it_takes(self, setup):
+        states, _ = _aggregate(setup, "ratio")
+        plan = run_regroup(
+            RegroupPipelineConfig.model_validate(
+                _narrowed(states, setup["root"] / "regrouped")
+            ),
+            dry_run=True,
+        )
+        assert plan.lines[0] == (
+            "regroup: ratio run of 4 of the 6 leaves it aggregated, 6 targets "
+            "into 3 groups by ['iso']"
+        )
+
+    def test_exclude_without_expect_is_refused(self, setup):
+        states, _ = _aggregate(setup, "extensive")
+        cfg = _regroup_cfg(states, setup["root"] / "out")
+        cfg["regroup"]["exclude"] = [["k0", "z1"]]
+        with pytest.raises(ValueError, match="regroup.expect is not set"):
+            RegroupPipelineConfig.model_validate(cfg)
+
+    @pytest.mark.parametrize(
+        "expect, exclude, says",
+        [
+            (
+                {"kumquat": ["k0"]},
+                [],
+                r"regroup.expect keys \['kumquat'\] must match the levels of "
+                r"the leaves \['kumquat', 'zeppelin'\] exactly",
+            ),
+            (
+                {"kumquat": ["k0"], "zeppelin": []},
+                [],
+                "regroup.expect.zeppelin must list at least one value",
+            ),
+            (
+                {"kumquat": ["k0", "k1"], "zeppelin": ["z0", "z9"]},
+                [],
+                r"2 declared leaves are not in the leaves manifest .* \(first: "
+                r"k0/z9\). A regroup can take fewer leaves than were "
+                r"aggregated, not more",
+            ),
+            (LEVELS, [["k0"]], "must have one value per level"),
+            (LEVELS, [["k0", "z9"]], "'z9' is not a declared value of level"),
+            (LEVELS, [["*", "*"]], "leaves out every leaf"),
+        ],
+    )
+    def test_a_declaration_the_leaves_do_not_bear_is_refused(
+        self, setup, expect, exclude, says
+    ):
+        states, _ = _aggregate(setup, "extensive")
+        cfg = _narrowed(states, setup["root"] / "out", expect=expect, exclude=exclude)
+        with pytest.raises(ValueError, match=says):
+            _regroup(cfg)
+        assert not (setup["root"] / "out").exists()

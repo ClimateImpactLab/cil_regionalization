@@ -106,7 +106,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Literal, Optional, Sequence, Union
+from typing import Callable, Iterable, Literal, Mapping, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
@@ -260,14 +260,7 @@ class TreeConfig(_Strict):
 
     @model_validator(mode="after")
     def _expect_covers_levels(self) -> "TreeConfig":
-        if set(self.expect) != set(self.levels):
-            raise ValueError(
-                f"tree.expect keys {sorted(self.expect)} must match "
-                f"tree.levels {self.levels} exactly"
-            )
-        for level, values in self.expect.items():
-            if not values:
-                raise ValueError(f"tree.expect.{level} must list at least one value")
+        check_expect(self.levels, self.expect, "tree", "tree.levels")
         if self.store is not None:
             for brace in _store_levels(self.store):
                 if brace not in self.levels:
@@ -280,21 +273,97 @@ class TreeConfig(_Strict):
                 "tree.subtract_filename equals tree.filename; subtracting a "
                 "file from itself is always zero"
             )
-        for cell in self.exclude:
-            if len(cell) != len(self.levels):
-                raise ValueError(
-                    f"tree.exclude entry {cell} must have one value per "
-                    f"level {self.levels}"
-                )
-            if all(value == EVERY_VALUE for value in cell):
-                raise ValueError(f"tree.exclude entry {cell} leaves out every leaf")
-            for level, value in zip(self.levels, cell):
-                if value != EVERY_VALUE and value not in self.expect[level]:
-                    raise ValueError(
-                        f"tree.exclude entry {cell}: {value!r} is not a "
-                        f"declared value of level {level!r}"
-                    )
+        check_exclude(self.levels, self.expect, self.exclude, "tree")
         return self
+
+
+def check_expect(
+    levels: Sequence[str], expect: Mapping[str, Sequence[str]], table: str, of: str
+) -> None:
+    """Raise if ``expect``, of the config table ``table``, does not give
+    the values of each of ``levels`` and of nothing else. ``of`` says
+    what the levels are, in the message."""
+    if set(expect) != set(levels):
+        raise ValueError(
+            f"{table}.expect keys {sorted(expect)} must match "
+            f"{of} {list(levels)} exactly"
+        )
+    for level, values in expect.items():
+        if not values:
+            raise ValueError(f"{table}.expect.{level} must list at least one value")
+
+
+def check_exclude(
+    levels: Sequence[str],
+    expect: Mapping[str, Sequence[str]],
+    exclude: Sequence[Sequence[str]],
+    table: str,
+) -> None:
+    """Raise if a cell of ``exclude``, of the config table ``table``,
+    does not hold one value for each of ``levels``, each of them ``"*"``
+    or a value ``expect`` declares, or leaves out every leaf."""
+    for cell in exclude:
+        if len(cell) != len(levels):
+            raise ValueError(
+                f"{table}.exclude entry {cell} must have one value per "
+                f"level {list(levels)}"
+            )
+        if all(value == EVERY_VALUE for value in cell):
+            raise ValueError(f"{table}.exclude entry {cell} leaves out every leaf")
+        for level, value in zip(levels, cell):
+            if value != EVERY_VALUE and value not in expect[level]:
+                raise ValueError(
+                    f"{table}.exclude entry {cell}: {value!r} is not a "
+                    f"declared value of level {level!r}"
+                )
+
+
+def declared_leaves(
+    levels: Sequence[str],
+    expect: Mapping[str, Sequence[str]],
+    exclude: Sequence[Sequence[str]],
+) -> list[tuple[str, ...]]:
+    """The leaves ``expect`` declares over ``levels``, every combination
+    of its values in the order of the levels, less the cells of
+    ``exclude``, where ``"*"`` stands for every value of its level. A
+    run and a regroup both take their leaves from here."""
+    excluded = [tuple(cell) for cell in exclude]
+    return [
+        combo
+        for combo in itertools.product(*(expect[level] for level in levels))
+        if not any(
+            all(want in (EVERY_VALUE, value) for want, value in zip(cell, combo))
+            for cell in excluded
+        )
+    ]
+
+
+def refuse_leaves_not_aggregated(
+    declared: Sequence[tuple[str, ...]], listed, path, taker: str
+) -> None:
+    """Raise if a leaf of ``declared`` is not among ``listed``, the leaves
+    the leaves manifest at ``path`` lists. ``taker`` says in the message
+    what takes them, which can take fewer leaves than were aggregated,
+    not more."""
+    absent = [leaf for leaf in declared if leaf not in listed]
+    if absent:
+        raise ValueError(
+            f"{len(absent)} declared leaves are not in the leaves manifest "
+            f"{path} (first: {'/'.join(absent[0])}). "
+            f"{taker} fewer leaves than were aggregated, "
+            f"not more."
+        )
+
+
+def fewer_leaves_said(taken: int, aggregated: int) -> list[str]:
+    """Why the statistics carry their counts whatever the config says,
+    where fewer leaves are taken than were aggregated, and nothing where
+    all are."""
+    if taken < aggregated:
+        return [
+            f"{aggregated - taken} of the {aggregated} aggregated leaves are not declared"
+        ]
+    return []
 
 
 class DataConfig(_Strict):
@@ -1427,16 +1496,9 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
     store is, or a value it selects."""
     root = Path(cfg.tree.root)
     out_root = Path(cfg.output.dir)
-    value_lists = [cfg.tree.expect[level] for level in cfg.tree.levels]
-    excluded = [tuple(cell) for cell in cfg.tree.exclude]
     leaves: list[Leaf] = []
     missing: list[Leaf] = []
-    for combo in itertools.product(*value_lists):
-        if any(
-            all(want in (EVERY_VALUE, value) for want, value in zip(cell, combo))
-            for cell in excluded
-        ):
-            continue
+    for combo in declared_leaves(cfg.tree.levels, cfg.tree.expect, cfg.tree.exclude):
         rel = Path(*combo)
         selection = None
         if cfg.tree.store is not None:
@@ -3355,14 +3417,12 @@ def _reduce_request(
 
     common = tuple((_window_label(lo, hi), lo, hi) for lo, hi in _windows(cfg))
     listed = {tuple(entry["leaf"]): entry for entry in document["leaves"]}
-    absent = [leaf.values for leaf in plan.leaves if leaf.values not in listed]
-    if absent:
-        raise ValueError(
-            f"{len(absent)} declared leaves are not in the leaves manifest "
-            f"{plan.leaves_manifest_path} (first: {'/'.join(absent[0])}). "
-            f"Stage 'reduce' can pool fewer leaves than were aggregated, "
-            f"not more."
-        )
+    refuse_leaves_not_aggregated(
+        [leaf.values for leaf in plan.leaves],
+        listed,
+        plan.leaves_manifest_path,
+        "Stage 'reduce' can pool",
+    )
     weight_level = (
         cfg.tree.levels.index(cfg.stats.model_weight_level)
         if model_weights is not None
@@ -3409,12 +3469,7 @@ def _reduce_request(
             )
         )
 
-    reasons = []
-    if len(leaves) < len(document["leaves"]):
-        reasons.append(
-            f"{len(document['leaves']) - len(leaves)} of the "
-            f"{len(document['leaves'])} aggregated leaves are not declared"
-        )
+    reasons = fewer_leaves_said(len(leaves), len(document["leaves"]))
     if warming is None and len({leaf.windows for leaf in leaves}) > 1:
         reasons.append("the windows differ between leaves")
 
