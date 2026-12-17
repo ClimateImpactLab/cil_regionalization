@@ -32,6 +32,7 @@ import geopandas as gpd
 import shapely
 
 from cil_regionalization.config import InvalidGeomPolicy, RegionsConfig
+from cil_regionalization.manifest import check_file_set_unchanged, geometry_file_set
 
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,9 @@ class RegionSet:
     # The SHA256 of the bytes read from a `gs://` source, for the manifest,
     # which hashes a local file from its path instead.
     source_sha256: str | None = None
+    # Every file behind a source read from a local path, as
+    # `geometry_file_set` gives it, taken before the read.
+    source_files: dict | None = None
 
     @classmethod
     def from_config(cls, cfg: RegionsConfig) -> "RegionSet":
@@ -74,7 +78,7 @@ class RegionSet:
                 gdf=None,
             )
         source_uri = cfg.path  # type: ignore[assignment]
-        gdf, source_sha256 = _read_regions(source_uri)
+        gdf, source_sha256, source_files = _read_regions(source_uri)
         _check_id_fields(gdf, cfg.id_fields)
         gdf, unknown_keep, unknown_drop = _apply_filters(gdf, cfg.keep, cfg.drop)
         # Shapefiles without a .prj file lack a CRS; the canonical IR
@@ -97,6 +101,7 @@ class RegionSet:
             unknown_drop_ids=unknown_drop,
             source_uri=str(source_uri),
             source_sha256=source_sha256,
+            source_files=source_files,
         )
 
     @property
@@ -123,9 +128,14 @@ class RegionSet:
             yield ids, row.geometry
 
 
-def _read_regions(source: str | Path) -> tuple[gpd.GeoDataFrame, str | None]:
+def _read_regions(
+    source: str | Path,
+) -> tuple[gpd.GeoDataFrame, str | None, dict | None]:
     """Regions from a local path or a `gs://` URI, with the SHA256 of the
-    bytes read from a `gs://` one, None for a local path.
+    bytes read from a `gs://` one, None for a local path, and every file
+    behind a local path as `geometry_file_set` gives it, None for a
+    `gs://` one. The files are recorded before the read and looked at
+    again after it.
 
     A ``.parquet`` or ``.geoparquet`` file is read with `gpd.read_parquet`
     and anything else with `gpd.read_file`. Any other remote file, and a
@@ -138,14 +148,18 @@ def _read_regions(source: str | Path) -> tuple[gpd.GeoDataFrame, str | None]:
     # up from ADC.
     source_str = str(source)
     if source_str.startswith("gs://"):
-        return _read_remote_regions(source_str)
+        return (*_read_remote_regions(source_str), None)
     path = Path(source_str)
     if not path.exists():
         raise FileNotFoundError(f"regions.path not found: {path}")
     suffix = path.suffix.lower()
+    files = geometry_file_set(path)
     if suffix in (".parquet", ".geoparquet"):
-        return gpd.read_parquet(path), None
-    return gpd.read_file(path), None
+        gdf = gpd.read_parquet(path)
+    else:
+        gdf = gpd.read_file(path)
+    check_file_set_unchanged(path, files)
+    return gdf, None, files
 
 
 def _read_remote_regions(uri: str) -> tuple[gpd.GeoDataFrame, str]:

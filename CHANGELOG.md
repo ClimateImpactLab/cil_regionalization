@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A weights manifest and a target layers manifest say, under `environment`, the machine, its system and its processor, GEOS, PROJ, and the GDAL of each of pyogrio and rasterio, and a target layers manifest names its Python. `compare_manifests` treats `environment` as a machine field.
+- `prepare_target_layers` names every file behind its source under `source_set`, a shapefile's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` each by its size and sha256 or as absent, with the other files of the same stem under `source_not_read`. It takes the record before it reads the source, and is refused if a file has another size after the read or a file has come to lie beside it.
+- `prepare_target_layers` reads the layer of a GeoPackage that `layer` names and records it under `source_layer` with the features it holds. A GeoPackage with a `-wal`, `-shm` or `-journal` beside it is refused, since its bytes are then not what a reader reads.
+  A call that reads a GeoPackage has to name its layer.
+- A weights manifest names every file behind its regions and its source units under `input_sets`, where it held one checksum for each, so a shapefile's `.dbf`, which holds its keys, is recorded.
+- The declared version is 0.6.0, the last release. The v0.6.0 tag and the commits after it declared 0.5.0, so a manifest they wrote names 0.5.0. This corrects a wrong value once and releases nothing.
+- The suite fails where the declared version is below the newest tag the commit can reach, is not the newest release heading of this file, or is not the tag on the commit itself.
 - `compare_manifests` leaves out the hash and the size of a document's file where the hash of what the document says stands beside them, and across machines the `leaves_manifest_sha256` of a statistics manifest.
 - A combined and a regrouped run's identity is made of the hash of what each leaves manifest says, where it was made of the hash of the file, which moved with the number of processes the leaves were aggregated with.
   `combine.digest`, `regroup.digest` and the `statistics_digest` of such a run differ from those written before over the same leaves.
@@ -72,6 +79,9 @@
   Leaves written in leaf format version 2 are refused and have to be written again with stage `aggregate`.
 - `combine` takes a `weight_share` column as a share rather than as part of the key, and a combined row carries the smallest of its frames' shares.
 - `regroup` reads the `weight_share` a reduced frame carries rather than grouping by it, and an extensive regroup takes an optional `basis`, with which its share is the basis behind its total and without which it is the smallest of its targets' shares.
+
+## v0.6.0
+
 - `regroup` gives NaN for an extensive group in a window and member where one of its targets has no value, so a country made from a reduced frame that holds a NaN changes when made again.
 - New: an intensive `regroup` writes `weight_share`, the share of each group's basis its mean rests on, exactly 1 for a complete group.
 - `window_means`, `pooled_statistics` and `summarize_samples` take a `weight_share` column as a share rather than as part of the group key, and give each value the smallest share of what it was taken over, so statistics taken of a frame that holds the column change when taken again.
@@ -89,6 +99,7 @@
 - A ratio can be taken of a histclim difference when its denominator is joined from a table.
 - A pipeline config that needs an extra the environment does not have is refused before the tree is walked, by the dry run as well.
 - The pipeline logs the source units its leaves skip and the targets they leave out or rest on part of once for the run instead of once a leaf.
+- The example SLURM jobs and the cluster setup script purge the loaded modules before they load their own.
 - Statistics are refused as a leaf, as a histclim file and as the input of `apply_weights` or `regroup`.
   A `quantile` column or a column named for a quantile or a mean, such as `q05` or `tas_mean`, counts as statistics and has to be renamed first.
 - Every statistics file has a `plain_median` column, true where `lower_step` took an ordinary median at the 50th percentile because every member counts the same.
@@ -160,6 +171,9 @@
 - The lowest pandas the package declares is 2.1.
   An environment on pandas 2.0 has to upgrade.
 - Fixed: `cross_backend_compare` and `legacy_compare` no longer need pandas 2.2.
+- Fixed: the data scripts of `examples/energy` and `examples/labor` no longer fail with a NameError.
+- New: `examples/france/` runs the whole chain in one marimo notebook for mortality in metropolitan France.
+- New: `docs/reference.md` lists every public name and every config key and the test suite fails when it is out of date.
 
 ## v0.5.0
 

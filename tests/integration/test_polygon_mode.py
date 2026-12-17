@@ -408,6 +408,73 @@ class TestManifestAndProvenance:
         assert m.row_counts["source_units"] == 5
         assert m.row_counts["regions"] == 2
 
+    def test_manifest_says_what_machine_and_libraries_made_it(
+        self, targets_level1, source_units
+    ):
+        """It went red with a manifest that named Python and the packages
+        and neither the machine, GEOS, PROJ nor GDAL."""
+        from cil_regionalization.manifest import collect_environment
+
+        m = _run(
+            _cfg(targets_level1, source_units, target_id_fields=["target_id"])
+        ).manifest
+        assert m.environment == collect_environment()
+        assert set(m.environment) == {
+            "machine",
+            "system",
+            "release",
+            "cpu",
+            "geos",
+            "proj",
+            "gdal",
+        }
+        assert json.loads(m.to_json())["environment"] == m.environment
+
+    def test_manifest_names_every_file_behind_its_geometry(
+        self, tmp_path, targets_level1, source_units
+    ):
+        """It went red with the source units named by their .shp alone,
+        which holds no key: the keys are in the .dbf."""
+        import hashlib
+
+        folder = tmp_path / "units"
+        folder.mkdir()
+        shapefile = folder / "units.shp"
+        gpd.read_parquet(source_units).to_file(shapefile)
+        # as the impact regions are distributed, with no CRS file and no
+        # encoding file
+        (folder / "units.prj").unlink()
+        (folder / "units.cpg").unlink()
+        (folder / "units.fgh").write_bytes(b"not a file a reader opens")
+        result = _run(_cfg(targets_level1, shapefile, target_id_fields=["target_id"]))
+        m = result.manifest
+
+        def named(path):
+            return {
+                "file": path.name,
+                "size": path.stat().st_size,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+
+        assert m.manifest_version == 3
+        assert m.input_sets["geometry:source"] == {
+            "files": [
+                named(folder / "units.shp"),
+                named(folder / "units.shx"),
+                named(folder / "units.dbf"),
+                {"file": "units.prj", "absent": True},
+                {"file": "units.cpg", "absent": True},
+            ],
+            "not_read": ["units.fgh"],
+        }
+        assert m.inputs["geometry:source"] == named(folder / "units.shp")["sha256"]
+        assert m.input_sets["geometry:regions"] == {
+            "files": [named(targets_level1)],
+            "not_read": [],
+        }
+        assert m.inputs["geometry:regions"] == named(targets_level1)["sha256"]
+        assert json.loads(m.to_json())["input_sets"] == m.input_sets
+
     def test_empty_target_recorded(self, tmp_path, source_units):
         targets = gpd.GeoDataFrame(
             {

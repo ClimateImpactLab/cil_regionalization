@@ -91,6 +91,8 @@ from cil_regionalization.dissolve import LevelSpec, prepare_target_layers
 
 _DEFAULT_OUT = _ROOT / "data" / "targets" / "gadm41"
 _DEFAULT_VERSION = "gadm-4.10-impactmap-copy-2022"
+# the one layer of gadm_410.gpkg
+_LAYER = "gadm_410"
 
 _LEVELS = [
     LevelSpec("adm0", ("GID_0",), ("NAME_0",)),
@@ -170,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         version=args.version,
         repair=_repair_gbr_gid1,
         repair_record=_REPAIR_RECORD,
+        layer=_LAYER,
     )
     print(f"repair applied: {_REPAIR_RECORD['name']} ({_REPAIR_RECORD['rows']} rows)")
 

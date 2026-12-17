@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import geopandas as gpd
 import pytest
@@ -151,6 +152,168 @@ class TestPrepareTargetLayers:
             == hashlib.sha256(level.read_bytes()).hexdigest()
         )
 
+    def test_manifest_says_what_machine_and_libraries_made_the_layers(self, tmp_path):
+        """It went red with a manifest that named the packages and
+        neither Python, the machine, GEOS, PROJ nor GDAL."""
+        from cil_regionalization.manifest import collect_environment, python_version
+
+        source = tmp_path / "combined.parquet"
+        _pieces().to_parquet(source)
+        prepare_target_layers(
+            source,
+            [LevelSpec("adm0", ("iso",), ("name1",))],
+            tmp_path / "targets",
+            version="synthetic-combined-v1",
+        )
+        on_disk = json.loads(
+            (tmp_path / "targets" / "targets.manifest.json").read_text()
+        )
+        assert on_disk["environment"] == collect_environment()
+        assert on_disk["python_version"] == python_version()
+
+    def test_shapefile_source_named_file_by_file(self, tmp_path):
+        """It went red with the source named by its .shp alone."""
+        import hashlib
+
+        folder = tmp_path / "source"
+        folder.mkdir()
+        source = folder / "combined.shp"
+        _pieces().to_file(source)
+        (folder / "combined.cpg").unlink()
+        (folder / "combined.dbf~").write_bytes(b"an older table")
+        (folder / "combined.fgh").write_bytes(b"not a file a reader opens")
+        (folder / "other.dbf").write_bytes(b"of another layer")
+        prepare_target_layers(
+            source,
+            [LevelSpec("adm0", ("iso",), ("name1",))],
+            tmp_path / "targets",
+            version="synthetic-combined-v1",
+        )
+        on_disk = json.loads(
+            (tmp_path / "targets" / "targets.manifest.json").read_text()
+        )
+        by_name = {entry["file"]: entry for entry in on_disk["source_set"]}
+        assert list(by_name) == [
+            "combined.shp",
+            "combined.shx",
+            "combined.dbf",
+            "combined.prj",
+            "combined.cpg",
+        ]
+        for name in ("combined.shp", "combined.shx", "combined.dbf", "combined.prj"):
+            path = folder / name
+            assert by_name[name] == {
+                "file": name,
+                "size": path.stat().st_size,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+        assert by_name["combined.cpg"] == {"file": "combined.cpg", "absent": True}
+        assert on_disk["source_not_read"] == ["combined.dbf~", "combined.fgh"]
+        assert on_disk["source_sha256"] == by_name["combined.shp"]["sha256"]
+        assert on_disk["manifest_version"] == 3
+
+    def test_parquet_source_is_a_set_of_one(self, tmp_path):
+        import hashlib
+
+        source = tmp_path / "combined.parquet"
+        _pieces().to_parquet(source)
+        (tmp_path / "combined.notes.txt").write_text("beside the source")
+        prepare_target_layers(
+            source,
+            [LevelSpec("adm0", ("iso",), ("name1",))],
+            tmp_path / "targets",
+            version="synthetic-combined-v1",
+        )
+        on_disk = json.loads(
+            (tmp_path / "targets" / "targets.manifest.json").read_text()
+        )
+        sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+        assert on_disk["source_set"] == [
+            {
+                "file": "combined.parquet",
+                "size": source.stat().st_size,
+                "sha256": sha256,
+            }
+        ]
+        assert on_disk["source_not_read"] == ["combined.notes.txt"]
+        assert on_disk["source_sha256"] == sha256
+
+    def test_another_format_says_nothing_of_what_was_not_read(self, tmp_path):
+        source = tmp_path / "combined.geojson"
+        _pieces().to_file(source, driver="GeoJSON")
+        (tmp_path / "combined.qmd").write_text("beside the source")
+        prepare_target_layers(
+            source,
+            [LevelSpec("adm0", ("iso",), ("name1",))],
+            tmp_path / "targets",
+            version="synthetic-combined-v1",
+        )
+        on_disk = json.loads(
+            (tmp_path / "targets" / "targets.manifest.json").read_text()
+        )
+        assert [entry["file"] for entry in on_disk["source_set"]] == [
+            "combined.geojson"
+        ]
+        assert "source_not_read" not in on_disk
+
+    def test_set_found_whatever_the_case_of_an_extension(self):
+        from cil_regionalization.manifest import _shapefile_set
+
+        held, others = _shapefile_set(
+            "A.SHP", ["A.SHP", "A.SHX", "A.dbf", "A.DBF~", "B.PRJ"]
+        )
+        assert held == {
+            ".shp": "A.SHP",
+            ".shx": "A.SHX",
+            ".dbf": "A.dbf",
+            ".prj": None,
+            ".cpg": None,
+        }
+        assert others == ["A.DBF~"]
+
+    def test_two_names_for_one_extension_refused(self):
+        from cil_regionalization.manifest import _shapefile_set
+
+        with pytest.raises(ValueError, match="a.DBF.*a.dbf"):
+            _shapefile_set("a.shp", ["a.shp", "a.shx", "a.dbf", "a.DBF"])
+
+    def test_layer_named_for_a_shapefile_refused(self, tmp_path):
+        source = tmp_path / "combined.shp"
+        _pieces().to_file(source)
+        with pytest.raises(ValueError, match="holds one layer and takes no name"):
+            prepare_target_layers(
+                source,
+                [LevelSpec("adm0", ("iso",), ("name1",))],
+                tmp_path / "targets",
+                version="synthetic-combined-v1",
+                layer="combined",
+            )
+
+    def test_source_of_another_size_after_the_read_refused(self, tmp_path, monkeypatch):
+        import cil_regionalization.dissolve as dissolve
+
+        source = tmp_path / "combined.shp"
+        _pieces().to_file(source)
+        table = tmp_path / "combined.dbf"
+        real = gpd.read_file
+
+        def reads_while_another_writes(path, **kwargs):
+            frame = real(path, **kwargs)
+            table.write_bytes(table.read_bytes() + b"a row another program added")
+            return frame
+
+        monkeypatch.setattr(dissolve.gpd, "read_file", reads_while_another_writes)
+        with pytest.raises(
+            ValueError, match=r"combined\.dbf held \d+ bytes before .* and holds \d+"
+        ):
+            prepare_target_layers(
+                source,
+                [LevelSpec("adm0", ("iso",), ("name1",))],
+                tmp_path / "targets",
+                version="synthetic-combined-v1",
+            )
+        assert not (tmp_path / "targets" / "targets.manifest.json").exists()
+
     def test_source_without_crs_rejected(self, tmp_path):
         source = tmp_path / "no_crs.parquet"
         bare = gpd.GeoDataFrame(
@@ -165,6 +328,148 @@ class TestPrepareTargetLayers:
                 tmp_path / "targets",
                 version="v1",
             )
+
+
+def _geopackage(folder: Path) -> Path:
+    """A GeoPackage of two layers, whose first holds one feature and
+    whose second, ``units``, holds the six pieces."""
+    folder.mkdir()
+    path = folder / "combined.gpkg"
+    _pieces().iloc[:1].to_file(path, layer="first", driver="GPKG")
+    _pieces().to_file(path, layer="units", driver="GPKG")
+    return path
+
+
+class TestGeoPackageSource:
+    LEVELS = [LevelSpec("adm0", ("iso",), ("name1",))]
+
+    def _prepare(self, path, tmp_path, **kwargs):
+        return prepare_target_layers(
+            path,
+            self.LEVELS,
+            tmp_path / "targets",
+            version="synthetic-combined-v1",
+            **kwargs,
+        )
+
+    def test_layer_read_recorded_with_its_features(self, tmp_path):
+        """It went red with the first layer read, whatever layer held the
+        units, and nothing in the manifest to say which."""
+        import hashlib
+
+        path = _geopackage(tmp_path / "source")
+        sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        self._prepare(path, tmp_path, layer="units")
+        on_disk = json.loads(
+            (tmp_path / "targets" / "targets.manifest.json").read_text()
+        )
+        assert on_disk["source_layer"] == {"name": "units", "features": 6}
+        assert on_disk["n_source_features"] == 6
+        assert on_disk["levels"]["adm0"]["n_units"] == 2
+        assert on_disk["source_set"] == [
+            {"file": "combined.gpkg", "size": path.stat().st_size, "sha256": sha256},
+            {"file": "combined.gpkg-wal", "absent": True},
+            {"file": "combined.gpkg-shm", "absent": True},
+            {"file": "combined.gpkg-journal", "absent": True},
+        ]
+        assert on_disk["source_not_read"] == []
+        assert on_disk["source_sha256"] == sha256
+        # the read wrote nothing beside the file and left its bytes alone
+        assert [p.name for p in path.parent.iterdir()] == ["combined.gpkg"]
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == sha256
+
+    def test_no_layer_named_refused(self, tmp_path):
+        path = _geopackage(tmp_path / "source")
+        with pytest.raises(
+            ValueError, match=r"no layer is named. It holds \['first', 'units'\]"
+        ):
+            self._prepare(path, tmp_path)
+
+    def test_layer_it_does_not_hold_refused(self, tmp_path):
+        path = _geopackage(tmp_path / "source")
+        with pytest.raises(
+            ValueError, match=r"has no layer 'unit'. It holds \['first', 'units'\]"
+        ):
+            self._prepare(path, tmp_path, layer="unit")
+
+    @pytest.mark.parametrize(
+        "added, says",
+        [
+            ("-wal", "write-ahead log and can hold pages that are not in the file"),
+            ("-journal", "journal of a write that did not finish"),
+            ("-shm", "the log is not there"),
+        ],
+    )
+    def test_file_sqlite_left_beside_it_refused(self, tmp_path, added, says):
+        path = _geopackage(tmp_path / "source")
+        beside = path.parent / (path.name + added)
+        beside.write_bytes(b"left by a writer")
+        with pytest.raises(ValueError, match=says) as refusal:
+            self._prepare(path, tmp_path, layer="units")
+        assert beside.name in str(refusal.value)
+        assert "select count(*) from gpkg_contents" in str(refusal.value)
+        assert not (tmp_path / "targets" / "targets.manifest.json").exists()
+
+    def test_log_named_before_its_index(self, tmp_path):
+        """With the log there, its index does not say the log is gone."""
+        path = _geopackage(tmp_path / "source")
+        for added in ("-wal", "-shm"):
+            (path.parent / (path.name + added)).write_bytes(b"left by a writer")
+        with pytest.raises(ValueError, match="write-ahead log") as refusal:
+            self._prepare(path, tmp_path, layer="units")
+        assert "the log is not there" not in str(refusal.value)
+
+    def test_file_that_comes_to_lie_beside_it_during_the_read_refused(
+        self, tmp_path, monkeypatch
+    ):
+        import cil_regionalization.dissolve as dissolve
+
+        path = _geopackage(tmp_path / "source")
+        real = gpd.read_file
+
+        def reads_while_another_writes(source, **kwargs):
+            frame = real(source, **kwargs)
+            (path.parent / "combined.gpkg-wal").write_bytes(b"another writer's")
+            return frame
+
+        monkeypatch.setattr(dissolve.gpd, "read_file", reads_while_another_writes)
+        with pytest.raises(
+            ValueError,
+            match=r"combined\.gpkg-wal was not there before .* is there after",
+        ):
+            self._prepare(path, tmp_path, layer="units")
+        assert not (tmp_path / "targets" / "targets.manifest.json").exists()
+
+    def test_read_that_gives_fewer_features_than_the_layer_holds_refused(
+        self, tmp_path, monkeypatch
+    ):
+        import cil_regionalization.dissolve as dissolve
+
+        path = _geopackage(tmp_path / "source")
+        real = gpd.read_file
+        monkeypatch.setattr(
+            dissolve.gpd, "read_file", lambda source, **kw: real(source, **kw).iloc[:5]
+        )
+        with pytest.raises(ValueError, match="holds 6 features and the read gave 5"):
+            self._prepare(path, tmp_path, layer="units")
+
+    def test_sqlite_file_the_real_thing_leaves_refused(self, tmp_path):
+        """A write-ahead log as SQLite itself leaves it, not a stand-in:
+        a writer that committed and was not closed."""
+        import sqlite3
+
+        path = _geopackage(tmp_path / "source")
+        writer = sqlite3.connect(path)
+        try:
+            writer.execute("pragma journal_mode=wal").fetchone()
+            writer.execute("pragma wal_autocheckpoint=0")
+            writer.execute("create table left_open (x)")
+            writer.commit()
+            assert (path.parent / "combined.gpkg-wal").exists()
+            with pytest.raises(ValueError, match="write-ahead log"):
+                self._prepare(path, tmp_path, layer="units")
+        finally:
+            writer.close()
 
 
 class TestDropQuery:
