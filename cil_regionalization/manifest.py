@@ -18,7 +18,7 @@ import json
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from cil_regionalization.grid import GridSpec
 
@@ -51,10 +51,16 @@ STATISTICS_MANIFEST_VERSION = 3
 # The weights manifest.
 # 1: a gs:// write records each file's sha256 under "outputs", as a local
 # write does
-WEIGHTS_MANIFEST_VERSION = 1
+# 2: under "input_sets", every file behind each geometry input read from
+# a local path, as `geometry_file_set` gives it
+WEIGHTS_MANIFEST_VERSION = 2
 # The manifest of the target layers `prepare_target_layers` writes.
 # 1: each level's file by its size and sha256
-TARGETS_MANIFEST_VERSION = 1
+# 2: every file of the source's set by its size and sha256, or as absent,
+# under "source_set", the other files of the source's stem under
+# "source_not_read" where the format's set is known, and the layer read
+# from a GeoPackage with its feature count under "source_layer"
+TARGETS_MANIFEST_VERSION = 2
 
 
 _TRACKED_PACKAGES: tuple[str, ...] = (
@@ -116,6 +122,11 @@ class Manifest:
     # sum-to-one gives no warning.
     partial_coverage: dict[str, Any] | None = None
     inputs: dict[str, str] = field(default_factory=dict)
+    # Every file behind each geometry input read from a local path, keyed
+    # as in ``inputs``, as `geometry_file_set` gives it. A shapefile's
+    # attributes, which hold its keys, are in a file ``inputs`` does not
+    # name. Empty on a manifest written before version 2.
+    input_sets: dict[str, Any] = field(default_factory=dict)
     # SHA256 of each written output file, keyed by filename, recorded by
     # the writer after the file lands. The fetch layer verifies a
     # downloaded weights file against this before loading it; a manifest
@@ -169,6 +180,144 @@ def hash_file(path: str | Path, chunk_size: int = 1 << 20) -> str:
         for chunk in iter(lambda: f.read(chunk_size), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# The files a reader opens for a shapefile, by extension: the geometry,
+# its index, the attributes, which hold every key, the CRS and the
+# encoding of the attributes' text.
+_SHAPEFILE_SET = (".shp", ".shx", ".dbf", ".prj", ".cpg")
+_ONE_FILE = (".parquet", ".geoparquet")
+# What SQLite leaves beside a GeoPackage it has not finished writing, by
+# what it adds to the file's name, with what each says of the file. The
+# log is looked for first, since its index says what it says only where
+# the log is not there.
+_BESIDE_A_GEOPACKAGE = {
+    "-wal": (
+        "It is the file's write-ahead log and can hold pages that are not "
+        "in the file. A reader reads them, and folds them into the file as "
+        "it closes"
+    ),
+    "-journal": (
+        "It is the journal of a write that did not finish, so the file "
+        "holds a part of that write"
+    ),
+    "-shm": (
+        "It is the index of a write-ahead log, and the log is not there, so "
+        "what the log held is in no file here"
+    ),
+}
+
+
+def _shapefile_set(
+    source: str, names: Sequence[str]
+) -> tuple[dict[str, str | None], list[str]]:
+    """The set of the shapefile named ``source`` among the ``names`` of
+    its folder, as each extension of the set with the name that holds it,
+    or None where no name does, and the other names of the same stem.
+    Raises where two names hold one extension, as ``a.dbf`` and ``a.DBF``
+    do."""
+    stem = source.rpartition(".")[0]
+    same_stem = [n for n in names if n.startswith(stem + ".")]
+    held: dict[str, str | None] = {}
+    for wanted in _SHAPEFILE_SET:
+        found = sorted(n for n in same_stem if n[len(stem) :].lower() == wanted)
+        if len(found) > 1:
+            raise ValueError(
+                f"{' and '.join(found)} both hold the {wanted} of {source}, and "
+                f"a record cannot say which of them a reader opens"
+            )
+        held[wanted] = found[0] if found else None
+    in_set = set(held.values())
+    return held, sorted(n for n in same_stem if n not in in_set)
+
+
+def geometry_file_set(path: str | Path) -> dict:
+    """Every file behind the geometry file at ``path``, as a manifest
+    names them, taken before the file is read.
+
+    ``files`` holds each file of the set by its name, size and sha256,
+    or as absent. A shapefile's set is its ``.shp``, ``.shx``, ``.dbf``,
+    ``.prj`` and ``.cpg``. A GeoParquet's is the file. A GeoPackage's is
+    the file with the ``-wal``, ``-shm`` and ``-journal`` SQLite keeps
+    beside one it has not finished writing, each of which has to be
+    absent. ``not_read`` names the other files of the same stem, for
+    these three formats and for no other, whose set is not known here.
+
+    Raises for a GeoPackage with one of the three beside it, since the
+    file's bytes are then not what a reader reads, and for a shapefile
+    two of whose files hold one extension.
+    """
+    path = Path(path)
+    folder, name = path.parent, path.name
+    names = [p.name for p in folder.iterdir() if p.is_file()]
+    stem = name.rpartition(".")[0]
+    suffix = path.suffix.lower()
+
+    def absent(file: str) -> dict:
+        return {"file": file, "absent": True}
+
+    if suffix == ".shp":
+        held, others = _shapefile_set(name, names)
+        files = [
+            absent(f"{stem}{extension}")
+            if found is None
+            else file_record(folder / found, folder)
+            for extension, found in held.items()
+        ]
+        return {"files": files, "not_read": others}
+    if suffix == ".gpkg":
+        for added, means in _BESIDE_A_GEOPACKAGE.items():
+            if name + added in names:
+                raise ValueError(
+                    f"{name + added} lies beside {path}. {means}, and the "
+                    f"file's checksum would not be of what is read. No option "
+                    f"reads a GeoPackage with it there. It goes when the "
+                    f"program that holds the file open closes it, or when the "
+                    f"sqlite3 shell reads from the file once, as in sqlite3 "
+                    f"{name} 'select count(*) from gpkg_contents;', and the "
+                    f"file is whole after that."
+                )
+        beside = [name + added for added in ("-wal", "-shm", "-journal")]
+        others = sorted(
+            n for n in names if n.startswith(stem + ".") and n not in (name, *beside)
+        )
+        return {
+            "files": [file_record(path, folder)] + [absent(b) for b in beside],
+            "not_read": others,
+        }
+    record: dict = {"files": [file_record(path, folder)]}
+    if suffix in _ONE_FILE:
+        record["not_read"] = sorted(
+            n for n in names if n.startswith(stem + ".") and n != name
+        )
+    return record
+
+
+def check_file_set_unchanged(path: str | Path, record: dict) -> None:
+    """Raise if a file of ``record``, which `geometry_file_set` took of
+    the geometry file at ``path`` before it was read, has another size
+    after the read, or has gone, or was absent and is there. The record
+    would then name bytes the read did not have."""
+    folder = Path(path).parent
+    for entry in record["files"]:
+        file = folder / entry["file"]
+        if entry.get("absent"):
+            if file.exists():
+                raise ValueError(
+                    f"{file} was not there before {path} was read and is "
+                    f"there after it, so another program wrote beside the "
+                    f"file during the read"
+                )
+        elif not file.exists():
+            raise ValueError(
+                f"{file} was there before {path} was read and has gone since"
+            )
+        elif file.stat().st_size != entry["size"]:
+            raise ValueError(
+                f"{file} held {entry['size']} bytes before {path} was read "
+                f"and holds {file.stat().st_size} after it, so its recorded "
+                f"checksum is not of the bytes that were read"
+            )
 
 
 def collect_package_versions(

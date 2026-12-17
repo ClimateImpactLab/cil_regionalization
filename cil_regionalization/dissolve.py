@@ -16,6 +16,7 @@ columns are carried verbatim for orientation only, and are never keys.
 from __future__ import annotations
 
 import json
+import sqlite3
 import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -27,9 +28,35 @@ import shapely
 
 from cil_regionalization.manifest import (
     TARGETS_MANIFEST_VERSION,
+    check_file_set_unchanged,
     collect_package_versions,
+    geometry_file_set,
     hash_file,
 )
+
+
+def _geopackage_layers(path: Path) -> dict[str, int]:
+    """The feature layers of the GeoPackage at ``path`` with the features
+    each holds, read from its own tables and not through the reader that
+    reads the geometry. The file is opened as one that cannot change, so
+    SQLite writes nothing beside it."""
+    con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        names = [
+            row[0]
+            for row in con.execute(
+                "select table_name from gpkg_contents "
+                "where data_type = 'features' order by table_name"
+            )
+        ]
+        return {
+            name: con.execute(
+                'select count(*) from "{}"'.format(name.replace('"', '""'))
+            ).fetchone()[0]
+            for name in names
+        }
+    finally:
+        con.close()
 
 
 def _planar_area(geometry: gpd.GeoSeries) -> pd.Series:
@@ -195,8 +222,13 @@ def prepare_target_layers(
     drop_query: str | None = None,
     repair=None,
     repair_record: dict | None = None,
+    layer: str | None = None,
 ) -> dict:
     """Read `source_path` once, dissolve each level, write GeoParquet.
+
+    ``layer`` names the layer to read from a GeoPackage, which can hold
+    several, and has no default there. A shapefile and a GeoParquet hold
+    one, and take none.
 
     ``drop_query`` optionally names source features to exclude before
     dissolving, as a pandas query. Only the columns some level declares
@@ -210,12 +242,23 @@ def prepare_target_layers(
 
     Returns the provenance manifest, also written to
     ``<out_dir>/targets.manifest.json``, with the source identity and
-    checksum, each level's file with its size and checksum, per-level
+    checksum, every file of the source's set, each level's file with its
+    size and checksum, per-level
     counts and area accounting, the version label to
     use as ``regions.version`` in weight configs, and package versions.
+    ``source_set`` and ``source_not_read`` are what `geometry_file_set`
+    gives of the source, taken before it is read, and ``source_sha256``
+    stays the checksum of the file named. A GeoPackage's layer is under
+    ``source_layer`` with the features it holds, counted in the file's
+    own tables, and a layer named of another format by its name alone.
     Raises if only one of ``repair`` and ``repair_record`` is given, if
     the source has no CRS, if ``repair`` changes the number of features,
-    or if ``drop_query`` matches nothing.
+    or if ``drop_query`` matches nothing. Raises for a GeoPackage with
+    no ``layer`` named, with a layer it does not hold, or whose read
+    gives another number of features than its layer holds, for a
+    ``layer`` named of a format that takes none, and if a file of the
+    source's set has another size after the read or a file has come to
+    lie beside it.
     """
     # drop_query and repair exist for documented source defects, such as
     # features whose area duplicates others or a key field left blank on
@@ -237,10 +280,41 @@ def prepare_target_layers(
         for c in list(spec.key_columns) + list(spec.name_columns):
             if c not in needed:
                 needed.append(c)
-    if source_path.suffix.lower() in (".parquet", ".geoparquet"):
+    suffix = source_path.suffix.lower()
+    layered = suffix == ".gpkg"
+    if layered and layer is None:
+        raise ValueError(
+            f"prepare_target_layers: {source_path} is a GeoPackage, which can "
+            f"hold several layers, and no layer is named. It holds "
+            f"{sorted(_geopackage_layers(source_path))}."
+        )
+    if layer is not None and suffix in (".shp", ".parquet", ".geoparquet"):
+        raise ValueError(
+            f"prepare_target_layers: layer {layer!r} is named for "
+            f"{source_path}, and a {suffix} file holds one layer and takes no "
+            f"name for it"
+        )
+    files = geometry_file_set(source_path)
+    layer_features = None
+    if suffix in (".parquet", ".geoparquet"):
         gdf = gpd.read_parquet(source_path, columns=needed + ["geometry"])
-    else:
+    elif layer is None:
         gdf = gpd.read_file(source_path, columns=needed)
+    else:
+        held = _geopackage_layers(source_path) if layered else None
+        if held is not None and layer not in held:
+            raise ValueError(
+                f"prepare_target_layers: {source_path} has no layer {layer!r}. "
+                f"It holds {sorted(held)}."
+            )
+        gdf = gpd.read_file(source_path, columns=needed, layer=layer)
+        layer_features = held[layer] if held is not None else None
+        if layer_features is not None and len(gdf) != layer_features:
+            raise ValueError(
+                f"prepare_target_layers: layer {layer!r} of {source_path} "
+                f"holds {layer_features} features and the read gave {len(gdf)}"
+            )
+    check_file_set_unchanged(source_path, files)
     if gdf.crs is None:
         raise ValueError(
             f"prepare_target_layers: {source_path} has no CRS; target layers "
@@ -267,10 +341,12 @@ def prepare_target_layers(
             )
         gdf = gdf.loc[keep].reset_index(drop=True)
 
+    own = next(e for e in files["files"] if e["file"] == source_path.name)
     manifest: dict = {
         "manifest_version": TARGETS_MANIFEST_VERSION,
         "source": str(source_path),
-        "source_sha256": hash_file(source_path),
+        "source_sha256": own["sha256"],
+        "source_set": files["files"],
         "source_crs": str(gdf.crs),
         "n_source_features": n_read,
         "n_dropped_features": n_dropped,
@@ -285,6 +361,12 @@ def prepare_target_layers(
             "columns are the stable identifiers."
         ),
     }
+    if "not_read" in files:
+        manifest["source_not_read"] = files["not_read"]
+    if layer is not None:
+        manifest["source_layer"] = {"name": layer}
+        if layer_features is not None:
+            manifest["source_layer"]["features"] = layer_features
     for spec in levels:
         layer, report = dissolve_layer(
             gdf,

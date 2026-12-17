@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `prepare_target_layers` names every file behind its source under `source_set`, a shapefile's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` each by its size and sha256 or as absent, with the other files of the same stem under `source_not_read`. It takes the record before it reads the source, and is refused if a file has another size after the read or a file has come to lie beside it.
+- `prepare_target_layers` reads the layer of a GeoPackage that `layer` names and records it under `source_layer` with the features it holds. A GeoPackage with a `-wal`, `-shm` or `-journal` beside it is refused, since its bytes are then not what a reader reads.
+  A call that reads a GeoPackage has to name its layer.
+- A weights manifest names every file behind its regions and its source units under `input_sets`, where it held one checksum for each, so a shapefile's `.dbf`, which holds its keys, is recorded.
 - The declared version is 0.6.0, the last release. The v0.6.0 tag and the commits after it declared 0.5.0, so a manifest they wrote names 0.5.0. This corrects a wrong value once and releases nothing.
 - The suite fails where the declared version is below the newest tag the commit can reach, is not the newest release heading of this file, or is not the tag on the commit itself.
 - `compare_manifests` leaves out the hash and the size of a document's file where the hash of what the document says stands beside them, and across machines the `leaves_manifest_sha256` of a statistics manifest.

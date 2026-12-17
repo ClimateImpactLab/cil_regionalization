@@ -222,6 +222,8 @@ class LocalBackend(WeightsBackend):
                 final, w.name, id_fields=id_fields
             )
         manifest.inputs.update(_input_checksums(regions, weights))
+        if regions.source_files is not None:
+            manifest.input_sets["geometry:regions"] = regions.source_files
         manifest.extra["min_segment_area"] = drop_stats
         manifest.extra.update(_geometry_record(regions))
         manifest.extra.update(_unknown_id_record(regions))
@@ -425,8 +427,13 @@ class LocalBackend(WeightsBackend):
                 final, w.name, id_fields=list(schema.normalization_group)
             )
         manifest.inputs.update(_input_checksums(regions, weights))
+        if regions.source_files is not None:
+            manifest.input_sets["geometry:regions"] = regions.source_files
         path = src_cfg.path
-        if not str(path).startswith("gs://") and Path(path).exists():
+        if source_set.source_files is not None:
+            manifest.inputs["geometry:source"] = _named_sha256(source_set)
+            manifest.input_sets["geometry:source"] = source_set.source_files
+        elif not str(path).startswith("gs://") and Path(path).exists():
             manifest.inputs["geometry:source"] = hash_file(path)
         if unit_tables:
             manifest.extra["unit_tables"] = unit_tables
@@ -1224,6 +1231,17 @@ def _unknown_id_record(regions: RegionSet) -> dict[str, Any]:
     }
 
 
+def _named_sha256(region_set: RegionSet) -> str:
+    """The sha256 of the file a region set's path names, from the record
+    of its files taken before it was read."""
+    name = Path(str(region_set.source_uri)).name
+    return next(
+        entry["sha256"]
+        for entry in region_set.source_files["files"]
+        if entry["file"] == name
+    )
+
+
 def _input_checksums(
     regions: RegionSet,
     weights: list[WeightSpec],
@@ -1234,6 +1252,8 @@ def _input_checksums(
     path = regions.source_uri
     if regions.source_sha256 is not None:
         inputs["geometry:regions"] = regions.source_sha256
+    elif regions.source_files is not None:
+        inputs["geometry:regions"] = _named_sha256(regions)
     elif path is not None and not str(path).startswith("gs://") and Path(path).exists():
         inputs["geometry:regions"] = hash_file(path)
     for w in weights:
