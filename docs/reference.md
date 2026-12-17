@@ -1352,6 +1352,18 @@ naming them, and "skip" leaves them out and lists them in the
 manifest's ``extra`` under ``zero_overlap_source_units``. A run over a
 regional subset of targets should expect such units and set "skip".
 
+``drop`` leaves source units out of the table by name, an id field
+to the values it drops, as a unit whose data are no measure of it.
+The table is the one a source without those units gives. The
+manifest's ``extra`` names each of them under
+``dropped_source_units`` with the weights it would have had, and
+every region whose other weights are not what they were with the
+unit in, with how far each moved. Under "per_source" no other
+weight moves, and under "per_destination" those of the regions the
+unit lay in do. A value no source unit holds is refused. A config
+that sets no ``drop`` is written without the key, so the manifest's
+hash of it is the one it had before the key.
+
 | key | type | default |
 | --- | --- | --- |
 | `path` | str, not empty | required |
@@ -1359,6 +1371,7 @@ regional subset of targets should expect such units and set "skip".
 | `version` | str, not empty | required |
 | `on_invalid_geometry` | "repair" or "skip" or "error" | required |
 | `on_zero_overlap` | "error" or "skip" | "error" |
+| `drop` | dict[str, list[any]] | not set |
 | `coverage_threshold` | float, above 0, at most 1 | 0.999 |
 
 ### `[[weights]]`
