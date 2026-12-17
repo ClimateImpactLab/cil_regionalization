@@ -26,6 +26,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from cil_regionalization.manifest import judged
+from cil_regionalization.roots import UnderNoRoot, under_roots, with_roots
 from cil_regionalization.apply import DENOMINATOR_COLUMN, NUMERATOR_COLUMN, SHARE_COLUMN
 
 # 2: the target ids keep their type, a string or an integer of its width,
@@ -37,17 +39,22 @@ from cil_regionalization.apply import DENOMINATOR_COLUMN, NUMERATOR_COLUMN, SHAR
 # 5: a leaf's record in the leaves manifest counts its targets with no
 # basis in any year, where version 4 listed each target below a share of
 # 1 with its share
-FORMAT_VERSION = 5
+# 6: a leaf's footer names the files it was read from by a root's name
+# and the part below it, where version 5 named them from the root of the
+# disk, so a leaf's bytes say nothing of the machine
+FORMAT_VERSION = 6
 # The version of what the leaves manifest holds, under "manifest_version",
 # kept apart from FORMAT_VERSION, the layout of the leaf files, so that a
 # change to the manifest alone rewrites no leaf file.
 # 1: the targets measured by their weights under "target_coverage", and
 # the size and sha256 of each leaf a refused run aggregated
 # 2: under "units", as the statistics manifest of version 2 holds them
-MANIFEST_VERSION = 2
+# 3: under "roots", the roots the manifest names, and every path the run
+# read by a root's name and the part below it
+MANIFEST_VERSION = 3
 # the versions a reader takes. Nothing read a version 4 record's list,
 # so a version 4 leaf is read as it is.
-READ_FORMATS = (4, 5)
+READ_FORMATS = (4, 5, 6)
 # the columns of a leaf that are values and not dimensions, besides its
 # own value
 VALUE_COLUMNS = (SHARE_COLUMN, NUMERATOR_COLUMN, DENOMINATOR_COLUMN)
@@ -64,6 +71,14 @@ def canonical_digest(document) -> str:
     spaces."""
     text = json.dumps(document, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def content_sha256(document) -> str:
+    """SHA256 of what ``document`` says: `canonical_digest` of what
+    `judged` gives of it across machines. Two documents the comparison
+    finds equal across machines have the same one, unless a number is
+    written two ways in them, as 1 and 1.0 are."""
+    return canonical_digest(judged(document, across_machines=True))
 
 
 def file_sha256(path: str | Path) -> str:
@@ -144,6 +159,15 @@ def write_json(path: Path, document) -> None:
         _replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def write_document(path: Path, document: dict, roots) -> dict:
+    """Write ``document`` as `with_roots` gives it and return what was
+    written. It names its roots once and holds no path from the root of
+    the disk anywhere else."""
+    written = with_roots(document, roots)
+    write_json(path, written)
+    return written
 
 
 @dataclass(frozen=True)
@@ -449,8 +473,20 @@ def lay_out_leaf(
     the leaf has none of them. ``identity`` goes into the footer with
     the layout. Raises if the value column or the share is missing or
     not float64, or a row names a target the table does not have.
-    Raises too if one part of a ratio is there without the other.
+    Raises too if one part of a ratio is there without the other, or
+    if ``identity`` holds a path from the root of the disk.
     """
+    # a footer has no table of roots, and with a path from the root of
+    # the disk a leaf's bytes would be those of its machine
+    try:
+        under_roots(identity, {})
+    except UnderNoRoot as given:
+        raise ValueError(
+            f"the footer of a leaf has no table of roots, so it names a file "
+            f"by a root's name and the part below it, as roots.rooted writes "
+            f"it. It was given {given.at} = {given.path}, a path from the root "
+            f"of the disk."
+        ) from None
     if ORDINAL_COLUMN in frame.columns:
         raise ValueError(
             f"the leaf already has a column named {ORDINAL_COLUMN!r}, which "

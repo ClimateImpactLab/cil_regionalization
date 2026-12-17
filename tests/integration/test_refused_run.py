@@ -190,7 +190,7 @@ def test_both_manifests_record_the_refusal(weights_dir, tmp_path):
     assert manifest["statistics"] is None
     assert "target_coverage" not in manifest
     assert "leaves" not in manifest
-    assert manifest["leaves_manifest"] == str(leaves_path)
+    assert manifest["leaves_manifest"] == f"leaves/{leaves_path.name}"
     assert (
         manifest["leaves_manifest_sha256"]
         == hashlib.sha256(leaves_path.read_bytes()).hexdigest()

@@ -19,7 +19,7 @@ import argparse
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 import numpy as np
 import pandas as pd
@@ -33,6 +33,7 @@ from cil_regionalization.manifest import (
     file_record,
 )
 from cil_regionalization.model_weights import read_model_weights
+from cil_regionalization.roots import check_paths, check_roots, declare_config_root
 from cil_regionalization.pipelines.montecarlo import (
     _PLAIN_MEDIAN_MEANING,
     PipelineOutputConfig,
@@ -144,6 +145,26 @@ class CombinePipelineConfig(_Strict):
     output: PipelineOutputConfig
     reduce: ReduceConfig = Field(default_factory=ReduceConfig)
     run: RunConfig = Field(default_factory=RunConfig)
+    # where this machine keeps what the run reads, each a name and an
+    # absolute path, and in no identity
+    roots: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _paths_under_roots(self) -> "CombinePipelineConfig":
+        check_roots(self.roots)
+        check_paths(self.roots, self.read_paths())
+        return self
+
+    def read_paths(self) -> dict[str, Optional[str]]:
+        """Every path the run reads, by the setting that names it. Each
+        rooted one has to lie under a declared root."""
+        return {
+            **{
+                f"the leaves_manifest of input {i.name!r}": i.leaves_manifest
+                for i in self.combine.input
+            },
+            "stats.model_weights": self.stats.model_weights,
+        }
 
     @model_validator(mode="before")
     @classmethod
@@ -188,15 +209,21 @@ def load_combine_config(path: str | Path) -> CombinePipelineConfig:
 
 
 def _resolve(data: dict, base: Path) -> CombinePipelineConfig:
+    relative: list[str] = []
     for section, key in (("output", "dir"), ("stats", "model_weights")):
         block = data.get(section)
         if isinstance(block, dict) and isinstance(block.get(key), str):
-            block[key] = _resolved(block[key], base)
+            block[key] = _resolved(
+                block[key], base, None if section == "output" else relative
+            )
     combine = data.get("combine")
     inputs = combine.get("input") if isinstance(combine, dict) else None
     for entry in inputs or []:
         if isinstance(entry, dict) and isinstance(entry.get("leaves_manifest"), str):
-            entry["leaves_manifest"] = _resolved(entry["leaves_manifest"], base)
+            entry["leaves_manifest"] = _resolved(
+                entry["leaves_manifest"], base, relative
+            )
+    declare_config_root(data, base, relative)
     return CombinePipelineConfig.model_validate(data)
 
 
@@ -613,15 +640,19 @@ def _basis(runs: list[_Run]):
 
 def _record(cfg: CombinePipelineConfig, planned: dict) -> dict:
     """The manifest's record of the combination. Its digest is of the
-    operation, the member rule and each input's sign and leaves manifest
-    hash, in order."""
+    operation, the member rule and each input's sign and the hash of
+    what its leaves manifest says, in order. The hash of that manifest's
+    file is recorded and is no part of it, since the file also holds how
+    many processes aggregated the leaves."""
     runs = planned["runs"]
+    said = [leaf_format.content_sha256(run.document) for run in runs]
     inputs = [
         {
             "name": run.name,
             "sign": run.sign,
             "leaves_manifest": str(run.path),
             "leaves_manifest_sha256": run.sha256,
+            "leaves_manifest_content_sha256": said[i],
             "aggregation_digest": run.document["aggregation_digest"],
             "aggregation": run.document["aggregation"],
             "kind": run.kind,
@@ -639,7 +670,7 @@ def _record(cfg: CombinePipelineConfig, planned: dict) -> dict:
     identity = {
         "op": cfg.combine.op,
         "members": cfg.combine.members,
-        "inputs": [[run.sign, run.sha256] for run in runs],
+        "inputs": [[run.sign, content] for run, content in zip(runs, said)],
     }
     return {
         "op": cfg.combine.op,
@@ -779,7 +810,7 @@ def run_combine(
         ),
         "package_versions": collect_package_versions(),
     }
-    leaf_format.write_json(manifest_path, manifest)
+    leaf_format.write_document(manifest_path, manifest, cfg.roots)
     return PipelineResult(
         stats=stats,
         leaf_reports=[{"leaf": list(m)} for m in planned["members"]],

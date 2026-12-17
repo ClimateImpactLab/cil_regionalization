@@ -29,6 +29,7 @@ from tests.integration.test_weight_share_statistics import (
     TestSharePerStatistic as _Shares,
 )
 from tests.integration.weights_tables import write_table
+from tests import under_disk
 
 
 @pytest.fixture
@@ -95,7 +96,8 @@ class TestWhatMadeTheStatistics:
         reduced, leaves = _statistics(out, "again"), _leaves(out)
         assert reduced["aggregation"] == leaves["aggregation"]
         assert reduced["aggregation_digest"] == leaves["aggregation_digest"]
-        assert reduced["paths"] == leaves["paths"]
+        # where the aggregate read from is the leaves manifest's to say
+        assert "paths" not in reduced
 
     def test_a_run_without_weights_records_an_identity_without_them(
         self, tmp_path, tree
@@ -110,7 +112,7 @@ class TestWhatMadeTheStatistics:
         assert manifest["aggregation_digest"] == canonical_digest(
             manifest["aggregation"]
         )
-        assert manifest["paths"] == {"tree_root": str(tree)}
+        assert manifest["paths"] == {"tree_root": under_disk(tree)}
 
 
 class TestEveryFileItNames:
@@ -182,7 +184,7 @@ class TestTheVersion:
         _, out = _Shares._run(tmp_path, weights_dir, route="two")
         leaves = _leaves(out)
         assert leaves["manifest_version"] == leaf_format.MANIFEST_VERSION
-        assert leaves["format_version"] == leaf_format.FORMAT_VERSION == 5
+        assert leaves["format_version"] == leaf_format.FORMAT_VERSION == 6
 
 
 class TestWhatMadeTheStatisticsInOneHash:

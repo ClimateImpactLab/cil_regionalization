@@ -102,7 +102,7 @@ class TestTheStatisticsManifest:
         manifest = _statistics_manifest(out, "again")
         leaves = out / "leaves" / "statistics.leaves.manifest.json"
         assert "leaves" not in manifest
-        assert manifest["leaves_manifest"] == str(leaves)
+        assert manifest["leaves_manifest"] == f"leaves/{leaves.name}"
         assert manifest["leaves_manifest_sha256"] == _sha256(leaves)
         assert manifest["n_leaves"] == 6
         assert manifest["leaves_left_out"] == []
@@ -118,7 +118,7 @@ class TestTheStatisticsManifest:
         manifest = _statistics_manifest(out)
         leaves = out / "leaves" / "statistics.leaves.manifest.json"
         assert "leaves" not in manifest
-        assert manifest["leaves_manifest"] == str(leaves)
+        assert manifest["leaves_manifest"] == f"leaves/{leaves.name}"
         assert manifest["leaves_manifest_sha256"] == _sha256(leaves)
         assert manifest["n_leaves"] == 6
         runs = manifest["leaf_runs"]
@@ -149,12 +149,12 @@ class TestThePrintedLine:
 
 
 class TestTheFormat:
-    def test_leaves_are_written_in_version_5(self, tmp_path, weights_dir):
+    def test_leaves_are_written_in_version_6(self, tmp_path, weights_dir):
         _, out = _Shares._run(tmp_path, weights_dir)
         manifest = _leaves_manifest(out)
-        assert manifest["format_version"] == 5
+        assert manifest["format_version"] == 6
         entry = manifest["leaves"][0]
-        assert read_leaf_footer(out / "leaves" / entry["file"])["format_version"] == 5
+        assert read_leaf_footer(out / "leaves" / entry["file"])["format_version"] == 6
 
     def test_a_reduce_reads_version_4_leaves_and_their_lists(
         self, tmp_path, weights_dir, monkeypatch

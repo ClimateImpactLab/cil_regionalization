@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- `compare_manifests` leaves out the hash and the size of a document's file where the hash of what the document says stands beside them, and across machines the `leaves_manifest_sha256` of a statistics manifest.
+- A combined and a regrouped run's identity is made of the hash of what each leaves manifest says, where it was made of the hash of the file, which moved with the number of processes the leaves were aggregated with.
+  `combine.digest`, `regroup.digest` and the `statistics_digest` of such a run differ from those written before over the same leaves.
+- A document that names another records the hash of what it says beside the hash of its file, as `leaves_manifest_content_sha256` in a statistics manifest and in each input of a combined or regrouped run, and as `content_sha256` in a delta run's and a total's record of a leaves manifest, and `leaves.content_sha256` gives it.
+- A document's `roots` is a machine field, so `compare_manifests` leaves it out across machines and shows both sides, and `judged` gives what it judges of one manifest.
+- `compare_manifests` leaves out the seconds each leaf of a delta run took, under `seconds`.
+- A delta run's leaves manifest and statistics and a total's statistics name their roots under `roots`, and every file the run read by a root's name and the part below it, in format 2, and a reduce and a total still read leaves by a manifest of format 1.
+  From format 2 a reader of `trees.*.root`, `weights.dir`, a join's `path`, a leaf's `sources`, `model_weights.path`, a total's `runs[*].leaves_manifest` or the `run` of a variance raised to zero finds the new form, and a total's `runs[*].trees` hold no `root`.
+- A combined and a regrouped run's manifests name their roots under `roots`, and each leaves manifest and table of model weights they read by a root's name and the part below it.
+  From version 3 a reader of an input's `leaves_manifest`, of `regroup.leaves_manifest` or of `model_weights` finds the new form.
+- A statistics manifest lists its leaves in the plan's order, where it listed them in the order they finished.
+- A reduce's notes name a path by its root's name and the part below it, and weights or a tree at the same place under another root's name are not noted.
+- The leaf writer refuses a footer given a path from the root of the disk, since a footer has no table of roots.
+- A leaf file's footer names the files it was read from by a root's name and the part below it, in leaf format version 6, and versions 4 and 5 are still read, so no leaf written before has to be written again.
+- A leaves manifest and a statistics manifest name their roots once, under `roots`, and name every file the run read by a root's name and the part below it, and the leaves manifest by its path from the statistics manifest's folder.
+  From version 3 of both manifests a reader of `paths`, a leaf's `sources` or `path`, a join's `path`, `model_weights`, `warming_levels.path` or `leaves_manifest` finds the new form, and a reduce's manifest holds no `paths` and no join's `path`.
+- A config says where the machine keeps what a run reads in a `[roots]` table of names and absolute paths, and is refused where a rooted path it names lies under none of them, where two roots lie one inside the other, or where a root is not an absolute path. The paths a config gives relative have a root of their own, `config`, the folder that holds them and the config file.
+  A config of a pipeline, a combine, a regroup, a delta run or a total that names a rooted path has to declare `[roots]`.
 - A config with a `[total]` table sums two delta runs from the leaves each wrote: model by model the central values add and the variances add, and the models are mixed as a run's are. It is refused unless it declares the covariance between the two runs' coefficients zero and names where that comes from, or over two runs that differ. Its manifest says, run by run, which variances were given as zero.
 - `delta_method` gives a standard deviation of zero for a variance a rounding below zero, where it gave NaN, with a warning that counts them, and raises for one further below.
 - `cilreg pipeline` on a delta config mixes the models of each scenario and writes the mean and the quantiles of a mixture of normals, one a model, each with its leaf's central value and the variance g V g' of its gradient at the target. `--stage reduce` mixes leaves written before. A variance that comes out a rounding below zero is given as zero, and the manifest lists the targets and windows it happened in with the models of each.

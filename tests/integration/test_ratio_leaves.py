@@ -27,6 +27,7 @@ from tests.integration.test_montecarlo_pipeline import (
     _pipeline_cfg,
     _weights_artifact,
 )
+from tests import ROOTS
 
 YEARS = [2050, 2051, 2080, 2081]
 
@@ -185,6 +186,7 @@ def test_a_difference_of_two_ratio_runs_reads_their_ratios(tmp_path, weights_dir
     combined = run_combine(
         CombinePipelineConfig.model_validate(
             {
+                "roots": ROOTS,
                 "combine": {
                     "op": "difference",
                     "input": [

@@ -28,6 +28,7 @@ from tests.conftest import needs
 
 from .test_montecarlo_pipeline import _weights_artifact
 from .zarr_stores import write_store
+from tests import ROOTS
 
 pytestmark = needs("xarray", "zarr")
 
@@ -98,6 +99,7 @@ def _raw(weights_dir, root, out, *, expect=None, windows=None, **data) -> dict:
     }
     return {
         "weights": {"dir": str(weights_dir), "weight": "area"},
+        "roots": ROOTS,
         "tree": {
             "root": str(root),
             "levels": LEVELS,

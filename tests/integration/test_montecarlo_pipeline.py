@@ -41,6 +41,7 @@ from cil_regionalization.pipelines.montecarlo import (
 )
 from cil_regionalization.regions import RegionSet
 from cil_regionalization.weights import from_config_list
+from tests import ROOTS, under_disk
 
 SOURCE_VERSION = "units-v1"
 
@@ -139,6 +140,7 @@ def _pipeline_cfg(
     return MonteCarloPipelineConfig.model_validate(
         {
             "weights": {"dir": str(weights_dir), "weight": "area"},
+            "roots": ROOTS,
             "tree": {
                 "root": str(tree_root),
                 "levels": list(levels),
@@ -916,6 +918,7 @@ class TestLabelPlacement:
             ).to_parquet(leaf_dir / "damages.parquet", index=False)
         cfg = MonteCarloPipelineConfig.model_validate(
             {
+                "roots": ROOTS,
                 "tree": {
                     "root": str(tree),
                     "levels": list(_LEVELS),
@@ -965,6 +968,7 @@ class TestConfigurableTree:
         cfg = MonteCarloPipelineConfig.model_validate(
             {
                 "weights": {"dir": str(weights_dir), "weight": "area"},
+                "roots": ROOTS,
                 "tree": {
                     "root": str(tree),
                     "levels": list(levels),
@@ -1334,6 +1338,7 @@ class TestNetcdfVariant:
         nc_cfg = MonteCarloPipelineConfig.model_validate(
             {
                 "weights": {"dir": str(weights_dir), "weight": "area"},
+                "roots": ROOTS,
                 "tree": {
                     "root": str(nc_tree),
                     "levels": list(_LEVELS),
@@ -1941,10 +1946,10 @@ class TestModelWeights:
         result = run_pipeline(cfg)
 
         manifest = json.loads(Path(result.paths["manifest"]).read_text())
-        assert manifest["model_weights"] == str(p)
+        assert manifest["model_weights"] == under_disk(p)
         assert manifest["model_weight_names"] == {"z0": "Z0*"}
         assert manifest["model_weights_record"] == {
-            "path": str(p),
+            "path": under_disk(p),
             "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
             "table_names": {"z0": "Z0*"},
             "table_names_unused": {},
@@ -2009,6 +2014,7 @@ class TestPassthrough:
 
     def _cfg_dict(self, tree: Path, out: Path, *, windows=None) -> dict:
         return {
+            "roots": ROOTS,
             "tree": {
                 "root": str(tree),
                 "levels": list(_LEVELS),
@@ -2262,14 +2268,14 @@ class TestLeafFiles:
                 )
             assert pq.read_metadata(path).num_row_groups == 2
             assert read_leaf_footer(path) == {
-                "format_version": 5,
+                "format_version": 6,
                 "targets_per_group": 1,
                 "n_targets": 2,
                 "target_digest": manifest["targets"]["digest"],
                 "aggregation": manifest["aggregation"],
                 "aggregation_digest": manifest["aggregation_digest"],
                 "levels": {"kumquat": kumquat, "zeppelin": zeppelin},
-                "sources": [str(source)],
+                "sources": [under_disk(source)],
             }
 
     def test_the_manifest_lists_every_leaf_in_plan_order(
@@ -2299,6 +2305,7 @@ class TestLeafFiles:
             "package_versions",
             "paths",
             "profiles",
+            "roots",
             "rows_per_group",
             "schema",
             "stem",
@@ -2308,7 +2315,7 @@ class TestLeafFiles:
         ]
         assert manifest["complete"] is True
         assert manifest["stem"] == "statistics"
-        assert manifest["format_version"] == 5
+        assert manifest["format_version"] == 6
         assert manifest["targets_per_group"] == 1
         assert manifest["rows_per_group"] == [24, 24]
         assert manifest["schema"] == [
@@ -2334,7 +2341,7 @@ class TestLeafFiles:
             assert entry == {
                 "leaf": [kumquat, zeppelin],
                 "file": f"{kumquat}/{zeppelin}/damages.aggregated.parquet",
-                "sources": [str(tree / kumquat / zeppelin / "damages.parquet")],
+                "sources": [under_disk(tree / kumquat / zeppelin / "damages.parquet")],
                 "rows_in": 8,
                 "rows_out": 8,
                 "rows_zero_denominator": 0,
@@ -2406,9 +2413,9 @@ class TestLeafFiles:
         )
         assert str(tmp_path) not in json.dumps(manifest["aggregation"])
         assert manifest["paths"] == {
-            "weights_dir": str(weights_dir),
+            "weights_dir": under_disk(weights_dir),
             "weights_stem": "weights",
-            "tree_root": str(tree),
+            "tree_root": under_disk(tree),
         }
         text = json.dumps(manifest)
         for word in ("window", "quantile", "sample_dims", "summation", "model_weight"):
@@ -2432,7 +2439,9 @@ class TestLeafFiles:
         )
         expected = str(tmp_path / "with" / "leaves" / "statistics.leaves.manifest.json")
         assert manifest["stage"] == "all"
-        assert manifest["leaves_manifest"] == expected
+        # from the document's own folder, where the run's result says the
+        # place on this machine
+        assert manifest["leaves_manifest"] == "leaves/statistics.leaves.manifest.json"
         assert result.paths["leaves_manifest"] == expected
         assert manifest["artifact_sha256"] == hashes
         assert "leaves" not in manifest
@@ -3439,7 +3448,7 @@ class TestReduce:
         leaves = json.loads(
             (out / "leaves" / "statistics.leaves.manifest.json").read_text()
         )
-        assert leaves["format_version"] == 5
+        assert leaves["format_version"] == 6
 
     def test_two_workers_give_the_same_bits(self, weights_dir, tmp_path):
         raw, whole, out = self._aggregated(weights_dir, tmp_path, weighted=True)
@@ -3805,7 +3814,7 @@ class TestReduce:
         manifest = json.loads((out / "again.manifest.json").read_text())
         leaves = out / "leaves" / "statistics.leaves.manifest.json"
         assert manifest["stage"] == "reduce"
-        assert manifest["leaves_manifest"] == str(leaves)
+        assert manifest["leaves_manifest"] == f"leaves/{leaves.name}"
         assert (
             manifest["leaves_manifest_sha256"]
             == hashlib.sha256(leaves.read_bytes()).hexdigest()
@@ -3918,7 +3927,8 @@ class TestReduce:
             got = self._reduce(elsewhere)
         _same_frames(got.stats, whole.stats)
         notes = json.loads((out / "again.manifest.json").read_text())["notes"]
-        assert len(notes) == 1 and str(moved) in notes[0]
+        assert len(notes) == 1
+        assert f"{str(moved).lstrip('/')} under the root disk" in notes[0]
 
     def test_other_weights_under_the_same_name_are_refused(self, weights_dir, tmp_path):
         raw, _, out = self._aggregated(weights_dir, tmp_path)
@@ -4462,7 +4472,7 @@ class TestPooledYears:
         leaves = out / "leaves" / "statistics.leaves.manifest.json"
         assert manifest["stage"] == "all"
         assert manifest["time_reduction"] == "pooled"
-        assert manifest["leaves_manifest"] == str(leaves)
+        assert manifest["leaves_manifest"] == f"leaves/{leaves.name}"
         assert (
             manifest["leaves_manifest_sha256"]
             == hashlib.sha256(leaves.read_bytes()).hexdigest()
@@ -5502,7 +5512,7 @@ class TestWarmingLevels:
         assert manifest["n_members_forced"] == [] and manifest["notes"] == []
         assert manifest["model_weights"] is None
         record = manifest["warming_levels"]
-        assert record["path"] == str(tmp_path / "gmst.csv")
+        assert record["path"] == under_disk(tmp_path / "gmst.csv")
         assert (
             record["sha256"]
             == hashlib.sha256((tmp_path / "gmst.csv").read_bytes()).hexdigest()

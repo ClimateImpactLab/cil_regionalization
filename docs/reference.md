@@ -1473,6 +1473,10 @@ passthrough, with statistics per source region and no spatial
 aggregation. A config that needs an extra the environment lacks is
 refused before the tree is walked, by the dry run as well.
 
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
+
 ### `[weights]`
 
 Can be left out.
@@ -1758,14 +1762,16 @@ A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It
 holds no share, since a share is taken over the years of a window,
 and only the statistics know the windows. Where a leaves manifest
-is written, the statistics manifest names it by path and hash and
-keeps of each leaf only what its own run knows, the rows its window
+is written, the statistics manifest names it by its path, the hash
+of its file and the hash of what it says, and keeps of each leaf
+only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
 under ``leaves``. A run that subtracts NetCDF files lists in
 both manifests, under ``units``, the units its leaves state, and a
 run that compares no units writes no such key. Leaves are written
-in format version 5 and version 4 is read as well.
+in format version 6 and versions 4 and 5 are read as well. Both
+manifests list their leaves in the plan's order.
 
 | key | type | default |
 | --- | --- | --- |
@@ -1942,6 +1948,10 @@ lacks a row another has inside a window is refused. A combination
 writes its statistics and their manifest and nothing else, and the
 manifest records each input by the hash of its leaves manifest, with
 its sign and its kind. `combine` is the same arithmetic on frames.
+
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
 
 ### `[combine]`
 
@@ -2132,14 +2142,16 @@ A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It
 holds no share, since a share is taken over the years of a window,
 and only the statistics know the windows. Where a leaves manifest
-is written, the statistics manifest names it by path and hash and
-keeps of each leaf only what its own run knows, the rows its window
+is written, the statistics manifest names it by its path, the hash
+of its file and the hash of what it says, and keeps of each leaf
+only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
 under ``leaves``. A run that subtracts NetCDF files lists in
 both manifests, under ``units``, the units its leaves state, and a
 run that compares no units writes no such key. Leaves are written
-in format version 5 and version 4 is read as well.
+in format version 6 and versions 4 and 5 are read as well. Both
+manifests list their leaves in the plan's order.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2228,6 +2240,10 @@ refused. ``[stats.warming_levels]`` is refused in this version, a
 limitation and not a rule. A regroup writes its statistics and their
 manifest and nothing else, and the manifest records the run by the
 hash of its leaves manifest.
+
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
 
 ### `[regroup]`
 
@@ -2418,14 +2434,16 @@ A leaf's record lists the targets it leaves out and counts, in
 ``n_without_basis``, those with no basis in any of its years. It
 holds no share, since a share is taken over the years of a window,
 and only the statistics know the windows. Where a leaves manifest
-is written, the statistics manifest names it by path and hash and
-keeps of each leaf only what its own run knows, the rows its window
+is written, the statistics manifest names it by its path, the hash
+of its file and the hash of what it says, and keeps of each leaf
+only what its own run knows, the rows its window
 means came to and the peak memory of its worker, under
 ``leaf_runs``. A run that writes no leaves keeps each leaf's record
 under ``leaves``. A run that subtracts NetCDF files lists in
 both manifests, under ``units``, the units its leaves state, and a
 run that compares no units writes no such key. Leaves are written
-in format version 5 and version 4 is read as well.
+in format version 6 and versions 4 and 5 are read as well. Both
+manifests list their leaves in the plan's order.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2500,6 +2518,10 @@ cell, so a step has to multiply, or divide by a constant, at
 every source and year the run takes, since a cell with no factor
 has no value. A source the tables cannot value is named in
 ``[[sources.left_out]]`` with its reason.
+
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
 
 ### `[delta]`
 
@@ -2792,6 +2814,10 @@ nothing. It reads the leaves the two runs wrote and is refused
 where the runs differ in their levels, their models and scenarios,
 their windows, their kind of value or their weights table, or where
 a model's two leaves keep other targets.
+
+| key | type | default |
+| --- | --- | --- |
+| `roots` | dict[str, str] | {} |
 
 ### `[total]`
 

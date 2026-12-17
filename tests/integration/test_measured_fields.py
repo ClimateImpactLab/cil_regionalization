@@ -57,7 +57,7 @@ def test_two_runs_differ_only_in_what_they_measured(weights_dir, tmp_path, monke
     # One config, so one stem on both sides. The manifest names its
     # statistics file, and each side's is read before the other's run
     # writes over it.
-    written: dict[str, list[dict]] = {"reduce": [], "all": []}
+    written: dict[str, list[dict]] = {"reduce": [], "all": [], "all with leaves": []}
     for side, gb in (("a", 1.0), ("b", 2.0)):
         _reading(monkeypatch, gb)
         red = json.loads(json.dumps(raw))
@@ -72,6 +72,14 @@ def test_two_runs_differ_only_in_what_they_measured(weights_dir, tmp_path, monke
         run_pipeline(MonteCarloPipelineConfig.model_validate(whole))
         written["all"].append(
             json.loads((tmp_path / "out" / "all.manifest.json").read_text())
+        )
+        # a run that writes its leaves names their manifest, whose bytes
+        # hold the readings
+        kept = json.loads(json.dumps(raw))
+        kept["output"].update(dir=str(tmp_path / "kept"), stem="all")
+        run_pipeline(MonteCarloPipelineConfig.model_validate(kept))
+        written["all with leaves"].append(
+            json.loads((tmp_path / "kept" / "all.manifest.json").read_text())
         )
 
     for stage, (a, b) in written.items():
@@ -115,9 +123,33 @@ def _threads_of_this_process(max_workers, mp_context, initializer, initargs):
     )
 
 
+def _config(raw: dict, link) -> MonteCarloPipelineConfig:
+    """The config of ``raw`` as a machine reads it. The other machine
+    keeps the same files under another root, ``link``, which is a link
+    to the root of the disk. Every part below the root is then the same
+    on both machines, and the root's value is not."""
+    if link is None:
+        return MonteCarloPipelineConfig.model_validate(raw)
+
+    def moved(value, at=()):
+        if isinstance(value, dict):
+            return {key: moved(inner, at + (key,)) for key, inner in value.items()}
+        if isinstance(value, list):
+            return [moved(inner, at) for inner in value]
+        # where a run writes is under no root
+        if isinstance(value, str) and value.startswith("/") and at[:1] != ("output",):
+            return f"{link}{value}"
+        return value
+
+    return MonteCarloPipelineConfig.model_validate(
+        {**moved(raw), "roots": {"disk": str(link)}}
+    )
+
+
 def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
     """The manifests made on the real machine and on another, with the
-    memory this process reads the same on both. The reduce with two
+    memory this process reads the same on both. The other machine reads
+    the same files under another root. The reduce with two
     workers is the one that records how its workers start, the weights
     build is the one that records the Python version, and the run over a
     zarr store records the zarr version in both its manifests."""
@@ -130,7 +162,10 @@ def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
     raw = _leaves_cfg(weights_dir, tree, tmp_path / "out").model_dump()
     run_pipeline(MonteCarloPipelineConfig.model_validate(raw), stage="aggregate")
     written: dict[str, list[dict]] = {}
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.symlink_to("/")
     for side, other in (("a", False), ("b", True)):
+        link = elsewhere if other else None
         with monkeypatch.context() as m:
             _reading(m, 1.0)
             m.setattr(pandas_blocks, "ProcessPoolExecutor", _threads_of_this_process)
@@ -144,12 +179,19 @@ def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
                 red["reduce"] = {
                     "pandas": {"targets_per_block": 1, "n_workers": workers}
                 }
-                run_pipeline(
-                    MonteCarloPipelineConfig.model_validate(red), stage="reduce"
-                )
+                run_pipeline(_config(red, link), stage="reduce")
             whole = json.loads(json.dumps(raw))
             whole["output"].update(stem="all", write_leaves=False)
-            run_pipeline(MonteCarloPipelineConfig.model_validate(whole))
+            run_pipeline(_config(whole, link))
+            # a run that writes its leaves names their manifest by the
+            # hash of its file, whose bytes hold the machine's fields
+            kept = json.loads(json.dumps(raw))
+            kept["output"].update(dir=str(tmp_path / "kept"), stem="all")
+            run_pipeline(_config(kept, link))
+            written.setdefault("whole run with leaves", []).append(
+                json.loads((tmp_path / "kept" / "all.manifest.json").read_text())
+            )
+            (tmp_path / "kept").rename(tmp_path / f"kept_{side}")
             # built twice at one path, so the two configs hash alike
             build = tmp_path / "weights"
             build.mkdir()
@@ -164,11 +206,9 @@ def _runs(tmp_path, weights_dir, monkeypatch) -> dict[str, list[dict]]:
             store_out = tmp_path / "store_out"
             store_raw = _raw(weights_dir, tmp_path / "stores", store_out)
             store_raw["output"]["write_leaves"] = False
-            run_pipeline(MonteCarloPipelineConfig.model_validate(store_raw))
+            run_pipeline(_config(store_raw, link))
             store_raw["output"]["write_leaves"] = True
-            run_pipeline(
-                MonteCarloPipelineConfig.model_validate(store_raw), stage="aggregate"
-            )
+            run_pipeline(_config(store_raw, link), stage="aggregate")
             written.setdefault("store run", []).append(
                 json.loads((store_out / "statistics.manifest.json").read_text())
             )
@@ -212,6 +252,7 @@ def test_two_machines_differ_only_in_what_describes_them(
             assert _names(path) & MACHINE_FIELDS, (what, path)
             reached |= _names(path) & MACHINE_FIELDS
         assert compare_manifests(a, b, across_machines=True).equal, what
-    # every machine field changed with the machine, so none lacks a
-    # reporter the test can patch
+    # every machine field changed with the machine. Each has a reporter
+    # the test patches, but for the roots, which the other machine's
+    # config declares.
     assert reached == MACHINE_FIELDS

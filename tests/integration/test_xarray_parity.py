@@ -49,6 +49,7 @@ from tests.integration.test_montecarlo_pipeline import (  # noqa: F401
     one_target_a_group,
     weights_dir,
 )
+from tests import ROOTS
 
 try:
     import xarray as xr
@@ -129,6 +130,7 @@ def _raw(
     _build_tree(tree, gaps=gaps)
     raw = {
         "weights": {"dir": str(weights_dir), "weight": "area"},
+        "roots": ROOTS,
         "tree": {
             "root": str(tree),
             "levels": list(LEVELS),

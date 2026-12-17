@@ -27,6 +27,7 @@ from tests.integration.test_montecarlo_pipeline import (
     _pipeline_cfg,
     _weights_artifact,
 )
+from tests import under_disk
 
 YEARS = [2050, 2051, 2080, 2081]
 
@@ -457,7 +458,7 @@ class TestTheRecord:
             )
         )
         record = _manifest(out)["joins"][0]
-        assert record["name"] == "price" and record["path"] == table
+        assert record["name"] == "price" and record["path"] == under_disk(table)
         assert record["unmatched"]["region"] == {"count": 1, "first": ["u9"]}
         assert record["lacking"]["count"] == 1
         assert record["missing"] == {"rows": 6, "leaves": 6}

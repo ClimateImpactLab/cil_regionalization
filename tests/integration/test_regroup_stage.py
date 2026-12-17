@@ -40,6 +40,7 @@ from cil_regionalization.regroup import regroup, target_basis
 from cil_regionalization.stats import pooled_statistics
 from cil_regionalization.weights import from_config_list
 from tests.integration.weights_tables import write_table
+from tests import ROOTS, absolute, under_disk
 
 SOURCE_VERSION = "units-v1"
 LEVELS = {"kumquat": ["k0", "k1"], "zeppelin": ["z0", "z1", "z2"]}
@@ -142,6 +143,7 @@ def _tree(root: Path, gdp=None, drop=(), with_gdp=True) -> Path:
 def _run_cfg(weights: Path, tree: Path, out: Path, kind: str) -> dict:
     return {
         "weights": {"dir": str(weights), "weight": "area"},
+        "roots": ROOTS,
         "tree": {
             "root": str(tree),
             "levels": list(LEVELS),
@@ -215,6 +217,7 @@ def _without_basis(setup, isos: list[str]) -> None:
 
 def _regroup_cfg(leaves_dir: Path, out: Path, **extra) -> dict:
     cfg = {
+        "roots": ROOTS,
         "regroup": {
             "leaves_manifest": str(
                 leaves_dir / "leaves" / "statistics.leaves.manifest.json"
@@ -317,7 +320,7 @@ class TestAgainstACountryRun:
             (states / "leaves" / "statistics.leaves.manifest.json").read_text()
         )
         stats = Path(result.paths["statistics"])
-        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION
+        assert manifest["manifest_version"] == STATISTICS_MANIFEST_VERSION == 3
         assert manifest["statistics"] == {
             "file": stats.name,
             "size": stats.stat().st_size,
@@ -327,6 +330,41 @@ class TestAgainstACountryRun:
         identity = manifest["statistics_identity"]
         assert identity["regroup_digest"] == manifest["regroup"]["digest"]
         assert manifest["statistics_digest"] == canonical_digest(identity)
+
+    def test_the_manifest_names_its_roots_and_no_path_from_the_root(self, setup):
+        """Went red with the leaves manifest named from the root of the
+        disk."""
+        states, _ = _aggregate(setup, "extensive")
+        result = _regroup(_regroup_cfg(states, setup["root"] / "regrouped"))
+        manifest = json.loads(Path(result.paths["manifest"]).read_text())
+        assert absolute(manifest) == []
+        assert manifest["roots"] == ROOTS
+        assert manifest["regroup"]["leaves_manifest"] == under_disk(
+            states / "leaves" / "statistics.leaves.manifest.json"
+        )
+
+    def test_its_identity_is_of_what_the_leaves_manifest_says(self, setup):
+        """Went red with the identity made of the hash of the leaves
+        manifest's file, which holds what its run measured."""
+        from cil_regionalization.leaves import canonical_digest, content_sha256
+
+        states, _ = _aggregate(setup, "extensive")
+        result = _regroup(_regroup_cfg(states, setup["root"] / "regrouped"))
+        record = json.loads(Path(result.paths["manifest"]).read_text())["regroup"]
+        path = states / "leaves" / "statistics.leaves.manifest.json"
+        assert (
+            record["leaves_manifest_sha256"]
+            == hashlib.sha256(path.read_bytes()).hexdigest()
+        )
+        said = content_sha256(json.loads(path.read_text()))
+        assert record["leaves_manifest_content_sha256"] == said
+        assert record["digest"] == canonical_digest(
+            {
+                "by": ["iso"],
+                "leaves_manifest_content_sha256": said,
+                "weights_sha256": record["weights_sha256"],
+            }
+        )
 
     def test_without_a_basis_a_share_is_the_smallest_of_its_states(self, setup):
         states, _ = _aggregate(setup, "ratio")
@@ -661,3 +699,14 @@ class TestPlannedBeforeTheLeaves:
             "reduce: the dry run does not refuse on it. Under "
             "stats.time_reduction = 'per_year'"
         )
+
+
+def test_a_leaves_manifest_under_no_declared_root_is_refused(tmp_path):
+    raw = _regroup_cfg(Path("/data/run"), tmp_path / "out")
+    raw.pop("roots")
+    with pytest.raises(
+        ValueError,
+        match=r"regroup.leaves_manifest is /data/run/leaves/statistics.leaves.manifest.json, "
+        r"which is under no root",
+    ):
+        RegroupPipelineConfig.model_validate(raw)

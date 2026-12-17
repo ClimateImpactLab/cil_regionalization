@@ -566,12 +566,12 @@ class TestFooter:
         identity = {
             "aggregation_digest": "abc",
             "levels": {"kumquat": "k0", "zeppelin": "z1"},
-            "sources": ["/tree/k0/z1/damages.nc4"],
+            "sources": [{"root": "data", "path": "tree/k0/z1/damages.nc4"}],
         }
         path, _ = _write(_leaf(), tmp_path, identity=identity)
         assert read_leaf_footer(path) == {
             **identity,
-            "format_version": 5,
+            "format_version": 6,
             "targets_per_group": 2,
             "n_targets": 5,
             "target_digest": _targets().digest,
@@ -579,6 +579,24 @@ class TestFooter:
         # under one key of the parquet file, as JSON, for any reader
         raw = pq.read_metadata(path).metadata[b"cil_regionalization.leaf"]
         assert json.loads(raw) == read_leaf_footer(path)
+
+    def test_a_file_named_from_the_root_of_the_disk_is_refused(self, tmp_path):
+        """A footer has no table of roots, so such a path in it would
+        make a leaf's bytes those of its machine. Went red with the
+        footer written as it was given."""
+        with pytest.raises(ValueError) as refusal:
+            _write(
+                _leaf(),
+                tmp_path,
+                identity={"sources": ["/tree/k0/z1/damages.nc4"]},
+            )
+        assert str(refusal.value) == (
+            "the footer of a leaf has no table of roots, so it names a file by "
+            "a root's name and the part below it, as roots.rooted writes it. "
+            "It was given sources[0] = /tree/k0/z1/damages.nc4, a path from the "
+            "root of the disk."
+        )
+        assert not (tmp_path / "k0" / "leaf.aggregated.parquet").exists()
 
     def test_a_file_without_the_footer_is_refused(self, tmp_path):
         _leaf().to_parquet(tmp_path / "aggregated_damages.parquet", index=False)
@@ -663,7 +681,7 @@ class TestReadGroups:
     @staticmethod
     def _expect(rows: int = 15, **changed) -> dict:
         return {
-            "format_version": 5,
+            "format_version": 6,
             "targets_per_group": 2,
             "n_targets": 5,
             "target_digest": _targets().digest,
