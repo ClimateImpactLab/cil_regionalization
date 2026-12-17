@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -179,6 +179,18 @@ class SourceConfig(_Strict):
     naming them, and "skip" leaves them out and lists them in the
     manifest's ``extra`` under ``zero_overlap_source_units``. A run over a
     regional subset of targets should expect such units and set "skip".
+
+    ``drop`` leaves source units out of the table by name, an id field
+    to the values it drops, as a unit whose data are no measure of it.
+    The table is the one a source without those units gives. The
+    manifest's ``extra`` names each of them under
+    ``dropped_source_units`` with the weights it would have had, and
+    every region whose other weights are not what they were with the
+    unit in, with how far each moved. Under "per_source" no other
+    weight moves, and under "per_destination" those of the regions the
+    unit lay in do. A value no source unit holds is refused. A config
+    that sets no ``drop`` is written without the key, so the manifest's
+    hash of it is the one it had before the key.
     """
 
     path: str = Field(min_length=1)
@@ -186,6 +198,7 @@ class SourceConfig(_Strict):
     version: str = Field(min_length=1)
     on_invalid_geometry: InvalidGeomPolicy
     on_zero_overlap: Literal["error", "skip"] = "error"
+    drop: Optional[dict[str, list[Any]]] = None
     # A source unit whose intersected geodesic area falls below this
     # share of the unit's own total area is partially covered by the
     # target set: its weights sum to 1 over a fraction of the real unit,
@@ -198,6 +211,34 @@ class SourceConfig(_Strict):
     # default for coastal units; the recording exists to measure that,
     # not hide it.
     coverage_threshold: float = Field(default=0.999, gt=0, le=1)
+
+    @model_validator(mode="after")
+    def _drop_names_id_fields(self) -> "SourceConfig":
+        if self.drop is None:
+            return self
+        if not self.drop:
+            raise ValueError(
+                "source.drop names no id field. It maps an id field of the "
+                "source to the values it drops, and is left out where none is."
+            )
+        for column, values in self.drop.items():
+            if column not in self.id_fields:
+                raise ValueError(
+                    f"source.drop names {column!r}, which is not one of "
+                    f"source.id_fields {self.id_fields}"
+                )
+            if not values:
+                raise ValueError(f"source.drop.{column} lists no value")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _drop_only_where_set(self, dump):
+        # A config that sets no ``drop`` is written without the key, so
+        # its hash is the one it had before the key.
+        said = dump(self)
+        if said.get("drop") is None:
+            said.pop("drop", None)
+        return said
 
 
 class UnitTableConfig(_Strict):

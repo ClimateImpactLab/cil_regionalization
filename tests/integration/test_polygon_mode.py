@@ -494,6 +494,197 @@ class TestManifestAndProvenance:
         assert result.manifest.extra["empty_regions"] == [["T_EMPTY"]]
 
 
+def _dropping(cfg: Config, units: list[str]) -> Config:
+    raw = cfg.model_dump()
+    raw["source"]["drop"] = {"unit_id": list(units)}
+    return Config.model_validate(raw)
+
+
+def _same_bits(a: pd.DataFrame, b: pd.DataFrame) -> None:
+    assert list(a.columns) == list(b.columns)
+    assert len(a) == len(b)
+    for column in a.columns:
+        if a[column].dtype.kind == "f":
+            assert (
+                a[column].to_numpy().view("i8") == b[column].to_numpy().view("i8")
+            ).all(), column
+        else:
+            assert a[column].tolist() == b[column].tolist(), column
+
+
+class TestSourceDrop:
+    """``[source] drop`` leaves a source unit out by name. u1 is the one
+    unit with people, u4 lies across T1 and T2, and u5 lies in neither."""
+
+    def _cfg(self, targets, units, normalization="per_source") -> Config:
+        return _cfg(
+            targets, units, target_id_fields=["target_id"], normalization=normalization
+        )
+
+    @pytest.mark.parametrize("normalization", ["per_source", "per_destination"])
+    @pytest.mark.parametrize("unit", ["u1", "u4"])
+    def test_table_is_the_one_a_source_without_the_unit_gives(
+        self, tmp_path, targets_level1, source_units, normalization, unit
+    ):
+        """It went red with no word under [source] to leave a unit out."""
+        cfg = self._cfg(targets_level1, source_units, normalization)
+        dropped = _run(_dropping(cfg, [unit]))
+        less = tmp_path / "less.parquet"
+        units = gpd.read_parquet(source_units)
+        units[units["unit_id"] != unit].to_parquet(less)
+        never_had = _run(self._cfg(targets_level1, less, normalization))
+        _same_bits(dropped.frame, never_had.frame)
+        assert unit not in set(dropped.frame["unit_id"])
+        assert dropped.manifest.row_counts["source_units"] == 4
+        assert dropped.manifest.fallback_counts == never_had.manifest.fallback_counts
+
+    @pytest.mark.parametrize("normalization", ["per_source", "per_destination"])
+    def test_unit_is_named_with_the_rows_it_would_have_had(
+        self, targets_level1, source_units, normalization
+    ):
+        cfg = self._cfg(targets_level1, source_units, normalization)
+        whole = _run(cfg).frame
+        record = _run(_dropping(cfg, ["u4"])).manifest.extra["dropped_source_units"]
+        assert record["declared"] == {"unit_id": ["u4"]}
+        assert record["count"] == 1
+        (unit,) = record["units"]
+        assert unit["unit_id"] == "u4"
+        would = pd.DataFrame(unit["rows"])
+        had = whole[whole["unit_id"] == "u4"].drop(columns=["unit_id"])
+        _same_bits(would[list(had.columns)], had.reset_index(drop=True))
+        assert json.loads(json.dumps(record)) == record
+
+    def test_under_per_source_no_other_weight_moves(self, targets_level1, source_units):
+        cfg = self._cfg(targets_level1, source_units)
+        whole = _run(cfg).frame
+        dropped = _run(_dropping(cfg, ["u4"]))
+        record = dropped.manifest.extra["dropped_source_units"]
+        assert record["regions_moved"] == {"count": 0, "regions": []}
+        _same_bits(
+            dropped.frame, whole[whole["unit_id"] != "u4"].reset_index(drop=True)
+        )
+
+    def test_under_per_destination_each_region_that_moved_is_named_with_how_far(
+        self, targets_level1, source_units
+    ):
+        cfg = self._cfg(targets_level1, source_units, "per_destination")
+        whole = _run(cfg).frame
+        dropped = _run(_dropping(cfg, ["u4"]))
+        record = dropped.manifest.extra["dropped_source_units"]
+        # what the two tables say, worked out here from the tables alone
+        both = whole[whole["unit_id"] != "u4"].merge(
+            dropped.frame, on=["target_id", "unit_id"], suffixes=("_with", "_without")
+        )
+        expected = []
+        for target, rows in both.groupby("target_id", sort=True):
+            moves = {}
+            for column in ("popwt", "areawt"):
+                a, b = rows[f"{column}_with"], rows[f"{column}_without"]
+                differs = ~((a == b) | (a.isna() & b.isna()))
+                if differs.any():
+                    moves[column] = float((b[differs] - a[differs]).abs().max())
+            if moves:
+                expected.append({"target_id": target, "largest_move": moves})
+        assert expected, "u4 lies in both regions, so both move"
+        assert record["regions_moved"] == {"count": len(expected), "regions": expected}
+        assert {r["target_id"] for r in expected} == {"T1", "T2"}
+
+    def test_region_left_with_no_unit_is_named(self, targets_level1, source_units):
+        cfg = self._cfg(targets_level1, source_units)
+        dropped = _run(_dropping(cfg, ["u3", "u4"]))
+        record = dropped.manifest.extra["dropped_source_units"]
+        assert record["count"] == 2
+        assert [unit["unit_id"] for unit in record["units"]] == ["u3", "u4"]
+        assert record["regions_left_empty"] == {
+            "count": 1,
+            "regions": [{"target_id": "T2"}],
+        }
+        assert dropped.manifest.extra["empty_regions"] == [["T2"]]
+
+    def test_dropped_unit_that_lies_in_no_region_is_named_with_no_rows(
+        self, targets_level1, source_units
+    ):
+        cfg = self._cfg(targets_level1, source_units)
+        assert _run(cfg).manifest.extra["zero_overlap_source_units"] == [["u5"]]
+        dropped = _run(_dropping(cfg, ["u5"]))
+        assert dropped.manifest.extra["dropped_source_units"]["units"] == [
+            {"unit_id": "u5", "rows": []}
+        ]
+        assert dropped.manifest.extra["zero_overlap_source_units"] == []
+
+    def test_value_no_unit_holds_is_refused(self, targets_level1, source_units):
+        cfg = self._cfg(targets_level1, source_units)
+        with pytest.raises(
+            ValueError, match=r"source.drop names unit_id \['u9'\], which no source"
+        ):
+            _run(_dropping(cfg, ["u1", "u9"]))
+
+    @pytest.mark.parametrize(
+        "drop, says",
+        [
+            ({"name": ["u1"]}, "which is not one of source.id_fields"),
+            ({"unit_id": []}, "source.drop.unit_id lists no value"),
+            ({}, "source.drop names no id field"),
+        ],
+    )
+    def test_drop_that_names_nothing_it_can_is_refused(
+        self, targets_level1, source_units, drop, says
+    ):
+        raw = self._cfg(targets_level1, source_units).model_dump()
+        raw["source"]["drop"] = drop
+        with pytest.raises(ValueError, match=says):
+            Config.model_validate(raw)
+
+    def test_config_without_a_drop_hashes_as_it_did(self):
+        """A config that sets no drop is written without the key, so it
+        hashes as it did before the key. The hash is the one main gave
+        this config at 5a5139d, worked out there and written here."""
+        from cil_regionalization.manifest import hash_config
+
+        plain = {
+            "normalization": "per_source",
+            "project": {"name": "plain"},
+            "regions": {
+                "path": "/x/regions.parquet",
+                "id_fields": ["iso"],
+                "version": "r1",
+                "on_invalid_geometry": "error",
+            },
+            "source": {
+                "path": "/x/units.parquet",
+                "id_fields": ["unit_id"],
+                "version": "u1",
+                "on_invalid_geometry": "error",
+            },
+            "weights": [{"name": "area"}],
+            "backend": {"kind": "local", "coverage": "exact_fraction"},
+            "output": {"dir": "/x/out"},
+        }
+        cfg = Config.model_validate(plain)
+        assert "drop" not in cfg.model_dump(mode="json")["source"]
+        assert "drop" not in cfg.model_dump()["source"]
+        assert (
+            hash_config(cfg)
+            == "da53b17657f8a65e72bf1870954c791aae72f9a09e3de94cc4ff3c9b857f8059"
+        )
+        assert Config.model_validate(cfg.model_dump()) == cfg
+
+    def test_config_with_a_drop_holds_it_in_its_hash(
+        self, targets_level1, source_units
+    ):
+        from cil_regionalization.manifest import hash_config
+
+        cfg = self._cfg(targets_level1, source_units)
+        one, other = _dropping(cfg, ["u1"]), _dropping(cfg, ["u4"])
+        assert one.model_dump(mode="json")["source"]["drop"] == {"unit_id": ["u1"]}
+        assert Config.model_validate(one.model_dump()) == one
+        assert len({hash_config(cfg), hash_config(one), hash_config(other)}) == 3
+
+    def test_run_without_a_drop_records_none(self, targets_level1, source_units):
+        cfg = self._cfg(targets_level1, source_units)
+        assert "dropped_source_units" not in _run(cfg).manifest.extra
+
+
 class TestConfigModes:
     def _base(self, targets_level1, source_units) -> dict:
         return {

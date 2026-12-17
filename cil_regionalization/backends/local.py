@@ -301,7 +301,8 @@ class LocalBackend(WeightsBackend):
             }
         else:
             present_source_ids = set()
-        zero_overlap = sorted(loaded_source_ids - present_source_ids)
+        dropped = _dropped_source_ids(src_cfg.drop, source_set, source_id_fields)
+        zero_overlap = sorted(loaded_source_ids - dropped - present_source_ids)
         if zero_overlap and src_cfg.on_zero_overlap == "error":
             shown = zero_overlap[:10]
             raise ValueError(
@@ -311,17 +312,12 @@ class LocalBackend(WeightsBackend):
                 f"targets a subset of regions."
             )
 
+        # Each weight's raw value of every segment, taken once. The
+        # weights are normalised from them, and with a source unit
+        # dropped they are normalised twice, with it and without.
         unit_tables: dict[str, dict] = {}
+        raws: list[tuple[WeightSpec, pd.DataFrame, list[tuple]]] = []
         if len(segments) > 0:
-            area_native = compute_native_weights(
-                segments[keys + ["area_raw"]].rename(columns={"area_raw": "raw"}),
-                id_fields,
-                "area",
-                raw_col="raw",
-                source_units=source_units,
-                normalization=cfg.normalization,
-            )
-            per_weight_frames: list[pd.DataFrame] = [area_native]
             for spec in (w for w in weights if not w.is_area):
                 missing: list[tuple] = []
                 if spec.unit_table is not None:
@@ -340,8 +336,26 @@ class LocalBackend(WeightsBackend):
                         id_fields,
                         source_key_columns=source_id_fields,
                     )
+                raws.append((spec, raw_df, missing))
+
+        def table(without: set[tuple]) -> pd.DataFrame:
+            """The weights of the source units but those of ``without``,
+            normalised over the units that are left."""
+            segs = _without_units(segments, source_id_fields, without)
+            if len(segs) == 0:
+                return schema.empty_frame()[list(schema.columns)]
+            area_native = compute_native_weights(
+                segs[keys + ["area_raw"]].rename(columns={"area_raw": "raw"}),
+                id_fields,
+                "area",
+                raw_col="raw",
+                source_units=source_units,
+                normalization=cfg.normalization,
+            )
+            per_weight_frames: list[pd.DataFrame] = [area_native]
+            for spec, raw_df, missing in raws:
                 piece = apply_fallback(
-                    raw_df,
+                    _without_units(raw_df, source_id_fields, without),
                     area_native,
                     spec.name,
                     spec.fallback,
@@ -349,20 +363,37 @@ class LocalBackend(WeightsBackend):
                     source_units=source_units,
                     normalization=cfg.normalization,
                 )
+                missing = [unit for unit in missing if unit not in without]
                 if missing:
                     piece = _marked_missing(piece, spec.name, source_id_fields, missing)
                 per_weight_frames.append(piece)
-            final = _join_pieces(
+            made = _join_pieces(
                 per_weight_frames,
                 id_fields,
                 source_columns=source_id_fields,
                 source_key_columns=source_id_fields,
             )
-        else:
-            final = schema.empty_frame()
+            made = made[list(schema.columns)]
+            return made.sort_values(keys).reset_index(drop=True)
 
-        final = final[list(schema.columns)]
-        final = final.sort_values(keys).reset_index(drop=True)
+        final = table(dropped)
+        dropped_record = (
+            _dropped_record(
+                src_cfg.drop,
+                dropped,
+                table(set()),
+                final,
+                id_fields,
+                source_id_fields,
+                [w.name for w in weights],
+            )
+            if dropped
+            else None
+        )
+        # from here on the run is of the units that are left
+        segments = _without_units(segments, source_id_fields, dropped)
+        loaded_source_ids = loaded_source_ids - dropped
+        present_source_ids = present_source_ids - dropped
 
         report = check_polygon_invariants(
             final,
@@ -437,6 +468,8 @@ class LocalBackend(WeightsBackend):
             manifest.inputs["geometry:source"] = hash_file(path)
         if unit_tables:
             manifest.extra["unit_tables"] = unit_tables
+        if dropped_record is not None:
+            manifest.extra["dropped_source_units"] = dropped_record
         manifest.extra["zero_overlap_count"] = len(zero_overlap)
         manifest.extra["zero_overlap_source_units"] = [list(t) for t in zero_overlap]
         manifest.extra["empty_region_count"] = len(empty_regions)
@@ -1229,6 +1262,149 @@ def _unknown_id_record(regions: RegionSet) -> dict[str, Any]:
         "unknown_drop_id_count": len(drop),
         "unknown_drop_id_regions": drop,
     }
+
+
+def _dropped_source_ids(
+    drop: dict[str, list] | None, source_set: RegionSet, source_id_fields: list[str]
+) -> set[tuple]:
+    """The ids of the source units ``source.drop`` names, none where it
+    is not set. Raises for a value no source unit holds, since a drop
+    that matches nothing hides a change in the source."""
+    if not drop:
+        return set()
+    assert source_set.gdf is not None
+    frame = source_set.gdf[source_id_fields]
+    named = pd.Series(False, index=frame.index)
+    for column, values in drop.items():
+        held = set(frame[column])
+        absent = [value for value in values if value not in held]
+        if absent:
+            raise ValueError(
+                f"source.drop names {column} {absent}, which no source unit "
+                f"holds. A drop that matches nothing hides a change in the "
+                f"source."
+            )
+        named |= frame[column].isin(values)
+    return {tuple(row) for row in frame[named].itertuples(index=False, name=None)}
+
+
+def _without_units(
+    frame: pd.DataFrame, source_id_fields: list[str], without: set[tuple]
+) -> pd.DataFrame:
+    """The rows of ``frame`` that are of no source unit in ``without``,
+    and ``frame`` itself where there is none to leave out."""
+    if not without or len(frame) == 0:
+        return frame
+    if len(source_id_fields) == 1:
+        of_them = frame[source_id_fields[0]].isin([unit[0] for unit in without])
+    else:
+        of_them = pd.MultiIndex.from_frame(frame[source_id_fields]).isin(list(without))
+    return frame[~np.asarray(of_them)]
+
+
+def _dropped_record(
+    drop: dict[str, list],
+    dropped: set[tuple],
+    with_them: pd.DataFrame,
+    without: pd.DataFrame,
+    id_fields: list[str],
+    source_id_fields: list[str],
+    weight_names: list[str],
+) -> dict:
+    """What the manifest says of the source units ``source.drop`` left
+    out. ``with_them`` is the table with them in and ``without`` the
+    table written, both made from the same segments.
+
+    Each unit is named with the rows it would have had. ``regions_moved``
+    names every region one of whose other rows holds another weight than
+    with the units in, with the largest move of each weight in it, and
+    ``regions_left_empty`` every region whose only rows were theirs."""
+    weight_cols = [f"{name}wt" for name in weight_names]
+    keys = id_fields + source_id_fields
+    theirs = ~_is_kept(with_them, source_id_fields, dropped)
+    units = []
+    for unit in sorted(dropped):
+        rows = with_them[
+            theirs
+            & (with_them[source_id_fields].apply(tuple, axis=1) == unit).to_numpy()
+        ]
+        units.append(
+            {
+                **dict(zip(source_id_fields, unit)),
+                "rows": _plain_rows(rows.drop(columns=source_id_fields)),
+            }
+        )
+    others = with_them[~theirs].merge(
+        without, on=keys, how="outer", suffixes=("_with", "_without"), indicator=True
+    )
+    if not (others["_merge"] == "both").all():
+        raise ValueError(
+            "the table without the dropped source units does not hold the "
+            "rows the other units have with them in"
+        )
+    moved = []
+    for ids, rows in others.groupby(id_fields, sort=True, dropna=False):
+        ids = ids if isinstance(ids, tuple) else (ids,)
+        by_weight = {}
+        for column in weight_cols:
+            a = rows[f"{column}_with"].to_numpy(dtype=float)
+            b = rows[f"{column}_without"].to_numpy(dtype=float)
+            differs = ~((a == b) | (np.isnan(a) & np.isnan(b)))
+            if differs.any():
+                by_weight[column] = float(np.nanmax(np.abs(b[differs] - a[differs])))
+        if by_weight:
+            moved.append({**dict(zip(id_fields, ids)), "largest_move": by_weight})
+    left = set(
+        map(
+            tuple,
+            without[id_fields].drop_duplicates().itertuples(index=False, name=None),
+        )
+    )
+    emptied = sorted(
+        set(
+            map(
+                tuple,
+                with_them[theirs][id_fields]
+                .drop_duplicates()
+                .itertuples(index=False, name=None),
+            )
+        )
+        - left
+    )
+    return {
+        "declared": drop,
+        "count": len(dropped),
+        "units": units,
+        "regions_moved": {"count": len(moved), "regions": moved},
+        "regions_left_empty": {
+            "count": len(emptied),
+            "regions": [dict(zip(id_fields, ids)) for ids in emptied],
+        },
+    }
+
+
+def _plain_rows(frame: pd.DataFrame) -> list[dict]:
+    """The rows of ``frame`` as plain values, a float as it is and a
+    missing value as None, so a manifest holds every bit of a weight."""
+    plain = frame.astype(object).where(frame.notna(), None)
+    return [
+        {
+            column: (value.item() if isinstance(value, np.generic) else value)
+            for column, value in row.items()
+        }
+        for row in plain.to_dict("records")
+    ]
+
+
+def _is_kept(
+    frame: pd.DataFrame, source_id_fields: list[str], without: set[tuple]
+) -> np.ndarray:
+    """Which rows of ``frame`` are of no source unit in ``without``."""
+    if len(source_id_fields) == 1:
+        of_them = frame[source_id_fields[0]].isin([unit[0] for unit in without])
+    else:
+        of_them = pd.MultiIndex.from_frame(frame[source_id_fields]).isin(list(without))
+    return ~np.asarray(of_them)
 
 
 def _named_sha256(region_set: RegionSet) -> str:
