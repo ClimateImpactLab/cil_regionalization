@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.7.0
 
 - A weights config leaves source units out by name with `drop` under `[source]`. The table is the one a source without them gives, and the manifest names each under `dropped_source_units` with the weights it would have had, every region whose other weights moved with how far, and every region left with no unit. Under "per_source" no other weight moves, and under "per_destination" those of the regions the unit lay in do. A config that sets no `drop` gives the table and the config hash it gave.
 - A regroup config takes `[stats.warming_levels]`, which it refused. A leaf's groups are taken year by year, then their mean over a period, and the leaves are pooled by the level their member has in it, through the code a reduce uses. The statistics hold `warming_level` and `n_bin_members`, and the manifest the record of the levels under `warming_levels` and the table's hash in what made the statistics.
@@ -10,7 +10,7 @@
 - `prepare_target_layers` reads the layer of a GeoPackage that `layer` names and records it under `source_layer` with the features it holds. A GeoPackage with a `-wal`, `-shm` or `-journal` beside it is refused, since its bytes are then not what a reader reads.
   A call that reads a GeoPackage has to name its layer.
 - A weights manifest names every file behind its regions and its source units under `input_sets`, where it held one checksum for each, so a shapefile's `.dbf`, which holds its keys, is recorded.
-- The declared version is 0.6.0, the last release. The v0.6.0 tag and the commits after it declared 0.5.0, so a manifest they wrote names 0.5.0. This corrects a wrong value once and releases nothing.
+- Between two tags the declared version is the last release, and the commit that is tagged raises it. Before this, the v0.6.0 tag and the commits after it declared 0.5.0, so a manifest they wrote names 0.5.0.
 - The suite fails where the declared version is below the newest tag the commit can reach, is not the newest release heading of this file, or is not the tag on the commit itself.
 - `compare_manifests` leaves out the hash and the size of a document's file where the hash of what the document says stands beside them, and across machines the `leaves_manifest_sha256` of a statistics manifest.
 - A combined and a regrouped run's identity is made of the hash of what each leaves manifest says, where it was made of the hash of the file, which moved with the number of processes the leaves were aggregated with.
