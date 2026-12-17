@@ -3402,18 +3402,10 @@ def _reduce_request(
             "stats.time_reduction = 'pooled' writes its pooled rows in"
         )
     if warming is not None:
-        for name in ("warming_level", "n_bin_members"):
-            if name in columns:
-                raise ValueError(
-                    f"the leaves have a column named {name!r}, which is a "
-                    f"column [stats.warming_levels] writes"
-                )
+        refuse_level_columns(columns)
 
         def windows_of(values):
-            return [
-                (_level_window(at.level, at.window), at.start, at.end)
-                for at in warming.windows_of(_bin_member(cfg, values))
-            ]
+            return windows_at_levels(warming, _bin_member(cfg, values))
 
     common = tuple((_window_label(lo, hi), lo, hi) for lo, hi in _windows(cfg))
     listed = {tuple(entry["leaf"]): entry for entry in document["leaves"]}
@@ -3556,22 +3548,80 @@ def _from_leaf_files(cfg: MonteCarloPipelineConfig) -> list[str]:
     )
 
 
-def _bin_member(cfg: MonteCarloPipelineConfig, values) -> tuple[str, ...]:
+def member_of(
+    levels: Sequence[str], warming: WarmingLevelsConfig, values
+) -> tuple[str, ...]:
     """The member of the temperature table a leaf belongs to, read off
-    its level values."""
-    return tuple(
-        values[cfg.tree.levels.index(name)] for name in cfg.stats.warming_levels.member
-    )
+    its level values, ``levels`` naming the levels of its tree."""
+    return tuple(values[list(levels).index(name)] for name in warming.member)
+
+
+def _bin_member(cfg: MonteCarloPipelineConfig, values) -> tuple[str, ...]:
+    """`member_of` a leaf of the config's tree."""
+    return member_of(cfg.tree.levels, cfg.stats.warming_levels, values)
 
 
 def _level_window(level: float, window: str) -> str:
     return f"{window} at {level:g}"
 
 
-def _level_windows(cfg: MonteCarloPipelineConfig) -> dict[str, tuple[float, str]]:
+def refuse_level_columns(columns: Sequence[str]) -> None:
+    """Raise if the leaves hold a column ``[stats.warming_levels]``
+    writes."""
+    for name in ("warming_level", "n_bin_members"):
+        if name in columns:
+            raise ValueError(
+                f"the leaves have a column named {name!r}, which is a "
+                f"column [stats.warming_levels] writes"
+            )
+
+
+def windows_at_levels(
+    warming: WarmingLevels, member: tuple[str, ...]
+) -> list[tuple[str, float, float]]:
+    """The windows of a leaf whose member is ``member``: the periods in
+    which the member is at a level, each under the label that names the
+    period and the level, with the period's impact years."""
+    return [
+        (_level_window(at.level, at.window), at.start, at.end)
+        for at in warming.windows_of(member)
+    ]
+
+
+def with_warming_level(stats: pd.DataFrame, cfg) -> pd.DataFrame:
+    """``stats`` as a backend gave them for a warming level request, with
+    the level of each row in 'warming_level', before 'window', which
+    then names the period alone. The window a block was reduced under
+    names a period and a level. ``cfg`` is any config with ``[stats]``."""
+    of_label = _level_windows(cfg)
+    labels = stats["window"]
+    stats.insert(
+        list(stats.columns).index("window"),
+        "warming_level",
+        labels.map({label: level for label, (level, _) in of_label.items()}).astype(
+            np.float64
+        ),
+    )
+    stats["window"] = labels.map(
+        {label: window for label, (_, window) in of_label.items()}
+    )
+    return stats
+
+
+def warming_record(stats: StatsConfig, warming: WarmingLevels, members) -> dict:
+    """What a statistics manifest holds under ``warming_levels``: the
+    record of the levels of ``members``, those of the leaves pooled, and
+    the members that join as the config names them."""
+    return {
+        **warming.record(dict.fromkeys(members), model_cols=stats.model_dims),
+        "join": stats.warming_levels.join,
+    }
+
+
+def _level_windows(cfg) -> dict[str, tuple[float, str]]:
     """The level and the period of every label a warming level request
     uses for a window, in the order of the periods and then of the
-    levels ascending."""
+    levels ascending. ``cfg`` is any config with ``[stats]``."""
     warming = cfg.stats.warming_levels
     return {
         _level_window(level, _window_label(*period.impact_span)): (
@@ -3586,14 +3636,22 @@ def _level_windows(cfg: MonteCarloPipelineConfig) -> dict[str, tuple[float, str]
 def _warming_levels(
     cfg: MonteCarloPipelineConfig, plan: PipelinePlan
 ) -> Optional[WarmingLevels]:
-    """The warming levels of the members of the tree that join, or None
-    if the config has no warming levels. The table is read here and
-    nowhere else. Raises if a member the tree declares has no row in
-    it, or if no declared member is at any level."""
+    """The warming levels of the members of the tree that join, as
+    `levels_of_members` gives them, or None if the config has no warming
+    levels. The table is read once, there."""
     warming = cfg.stats.warming_levels
     if warming is None:
         return None
-    members = list(dict.fromkeys(_bin_member(cfg, leaf.values) for leaf in plan.leaves))
+    return levels_of_members(
+        warming, dict.fromkeys(_bin_member(cfg, leaf.values) for leaf in plan.leaves)
+    )
+
+
+def levels_of_members(warming: WarmingLevelsConfig, members) -> WarmingLevels:
+    """The warming levels of those of ``members`` that join, the members
+    of the leaves to pool. The table is read here. Raises if a member
+    has no row in it, or if none is at any level."""
+    members = list(dict.fromkeys(tuple(member) for member in members))
     levels = warming.assign(warming.read_table(), members)
     if not any(levels.windows_of(member) for member in members):
         declared = {
@@ -4026,19 +4084,7 @@ def _run_reduce(
     stats, report = backend.run(request)
     stats = stats[request.columns]
     if warming is not None:
-        # the window a block was reduced under names a period and a level
-        of_label = _level_windows(cfg)
-        labels = stats["window"]
-        stats.insert(
-            list(stats.columns).index("window"),
-            "warming_level",
-            labels.map({label: level for label, (level, _) in of_label.items()}).astype(
-                np.float64
-            ),
-        )
-        stats["window"] = labels.map(
-            {label: window for label, (_, window) in of_label.items()}
-        )
+        stats = with_warming_level(stats, cfg)
     for id_field, column in zip(request.id_fields, document["schema"][1:]):
         # The ids in the dtype the aggregated leaf held them in, which is
         # the weights artifact's. An integer keeps its width, and a string
@@ -4125,15 +4171,11 @@ def _run_reduce(
         "years": list(cfg.stats.years) if cfg.stats.years else None,
         "target_coverage": targets,
         "warming_levels": (
-            {
-                **warming.record(
-                    dict.fromkeys(
-                        _bin_member(cfg, leaf.values) for leaf in plan.leaves
-                    ),
-                    model_cols=cfg.stats.model_dims,
-                ),
-                "join": cfg.stats.warming_levels.join,
-            }
+            warming_record(
+                cfg.stats,
+                warming,
+                (_bin_member(cfg, leaf.values) for leaf in plan.leaves),
+            )
             if warming is not None
             else None
         ),

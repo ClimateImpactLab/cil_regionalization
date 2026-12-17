@@ -922,3 +922,268 @@ class TestFewerLeaves:
         with pytest.raises(ValueError, match=says):
             _regroup(cfg)
         assert not (setup["root"] / "out").exists()
+
+
+# Temperatures of the three members, made up: 0 over the reference
+# years, then one value by mid century and one by its end. With the
+# offset of 0.6 and bands of half a degree, z0 and z1 are at 1.5 and z2
+# at 2.0 in 2050-2051, and z0 is at 2.0 and z1 and z2 at 3.0 in
+# 2080-2081. Nobody is at 4.0.
+TEMPERATURES = {"z0": (0.9, 1.4), "z1": (0.9, 2.4), "z2": (1.15, 2.4)}
+AT_A_LEVEL = {
+    ("2050-2051", 1.5): 4,
+    ("2050-2051", 2.0): 2,
+    ("2080-2081", 2.0): 2,
+    ("2080-2081", 3.0): 4,
+}
+
+
+def _gmst(root: Path, temperatures=TEMPERATURES) -> Path:
+    rows = [
+        {"zeppelin": member, "year": year, "temp": temp}
+        for member, (mid, end) in temperatures.items()
+        for year, temp in (
+            (2000, 0.0),
+            (2001, 0.0),
+            (2050, mid),
+            (2051, mid),
+            (2080, end),
+            (2081, end),
+        )
+    ]
+    path = root / "gmst.csv"
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return path
+
+
+def _at_levels(gmst: Path, **extra) -> dict:
+    """``[stats]`` with warming levels in place of the windows."""
+    stats = _stats(quantile_method="inverted_cdf")
+    del stats["windows"]
+    stats["warming_levels"] = {
+        "gmst": str(gmst),
+        "member": ["zeppelin"],
+        "reference_period": [2000, 2001],
+        "offset": 0.6,
+        "half_width": 0.25,
+        "smoothing": "none, made up",
+        "join": "declared",
+        "periods": [
+            {"gmst_span": list(span), "impact_span": list(span), "levels": LEVELS_AT}
+            for span in ((2050, 2051), (2080, 2081))
+        ],
+    }
+    stats.update(extra)
+    return stats
+
+
+LEVELS_AT = [1.5, 2.0, 3.0, 4.0]
+
+
+def _aggregate_at_levels(setup, kind, tree, gmst, name):
+    out = setup["root"] / f"{name}_{kind}_at_levels"
+    cfg = _run_cfg(setup[name], tree, out, kind)
+    cfg["stats"] = _at_levels(gmst)
+    run_pipeline(MonteCarloPipelineConfig.model_validate(cfg))
+    return out
+
+
+class TestWarmingLevels:
+    """A regroup takes its periods from a temperature table, as a reduce
+    does: each leaf's groups year by year, the mean over a period, and
+    the leaves pooled by the level their member has in it."""
+
+    @pytest.mark.parametrize("kind", ["extensive", "ratio"])
+    def test_it_gives_what_a_run_aggregated_to_the_countries_gives(self, setup, kind):
+        """It went red with warming levels refused for a regroup."""
+        root = setup["root"]
+        gmst = _gmst(root)
+        states, tree = _aggregate(setup, kind)
+        result = _regroup(
+            _regroup_cfg(
+                states,
+                root / "regrouped",
+                stats=_at_levels(gmst),
+                weights={"dir": str(setup["states"]), "weight": "area"},
+            )
+        )
+        got = result.stats
+        direct = _aggregate_at_levels(setup, kind, tree, gmst, "countries")
+        want = pd.read_parquet(direct / "statistics.parquet")
+        pd.testing.assert_frame_equal(got, want, check_exact=True)
+        members = got.groupby(["window", "warming_level"])["n_members"].unique()
+        assert {k: v.tolist() for k, v in members.items()} == {
+            k: [n] for k, n in AT_A_LEVEL.items()
+        }
+        # the record of the levels is the one the country run wrote
+        regrouped = _manifest(root / "regrouped")
+        assert (
+            regrouped["warming_levels"]
+            == json.loads((direct / "statistics.manifest.json").read_text())[
+                "warming_levels"
+            ]
+        )
+        assert regrouped["windows"] == ["2050-2051", "2080-2081"]
+
+    def test_the_table_is_in_what_made_the_statistics(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        (root / "other").mkdir()
+        tables = {
+            "one": _gmst(root),
+            # z0 warmer by mid century, and still in the band of 1.5
+            "other": _gmst(root / "other", {**TEMPERATURES, "z0": (1.0, 1.4)}),
+        }
+        made = {}
+        for name, gmst in tables.items():
+            _regroup(_regroup_cfg(states, root / name, stats=_at_levels(gmst)))
+            made[name] = _manifest(root / name)
+        sha256 = hashlib.sha256(tables["one"].read_bytes()).hexdigest()
+        assert made["one"]["statistics_identity"]["gmst_sha256"] == sha256
+        assert made["one"]["statistics_digest"] != made["other"]["statistics_digest"]
+        # the same leaves by the same groups
+        assert made["one"]["regroup"]["digest"] == made["other"]["regroup"]["digest"]
+
+    def test_fewer_leaves_at_levels_are_the_regroup_of_a_run_of_those(self, setup):
+        root = setup["root"]
+        gmst = _gmst(root)
+        states, tree = _aggregate(setup, "extensive")
+        cfg = _narrowed(states, root / "fewer", stats=_at_levels(gmst))
+        fewer = _regroup(cfg).stats
+        only = _run_cfg(setup["states"], tree, root / "only_those", "extensive")
+        only["tree"]["expect"] = FEWER
+        run_pipeline(MonteCarloPipelineConfig.model_validate(only))
+        whole = _regroup(
+            _regroup_cfg(root / "only_those", root / "whole", stats=_at_levels(gmst))
+        ).stats
+        _same_bits(fewer, whole)
+        # z1 is not among them, so 1.5 holds z0 alone by mid century
+        at = fewer[(fewer["window"] == "2050-2051") & (fewer["warming_level"] == 1.5)]
+        assert set(at["n_bin_members"]) == {1}
+        # and the record counts the members of the leaves taken, not the run's
+        record = _manifest(root / "fewer")["warming_levels"]
+        assert record["n_members"]["2050-2051"] == {"1.5": 1, "2": 1, "3": 0, "4": 0}
+        every = _regroup(_regroup_cfg(states, root / "every", stats=_at_levels(gmst)))
+        assert set(every.stats["n_bin_members"]) == {1, 2}
+        assert _manifest(root / "every")["warming_levels"]["n_members"][
+            "2050-2051"
+        ] == {"1.5": 2, "2": 1, "3": 0, "4": 0}
+
+    def test_without_warming_levels_the_manifest_has_no_word_of_them(self, setup):
+        states, _ = _aggregate(setup, "extensive")
+        _regroup(_regroup_cfg(states, setup["root"] / "plain"))
+        manifest = _manifest(setup["root"] / "plain")
+        assert "warming_levels" not in manifest
+        assert "gmst_sha256" not in manifest["statistics_identity"]
+
+    def test_a_member_column_the_leaves_do_not_have_is_refused(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        stats = _at_levels(_gmst(root), sample_dims=["kumquat", "zeppelin", "rcp"])
+        stats["warming_levels"]["member"] = ["zeppelin", "rcp"]
+        with pytest.raises(
+            ValueError,
+            match=r"stats.sample_dims \['rcp'\] must be tree levels "
+            r"\['kumquat', 'zeppelin'\]",
+        ):
+            _regroup(_regroup_cfg(states, root / "out", stats=stats))
+        assert not (root / "out").exists()
+
+    def test_a_member_with_no_row_in_the_table_is_refused(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        gmst = _gmst(root, {k: v for k, v in TEMPERATURES.items() if k != "z2"})
+        with pytest.raises(ValueError, match="have no row in the temperature table"):
+            _regroup(_regroup_cfg(states, root / "out", stats=_at_levels(gmst)))
+        assert not (root / "out").exists()
+
+    def test_a_country_without_a_year_of_a_period_is_refused(self, setup):
+        """u6, all of B3, has no denominator in 2051 in leaf k0/z0, so B
+        has a value for one of the two years of 2050-2051 there, and a
+        mean over fewer years than the period is another quantity."""
+        root = setup["root"]
+        tree = _tree(
+            root,
+            gdp=lambda combo, unit, year: (
+                np.nan
+                if (combo, unit, year) == (("k0", "z0"), "u6", 2051)
+                else 3 + int(unit[1])
+            ),
+        )
+        states, _ = _aggregate(setup, "ratio", tree=tree)
+        with pytest.raises(
+            ValueError,
+            match=r"leaf k0/z0 has a value for 1 of the 2 years 2050 to 2051 at "
+            r"\{'iso': 'B'",
+        ):
+            _regroup(_regroup_cfg(states, root / "out", stats=_at_levels(_gmst(root))))
+        assert not (root / "out").exists()
+
+    def test_the_dry_run_plans_it_and_writes_nothing(self, setup):
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        plan = run_regroup(
+            RegroupPipelineConfig.model_validate(
+                _regroup_cfg(states, root / "out", stats=_at_levels(_gmst(root)))
+            ),
+            dry_run=True,
+        )
+        assert "6 leaves" in plan.summary()
+        assert not (root / "out").exists()
+
+    def test_a_table_given_beside_the_config_is_found(self, setup):
+        """A relative ``gmst`` resolves against the config's folder, as a
+        pipeline config's does."""
+        from cil_regionalization.pipelines.regroup import load_regroup_config
+
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        gmst = _gmst(root)
+        manifest = states / "leaves" / "statistics.leaves.manifest.json"
+        (root / "regroup.toml").write_text(
+            "[regroup]\n"
+            f'leaves_manifest = "{manifest.relative_to(root)}"\n'
+            'by = ["iso"]\n'
+            "[stats]\n"
+            'sample_dims = ["kumquat", "zeppelin"]\n'
+            'model_dims = ["zeppelin"]\n'
+            'time_col = "year"\n'
+            'quantile_method = "inverted_cdf"\n'
+            'summation = "exact"\n'
+            'time_reduction = "window_mean"\n'
+            "quantiles = [0.5]\n"
+            "[stats.warming_levels]\n"
+            f'gmst = "{gmst.name}"\n'
+            'member = ["zeppelin"]\n'
+            "reference_period = [2000, 2001]\n"
+            "offset = 0.6\n"
+            "half_width = 0.25\n"
+            'smoothing = "none, made up"\n'
+            'join = "declared"\n'
+            "[[stats.warming_levels.periods]]\n"
+            "gmst_span = [2050, 2051]\n"
+            "impact_span = [2050, 2051]\n"
+            "levels = [1.5, 2.0]\n"
+            "[output]\n"
+            'dir = "regrouped"\n'
+            "[reduce.pandas]\n"
+            "memory_gb = 1.0\n"
+        )
+        cfg = load_regroup_config(root / "regroup.toml")
+        assert cfg.stats.warming_levels.gmst == str(gmst.resolve())
+        assert cfg.read_paths()["stats.warming_levels.gmst"] == str(gmst.resolve())
+        assert cli_main(["pipeline", str(root / "regroup.toml")]) == 0
+        written = pd.read_parquet(root / "regrouped" / "statistics.parquet")
+        assert sorted(set(written["warming_level"])) == [1.5, 2.0]
+
+
+def test_a_temperature_table_under_no_declared_root_is_refused(tmp_path):
+    raw = _regroup_cfg(
+        tmp_path / "run", tmp_path / "out", stats=_at_levels(Path("/data/gmst.csv"))
+    )
+    raw["roots"] = {"here": str(tmp_path)}
+    with pytest.raises(
+        ValueError,
+        match=r"stats.warming_levels.gmst is /data/gmst.csv, which is under no root",
+    ):
+        RegroupPipelineConfig.model_validate(raw)

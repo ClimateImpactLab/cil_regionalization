@@ -2236,8 +2236,16 @@ aggregated to the groups counts it. A group none of whose targets
 has any basis is measured by their weights, as `apply_weights`
 measures a target fed by the area fallback alone. Without ``[weights]``, the share
 is the smallest of its targets', which can only be lower. Other weights, by their hash, or another weight name are
-refused. ``[stats.warming_levels]`` is refused in this version, a
-limitation and not a rule. A regroup writes its statistics and their
+refused.
+
+With ``[stats.warming_levels]`` the statistics are over the members
+at a level in a period, as a reduce's are and by its code. A leaf's
+groups are taken year by year, then their mean over a period, and
+the leaves are pooled by the level their member has in it. The
+members are those of the leaves the regroup takes. A group with a
+value for some years of a period and not for all of them is refused.
+
+A regroup writes its statistics and their
 manifest and nothing else, and the manifest records the run by the
 hash of its leaves manifest.
 
