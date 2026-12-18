@@ -72,6 +72,7 @@ class Declared:
     dropped_labels: tuple[str, ...]
     kind: str
     windows: tuple[tuple[float, float], ...]
+    add_col: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +235,7 @@ def _read(declared: Declared) -> list[str]:
     """The variables a leaf reads, the value first."""
     return [
         declared.value_col,
+        *([declared.add_col] if declared.add_col else []),
         *([declared.subtract_col] if declared.subtract_col else []),
         *declared.other_variables,
     ]
@@ -286,6 +288,7 @@ def _checked(ds, name, picked, selections, declared: Declared):
     positions: list[Optional[dict]] = [{} for _ in selections]
     keys = {
         declared.value_col: "data.value_col",
+        declared.add_col: "data.add_col",
         declared.subtract_col: "data.subtract_col",
         **{v: "data.denominator_col" for v in declared.other_variables},
     }
@@ -332,6 +335,24 @@ def _checked(ds, name, picked, selections, declared: Declared):
                 f"{value} is in {said[0]} and {other} in {said[1]} in {name}. A "
                 f"difference needs one unit, and no setting can treat two units "
                 f"as the same. Run it again once both variables state the same "
+                f"units."
+            )
+
+    added = declared.add_col
+    if value in present and added in present:
+        if set(ds[added].dims) != set(ds[value].dims):
+            refusals.append(
+                f"{added} in {name} has dims {ds[added].dims} and {value} has "
+                f"{ds[value].dims}. data.add_col adds one variable to another "
+                f"of the same dimensions."
+            )
+        units = [ds[v].attrs.get("units") for v in (value, added)]
+        if units[0] != units[1]:
+            said = [repr(str(u)) if u is not None else "no unit" for u in units]
+            refusals.append(
+                f"{value} is in {said[0]} and {added} in {said[1]} in {name}. A "
+                f"sum needs one unit, and no setting can treat two units as "
+                f"the same. Run it again once both variables state the same "
                 f"units."
             )
 
@@ -561,6 +582,7 @@ class GroupRead:
     squeezed: tuple[str, ...]
     dropped: tuple[str, ...]
     outside: tuple[str, ...]
+    add_col: Optional[str] = None
 
 
 def read_group(read: GroupRead) -> dict:
@@ -576,6 +598,7 @@ def read_group(read: GroupRead) -> dict:
     names = [
         read.value_col,
         *read.other_variables,
+        *([read.add_col] if read.add_col else []),
         *([read.subtract_col] if read.subtract_col else []),
     ]
     ds = open_store(Path(read.path), read.outside)
@@ -591,9 +614,10 @@ def leaf_frames(
 ) -> tuple[pd.DataFrame, Optional[pd.DataFrame]]:
     """Leaf ``leaf`` of a group read by `read_group`, as the frame a
     NetCDF leaf of its selection gives, and the frame of the subtracted
-    variable under the value's name, or None without one. The selected
-    coordinates are left out, as data.level_coords leaves them out of a
-    NetCDF leaf."""
+    variable under the value's name, or None without one. The added
+    variable is in the value by then, cell for cell, and a cell either
+    of the two has no value in has none. The selected coordinates are
+    left out, as data.level_coords leaves them out of a NetCDF leaf."""
     xr = _import_xarray()
     at = {dim: group["index"][dim].index(i) for dim, i in read.positions[leaf]}
 
@@ -605,8 +629,11 @@ def leaf_frames(
         return array.drop_vars([c for c in read.dropped if c in array.coords])
 
     variables = [read.value_col, *read.other_variables]
+    parts = {name: part(name) for name in variables}
+    if read.add_col is not None:
+        parts[read.value_col] = parts[read.value_col] + part(read.add_col)
     frame = _leaf_frame(
-        xr.Dataset({name: part(name) for name in variables}),
+        xr.Dataset(parts),
         variables,
         read.region_dim,
         read.region_col,

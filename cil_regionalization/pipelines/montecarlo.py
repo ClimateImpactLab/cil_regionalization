@@ -408,7 +408,12 @@ class DataConfig(_Strict):
     variable and ``region_dim`` the store's region dimension, whose
     coordinate holds the region ids. ``subtract_col`` names a variable
     of the same store, of the same dimensions and units, whose values
-    are taken off the value's, cell for cell. ``level_coords`` names the
+    are taken off the value's, cell for cell. ``add_col`` names a
+    variable of the same store, of the same dimensions and units, whose
+    values are added to the value's, cell for cell, before anything
+    else is done with them, so a step at "file" and the subtraction act
+    on the sum. A cell either of the two has no value in has none.
+    ``level_coords`` names the
     coordinate a level selects along, where its name is not the level's.
     A coordinate of one value with no dimension holds the store's one
     value of its level. So does the coordinate named for a level that
@@ -437,6 +442,7 @@ class DataConfig(_Strict):
     axis_values: Optional[dict[str, str]] = None
     dropped_labels: Optional[list[str]] = None
     subtract_col: Optional[str] = None
+    add_col: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -472,6 +478,26 @@ class DataConfig(_Strict):
             raise ValueError(
                 "data.subtract_col equals data.value_col. Subtracting a "
                 "variable from itself gives zero everywhere."
+            )
+        if self.add_col is not None and self.format != "zarr":
+            raise ValueError(
+                "data.add_col names a variable of the same store, and is only "
+                "meaningful for data.format='zarr'. A file run adds a joined "
+                "column with a step."
+            )
+        if self.add_col is not None and self.add_col in (
+            self.value_col,
+            self.subtract_col,
+        ):
+            other = (
+                "data.value_col"
+                if self.add_col == self.value_col
+                else "data.subtract_col"
+            )
+            raise ValueError(
+                f"data.add_col equals {other}. Adding a variable to itself "
+                f"doubles it, and adding the one that is taken off leaves the "
+                f"value as it was."
             )
         if self.format == "zarr":
             # a store is read by its dimensions and coordinates, as a
@@ -1588,6 +1614,7 @@ def _stores_checked(
     declared = zarr_io.Declared(
         value_col=cfg.data.value_col,
         subtract_col=cfg.data.subtract_col,
+        add_col=cfg.data.add_col,
         other_variables=_store_denominator(cfg),
         region_dim=cfg.data.region_dim,
         time_dim=cfg.stats.time_col,
@@ -2298,6 +2325,9 @@ def _store_record(cfg: MonteCarloPipelineConfig, stores) -> dict:
     return {
         "store": cfg.tree.store,
         "subtract_col": cfg.data.subtract_col,
+        # only a run that adds a variable says so, so that every other
+        # run's record is what it was
+        **_set(add_col=cfg.data.add_col),
         "stores": stores,
     }
 
@@ -2845,6 +2875,7 @@ _OPTIONAL_IDENTITY = (
     "steps",
     "store",
     "subtract_col",
+    "add_col",
     "denominator_col",
     "region_dim",
     "region_labels",
@@ -2899,7 +2930,9 @@ def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
             {
                 # what a level selects along decides what is read
                 "store": {"path": cfg.tree.store, "coords": _store_coords(cfg)},
-                **_set(subtract_col=cfg.data.subtract_col),
+                **_set(
+                    subtract_col=cfg.data.subtract_col, add_col=cfg.data.add_col
+                ),
             }
             if cfg.tree.store is not None
             else {}
@@ -4962,11 +4995,18 @@ def _store_leaf(
     time_col: str,
 ) -> pd.DataFrame:
     """A store leaf's frame with the subtracted variable's taken off, row
-    for row, each variable taken through ``at_file`` first. ``store``
+    for row, each variable taken through ``at_file`` first. The value
+    holds the added variable already, where the run adds one. ``store``
     names the store in a message. Raises `_Refused` before anything is
     done with the leaf if either variable is NaN in every cell, the
     value first."""
     value = data_cfg.value_col
+    # what the value's column holds, as a message names it
+    held = (
+        value
+        if data_cfg.add_col is None
+        else f"{value} with {data_cfg.add_col} added"
+    )
     # what is left of a store leaf's columns is its region
     regions = frame.drop(
         columns=[c for c in (value, time_col, data_cfg.denominator_col) if c in frame]
@@ -4982,7 +5022,7 @@ def _store_leaf(
             {
                 "leaf": list(values),
                 "refusal": 18,
-                "variable": value,
+                "variable": held,
                 "nan_cells": int(len(frame)),
                 **shape,
             }
@@ -4995,11 +5035,11 @@ def _store_leaf(
                 "variable": data_cfg.subtract_col,
                 "nan_cells": int(len(other)),
                 **shape,
-                "value_col": value,
+                "value_col": held,
                 "value_nan_cells": int(frame[value].isna().sum()),
             }
         )
-    named = f"{data_cfg.value_col} in {store}"
+    named = f"{held} in {store}"
     refuse_statistics(frame, source=named)
     frame = at_file(frame, named)
     if other is None:
@@ -5132,6 +5172,7 @@ def _group_read(cfg: MonteCarloPipelineConfig, plan: PipelinePlan, artifact):
             name=store.name,
             value_col=cfg.data.value_col,
             subtract_col=cfg.data.subtract_col,
+            add_col=cfg.data.add_col,
             other_variables=_store_denominator(cfg),
             region_dim=cfg.data.region_dim,
             region_col=source_keys[0],

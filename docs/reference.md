@@ -1586,7 +1586,12 @@ two labels splits on it.
 variable and ``region_dim`` the store's region dimension, whose
 coordinate holds the region ids. ``subtract_col`` names a variable
 of the same store, of the same dimensions and units, whose values
-are taken off the value's, cell for cell. ``level_coords`` names the
+are taken off the value's, cell for cell. ``add_col`` names a
+variable of the same store, of the same dimensions and units, whose
+values are added to the value's, cell for cell, before anything
+else is done with them, so a step at "file" and the subtraction act
+on the sum. A cell either of the two has no value in has none.
+``level_coords`` names the
 coordinate a level selects along, where its name is not the level's.
 A coordinate of one value with no dimension holds the store's one
 value of its level. So does the coordinate named for a level that
@@ -1614,6 +1619,7 @@ selection is read with the others of one chunk of ``value_col``.
 | `axis_values` | dict[str, str] | not set |
 | `dropped_labels` | list[str] | not set |
 | `subtract_col` | str | not set |
+| `add_col` | str | not set |
 
 ### `[stats]`
 
