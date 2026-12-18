@@ -175,6 +175,7 @@ def _variants() -> list[dict]:
         histclim,
         labelled,
         _store(),
+        _store(add_col="monetized_costs"),
         _without_weights(AGVAL, region_col="hierid"),
     ]
 

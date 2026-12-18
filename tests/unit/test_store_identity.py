@@ -147,6 +147,18 @@ def _store(**data) -> dict:
     return raw
 
 
+def test_a_store_run_that_adds_a_variable_says_so_and_no_other_does():
+    """The added variable is in the identity of the run that adds it,
+    so its leaves are not those of the run that does not, and a run
+    that adds none has the identity it had."""
+    plain = _config_identity(MonteCarloPipelineConfig.model_validate(_store()))
+    added = _config_identity(
+        MonteCarloPipelineConfig.model_validate(_store(add_col="monetized_costs"))
+    )
+    assert "add_col" not in plain
+    assert added == {**plain, "add_col": "monetized_costs"}
+
+
 def test_a_store_run_holds_its_store_and_its_subtraction():
     identity = _config_identity(MonteCarloPipelineConfig.model_validate(_store()))
     assert "filename" not in identity

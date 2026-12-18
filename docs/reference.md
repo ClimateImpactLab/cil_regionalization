@@ -1494,13 +1494,37 @@ refused before the tree is walked, by the dry run as well.
 
 Can be left out.
 
-Where the weights artifact lives and which weight to apply.
+The weights of a pipeline run, which applies them to each leaf.
+
+A table built against targets that do not hold every source unit
+whole records the units they hold in part, by the share of each
+unit's own area that lies in the targets. Such a unit's weights sum
+to one over that part, so its whole value goes to the targets it
+meets. A run is refused on a table that records any, unless
+``partial_coverage`` declares how many it accepts and how small a
+share, and the table holds no more and none smaller.
 
 | key | type | default |
 | --- | --- | --- |
 | `dir` | str, not empty | required |
 | `stem` | str | "weights" |
 | `weight` | str, not empty | required |
+
+### `[weights.partial_coverage]`
+
+Can be left out.
+
+The partial coverage a run accepts of its weights table.
+``count`` is the most source units the table may record as partly
+covered by its targets, and ``smallest`` the least share of its own
+area any of them may have in them. A table with more such units, or
+with one of a smaller share, is refused, so the declaration is of
+the table that was looked at and another is met again.
+
+| key | type | default |
+| --- | --- | --- |
+| `count` | int, at least 1 | required |
+| `smallest` | float, at least 0, at most 1 | required |
 
 ### `[tree]`
 
@@ -1586,11 +1610,18 @@ two labels splits on it.
 variable and ``region_dim`` the store's region dimension, whose
 coordinate holds the region ids. ``subtract_col`` names a variable
 of the same store, of the same dimensions and units, whose values
-are taken off the value's, cell for cell. ``level_coords`` names the
+are taken off the value's, cell for cell. ``add_col`` names a
+variable of the same store, of the same dimensions and units, whose
+values are added to the value's, cell for cell, before anything
+else is done with them, so a step at "file" and the subtraction act
+on the sum. A cell either of the two has no value in has none.
+``level_coords`` names the
 coordinate a level selects along, where its name is not the level's.
 A coordinate of one value with no dimension holds the store's one
-value of its level, and so does the coordinate named for a level
-that picks the store. ``axis_values`` and
+value of its level. So does the coordinate named for a level that
+picks the store, which may also lie along a dimension of that one
+value, as a store of one batch holds a dimension batch of length
+one. ``axis_values`` and
 ``dropped_labels`` keep their meaning. A dimension or a coordinate
 that none of these declares is refused, whether or not
 ``axis_values`` is set. The dry run reads each store's own metadata
@@ -1612,6 +1643,7 @@ selection is read with the others of one chunk of ``value_col``.
 | `axis_values` | dict[str, str] | not set |
 | `dropped_labels` | list[str] | not set |
 | `subtract_col` | str | not set |
+| `add_col` | str | not set |
 
 ### `[stats]`
 

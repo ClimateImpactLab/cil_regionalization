@@ -215,12 +215,38 @@ def _store_levels(store: str) -> list[str]:
     return [name for _, name, _, _ in string.Formatter().parse(store) if name]
 
 
+class PartialCoverage(_Strict):
+    """The partial coverage a run accepts of its weights table.
+    ``count`` is the most source units the table may record as partly
+    covered by its targets, and ``smallest`` the least share of its own
+    area any of them may have in them. A table with more such units, or
+    with one of a smaller share, is refused, so the declaration is of
+    the table that was looked at and another is met again."""
+
+    count: int = Field(ge=1)
+    smallest: float = Field(ge=0, le=1)
+
+
 class WeightsRef(_Strict):
     """Where the weights artifact lives and which weight to apply."""
 
     dir: str = Field(min_length=1)
     stem: str = "weights"
     weight: str = Field(min_length=1)
+
+
+class PipelineWeightsRef(WeightsRef):
+    """The weights of a pipeline run, which applies them to each leaf.
+
+    A table built against targets that do not hold every source unit
+    whole records the units they hold in part, by the share of each
+    unit's own area that lies in the targets. Such a unit's weights sum
+    to one over that part, so its whole value goes to the targets it
+    meets. A run is refused on a table that records any, unless
+    ``partial_coverage`` declares how many it accepts and how small a
+    share, and the table holds no more and none smaller."""
+
+    partial_coverage: Optional[PartialCoverage] = None
 
 
 class TreeConfig(_Strict):
@@ -408,11 +434,18 @@ class DataConfig(_Strict):
     variable and ``region_dim`` the store's region dimension, whose
     coordinate holds the region ids. ``subtract_col`` names a variable
     of the same store, of the same dimensions and units, whose values
-    are taken off the value's, cell for cell. ``level_coords`` names the
+    are taken off the value's, cell for cell. ``add_col`` names a
+    variable of the same store, of the same dimensions and units, whose
+    values are added to the value's, cell for cell, before anything
+    else is done with them, so a step at "file" and the subtraction act
+    on the sum. A cell either of the two has no value in has none.
+    ``level_coords`` names the
     coordinate a level selects along, where its name is not the level's.
     A coordinate of one value with no dimension holds the store's one
-    value of its level, and so does the coordinate named for a level
-    that picks the store. ``axis_values`` and
+    value of its level. So does the coordinate named for a level that
+    picks the store, which may also lie along a dimension of that one
+    value, as a store of one batch holds a dimension batch of length
+    one. ``axis_values`` and
     ``dropped_labels`` keep their meaning. A dimension or a coordinate
     that none of these declares is refused, whether or not
     ``axis_values`` is set. The dry run reads each store's own metadata
@@ -435,6 +468,7 @@ class DataConfig(_Strict):
     axis_values: Optional[dict[str, str]] = None
     dropped_labels: Optional[list[str]] = None
     subtract_col: Optional[str] = None
+    add_col: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -470,6 +504,26 @@ class DataConfig(_Strict):
             raise ValueError(
                 "data.subtract_col equals data.value_col. Subtracting a "
                 "variable from itself gives zero everywhere."
+            )
+        if self.add_col is not None and self.format != "zarr":
+            raise ValueError(
+                "data.add_col names a variable of the same store, and is only "
+                "meaningful for data.format='zarr'. A file run adds a joined "
+                "column with a step."
+            )
+        if self.add_col is not None and self.add_col in (
+            self.value_col,
+            self.subtract_col,
+        ):
+            other = (
+                "data.value_col"
+                if self.add_col == self.value_col
+                else "data.subtract_col"
+            )
+            raise ValueError(
+                f"data.add_col equals {other}. Adding a variable to itself "
+                f"doubles it, and adding the one that is taken off leaves the "
+                f"value as it was."
             )
         if self.format == "zarr":
             # a store is read by its dimensions and coordinates, as a
@@ -990,7 +1044,7 @@ class MonteCarloPipelineConfig(_Strict):
     aggregation. A config that needs an extra the environment lacks is
     refused before the tree is walked, by the dry run as well."""
 
-    weights: Optional[WeightsRef] = None
+    weights: Optional[PipelineWeightsRef] = None
     tree: TreeConfig
     data: DataConfig
     stats: StatsConfig
@@ -1552,6 +1606,15 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
     if cfg.tree.store is not None and stage != "reduce":
         found = _stores_checked(cfg, leaves, stage)
         missing = [leaf for leaf in leaves if leaf in found["missing"]]
+    refusals = list(found.get("refusals", ()))
+    if cfg.weights is not None and stage != "reduce":
+        # a table whose targets hold some source units in part is taken
+        # only as the config declares, and the plan says so before a leaf
+        # is read
+        try:
+            _partial_coverage_accepted(cfg, _recorded_partial_coverage(cfg))
+        except ValueError as error:
+            refusals.append(str(error))
     return PipelinePlan(
         leaves=leaves,
         missing=missing,
@@ -1566,7 +1629,7 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
         stage=stage,
         notes=found.get("notes", ()),
         missing_lines=found.get("missing_lines", ()),
-        refusals=found.get("refusals", ()),
+        refusals=tuple(refusals),
         stores=found.get("stores", ()),
     )
 
@@ -1586,6 +1649,7 @@ def _stores_checked(
     declared = zarr_io.Declared(
         value_col=cfg.data.value_col,
         subtract_col=cfg.data.subtract_col,
+        add_col=cfg.data.add_col,
         other_variables=_store_denominator(cfg),
         region_dim=cfg.data.region_dim,
         time_dim=cfg.stats.time_col,
@@ -1725,6 +1789,10 @@ def _aggregation(
     identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
     job = {
         "reduce": stage == "all" and not by_blocks,
+        # judged here once, before any leaf is read
+        "allow_partial_coverage": _partial_coverage_accepted(
+            cfg, artifact.partial_coverage if artifact is not None else None
+        ),
         "artifact_sha256": artifact_sha256,
         "join_sha256": [t.sha256 for t in join_tables],
         "joined": frozenset(j.name for j in cfg.join),
@@ -2236,6 +2304,17 @@ def _from_folder(path: Optional[Path], folder: Path) -> Optional[str]:
     return None if path is None else Path(path).relative_to(folder).as_posix()
 
 
+def _accepted(cfg: MonteCarloPipelineConfig) -> dict:
+    """What a manifest records of the partial coverage the config
+    accepts of its weights table, and nothing where it declares none.
+    What the table itself records is in the table's own manifest, which
+    the run's manifest names by its hash."""
+    declared = cfg.weights.partial_coverage if cfg.weights is not None else None
+    if declared is None:
+        return {}
+    return {"partial_coverage_accepted": declared.model_dump()}
+
+
 def _paths(cfg: MonteCarloPipelineConfig) -> dict:
     """Where the weights and the tree were, recorded and never compared,
     and the column the mass balance groups by, which gives each leaf's
@@ -2260,6 +2339,7 @@ def _made_by(cfg: MonteCarloPipelineConfig, identity: dict) -> dict:
         "aggregation": identity,
         "aggregation_digest": leaf_format.canonical_digest(identity),
         **_paths(cfg),
+        **_accepted(cfg),
     }
 
 
@@ -2296,6 +2376,9 @@ def _store_record(cfg: MonteCarloPipelineConfig, stores) -> dict:
     return {
         "store": cfg.tree.store,
         "subtract_col": cfg.data.subtract_col,
+        # only a run that adds a variable says so, so that every other
+        # run's record is what it was
+        **_set(add_col=cfg.data.add_col),
         "stores": stores,
     }
 
@@ -2790,6 +2873,68 @@ def _artifact_sha256(weights_dir: str, stem: str) -> dict[str, str]:
     }
 
 
+def _recorded_partial_coverage(cfg: MonteCarloPipelineConfig) -> Optional[dict]:
+    """The table's own record of the source units its targets hold in
+    part, read from its manifest. None where the manifest is not there,
+    which the run meets when it loads the table."""
+    path = Path(cfg.weights.dir) / f"{cfg.weights.stem}.manifest.json"
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text()).get("partial_coverage")
+
+
+def _partial_coverage_accepted(
+    cfg: MonteCarloPipelineConfig, record: Optional[dict]
+) -> bool:
+    """Whether the weights are applied to a table that records source
+    units its targets hold in part, which is so where ``record``, the
+    table's own, names some and ``weights.partial_coverage`` accepts as
+    many and as small a share. Raises where the table records some and
+    the config declares nothing, fewer, or a larger smallest share. A
+    table that records none is applied as it is, whatever the config
+    declares."""
+    count = (record or {}).get("count", 0)
+    if not count:
+        return False
+    units = record.get("units", [])
+    worst = min(units, key=lambda unit: unit["coverage_ratio"], default=None)
+    smallest = worst["coverage_ratio"] if worst is not None else None
+    named = (
+        ""
+        if worst is None
+        else ", the smallest "
+        + f"{smallest:.6g} of "
+        + json.dumps({k: v for k, v in worst.items() if k != "coverage_ratio"})
+    )
+    found = (
+        f"the weights table records {count} source units that its targets hold "
+        f"in part, below {record.get('threshold')} of their own area{named}"
+    )
+    declared = cfg.weights.partial_coverage
+    if declared is None:
+        floor = math.floor((smallest or 0.0) * 1000) / 1000
+        raise ValueError(
+            f"{found}. Their weights sum to one over the part the targets hold, "
+            f"so the whole value of such a unit goes to the targets it meets. "
+            f"Once it is known where those units lie, declare what the run "
+            f"accepts under [weights.partial_coverage], as count = {count} and "
+            f"smallest = {floor:g}."
+        )
+    if count > declared.count:
+        raise ValueError(
+            f"{found}, and weights.partial_coverage.count accepts "
+            f"{declared.count}. The table is not the one the declaration was "
+            f"made for."
+        )
+    if smallest is not None and smallest < declared.smallest:
+        raise ValueError(
+            f"{found}, and weights.partial_coverage.smallest accepts "
+            f"{declared.smallest:g}. The table is not the one the declaration "
+            f"was made for."
+        )
+    return True
+
+
 def _load_artifact(
     weights_dir: str, stem: str
 ) -> tuple[WeightsArtifact, dict[str, str]]:
@@ -2843,6 +2988,7 @@ _OPTIONAL_IDENTITY = (
     "steps",
     "store",
     "subtract_col",
+    "add_col",
     "denominator_col",
     "region_dim",
     "region_labels",
@@ -2897,7 +3043,7 @@ def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
             {
                 # what a level selects along decides what is read
                 "store": {"path": cfg.tree.store, "coords": _store_coords(cfg)},
-                **_set(subtract_col=cfg.data.subtract_col),
+                **_set(subtract_col=cfg.data.subtract_col, add_col=cfg.data.add_col),
             }
             if cfg.tree.store is not None
             else {}
@@ -2978,6 +3124,7 @@ def _leaves_start(
         **({"stores": [store.record for store in plan.stores]} if plan.stores else {}),
         # recorded, and never compared
         **_paths(cfg),
+        **_accepted(cfg),
         "leaves": [
             {
                 "leaf": list(leaf.values),
@@ -4769,6 +4916,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                     denominator_col=data_cfg.denominator_col,
                     policies=policies,
                     group_col=data_cfg.group_col,
+                    allow_partial_coverage=job["allow_partial_coverage"],
                 )
             id_fields = list(artifact.schema.id_fields)
             # a leaf says the targets it leaves out and those with no
@@ -4960,11 +5108,16 @@ def _store_leaf(
     time_col: str,
 ) -> pd.DataFrame:
     """A store leaf's frame with the subtracted variable's taken off, row
-    for row, each variable taken through ``at_file`` first. ``store``
+    for row, each variable taken through ``at_file`` first. The value
+    holds the added variable already, where the run adds one. ``store``
     names the store in a message. Raises `_Refused` before anything is
     done with the leaf if either variable is NaN in every cell, the
     value first."""
     value = data_cfg.value_col
+    # what the value's column holds, as a message names it
+    held = (
+        value if data_cfg.add_col is None else f"{value} with {data_cfg.add_col} added"
+    )
     # what is left of a store leaf's columns is its region
     regions = frame.drop(
         columns=[c for c in (value, time_col, data_cfg.denominator_col) if c in frame]
@@ -4980,7 +5133,7 @@ def _store_leaf(
             {
                 "leaf": list(values),
                 "refusal": 18,
-                "variable": value,
+                "variable": held,
                 "nan_cells": int(len(frame)),
                 **shape,
             }
@@ -4993,11 +5146,11 @@ def _store_leaf(
                 "variable": data_cfg.subtract_col,
                 "nan_cells": int(len(other)),
                 **shape,
-                "value_col": value,
+                "value_col": held,
                 "value_nan_cells": int(frame[value].isna().sum()),
             }
         )
-    named = f"{data_cfg.value_col} in {store}"
+    named = f"{held} in {store}"
     refuse_statistics(frame, source=named)
     frame = at_file(frame, named)
     if other is None:
@@ -5130,13 +5283,14 @@ def _group_read(cfg: MonteCarloPipelineConfig, plan: PipelinePlan, artifact):
             name=store.name,
             value_col=cfg.data.value_col,
             subtract_col=cfg.data.subtract_col,
+            add_col=cfg.data.add_col,
             other_variables=_store_denominator(cfg),
             region_dim=cfg.data.region_dim,
             region_col=source_keys[0],
             positions=tuple(
                 tuple(sorted(positions[leaf.values].items())) for leaf in group
             ),
-            squeezed=axes,
+            squeezed=axes + tuple(store.held),
             # a level's coordinate of one value stays on the leaf once it
             # is selected along nothing
             dropped=axes

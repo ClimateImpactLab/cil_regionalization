@@ -190,6 +190,98 @@ def test_a_store_leaf_is_the_netcdf_leaf_of_its_selection(weights_dir, tmp_path)
         pd.testing.assert_frame_equal(by_store[leaf], frame, check_exact=True)
 
 
+def test_a_store_level_held_as_a_dimension_changes_no_leaf(weights_dir, tmp_path):
+    """A store of one batch that holds batch as a dimension of length
+    one, among its other dimensions, with its own value "0" where its
+    file is named batch0, gives the leaves and the statistics of the
+    same store without that dimension. The level is then "0", written
+    in the file's name around the braces."""
+    plain = tmp_path / "plain"
+    write_store(plain / "damages_batch0.zarr", _dataset(0))
+    want = run_pipeline(_cfg(weights_dir, plain, tmp_path / "out_plain"))
+
+    held = tmp_path / "held"
+    ds = _dataset(0).expand_dims(batch=["0"]).transpose("rcp", "batch", ...)
+    assert ds["deaths"].dims[1] == "batch" and ds.sizes["batch"] == 1
+    write_store(held / "damages_batch0.zarr", ds)
+    raw = _raw(
+        weights_dir,
+        held,
+        tmp_path / "out_held",
+        expect={
+            "batch": ["0"],
+            "rcp": ["rcp45", "rcp85"],
+            "gcm": ["g0", "g1", "g2"],
+            "iam": MODELS,
+        },
+        level_coords={"iam": "model", "batch": "batch"},
+    )
+    raw["tree"]["store"] = "damages_batch{batch}.zarr"
+    got = run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+
+    pd.testing.assert_frame_equal(got.stats, want.stats, check_exact=True)
+    by_plain = _leaf_frames(tmp_path / "out_plain", "deaths")
+    by_held = _leaf_frames(tmp_path / "out_held", "deaths")
+    assert len(by_plain) == 12
+    assert [leaf[1:] for leaf in by_held] == [leaf[1:] for leaf in by_plain]
+    assert {leaf[0] for leaf in by_held} == {"0"}
+    for leaf, frame in by_plain.items():
+        assert "batch" not in by_held[("0", *leaf[1:])].columns
+        pd.testing.assert_frame_equal(
+            by_held[("0", *leaf[1:])], frame, check_exact=True
+        )
+
+
+def _with_costs(ds):
+    """``ds`` with a third variable, the costs, in the same unit."""
+    return ds.assign(costs=(0.125 * ds["deaths"] + 3.0).assign_attrs(units="2019 USD"))
+
+
+def test_an_added_variable_is_in_the_value_before_the_difference(weights_dir, tmp_path):
+    """data.add_col adds a variable of the store to the value, cell for
+    cell. The leaves and the statistics are those of a store whose value
+    holds the sum already, and a cell either has no value in has none."""
+    ds = _with_costs(_dataset(0))
+    ds["deaths"][1, 1, 1, 1, 1] = np.nan
+    ds["costs"][0, 2, 0, 0, 3] = np.nan
+    added = tmp_path / "added"
+    write_store(added / "damages_batch0.zarr", ds)
+    got = run_pipeline(
+        _cfg(weights_dir, added, tmp_path / "out_added", add_col="costs")
+    )
+
+    summed = tmp_path / "summed"
+    write_store(
+        summed / "damages_batch0.zarr",
+        ds.assign(deaths=(ds["deaths"] + ds["costs"]).assign_attrs(units="2019 USD")),
+    )
+    want = run_pipeline(_cfg(weights_dir, summed, tmp_path / "out_summed"))
+    plain = run_pipeline(_cfg(weights_dir, added, tmp_path / "out_plain"))
+
+    pd.testing.assert_frame_equal(got.stats, want.stats, check_exact=True)
+    assert not got.stats.equals(plain.stats)
+    by_added = _leaf_frames(tmp_path / "out_added", "deaths")
+    by_summed = _leaf_frames(tmp_path / "out_summed", "deaths")
+    assert list(by_added) == list(by_summed) and len(by_added) == 12
+    for leaf, frame in by_summed.items():
+        pd.testing.assert_frame_equal(by_added[leaf], frame, check_exact=True)
+    manifest = _manifest(tmp_path / "out_added")
+    assert manifest["add_col"] == "costs"
+    assert manifest["stores"][0]["units"]["costs"] == "2019 USD"
+    assert "add_col" not in _manifest(tmp_path / "out_plain")
+
+
+def test_an_added_variable_tells_two_sets_of_leaves_apart(weights_dir, tmp_path):
+    """A reduce reads the leaves of the run that wrote them. One that
+    adds a variable the aggregation did not is another run."""
+    root = tmp_path / "stores"
+    write_store(root / "damages_batch0.zarr", _with_costs(_dataset(0)))
+    out = tmp_path / "out"
+    run_pipeline(_cfg(weights_dir, root, out), stage="aggregate")
+    with pytest.raises(ValueError, match="add_col"):
+        run_pipeline(_cfg(weights_dir, root, out, add_col="costs"), stage="reduce")
+
+
 def _chunked(weights_dir, tmp_path, gcm_chunk: int, n_workers: int = 1):
     """A run over one store of ten gcms, chunked ``gcm_chunk`` along gcm."""
     gcms = tuple(f"g{i}" for i in range(10))
@@ -419,6 +511,35 @@ class TestConfig:
             r"data.subtract_col equals data.value_col. Subtracting a variable "
             r"from itself gives zero everywhere.",
             subtract_col="deaths",
+        )
+
+    def test_3_add_col_outside_zarr(self, weights_dir, tmp_path):
+        raw = _raw(weights_dir, tmp_path, tmp_path / "out", add_col="costs")
+        raw["tree"].pop("store")
+        raw["tree"]["filename"] = "damages.nc4"
+        raw["data"].pop("subtract_col")
+        raw["data"]["format"] = "netcdf"
+        with pytest.raises(ValueError) as error:
+            MonteCarloPipelineConfig.model_validate(raw)
+        assert (
+            "data.add_col names a variable of the same store, and is only "
+            "meaningful for data.format='zarr'. A file run adds a joined column "
+            "with a step." in str(error.value)
+        )
+
+    @pytest.mark.parametrize(
+        ("name", "key"),
+        [("deaths", "data.value_col"), ("histclim_deaths", "data.subtract_col")],
+    )
+    def test_3_add_col_equal_to_another_variable(
+        self, weights_dir, tmp_path, name, key
+    ):
+        with pytest.raises(ValueError) as error:
+            _cfg(weights_dir, tmp_path, tmp_path / "out", add_col=name)
+        assert (
+            f"data.add_col equals {key}. Adding a variable to itself doubles it, "
+            f"and adding the one that is taken off leaves the value as it was."
+            in str(error.value)
         )
 
     def test_4_a_name_in_braces_that_is_not_a_level(self, weights_dir, tmp_path):
@@ -656,6 +777,59 @@ class TestDryRun:
             "data.subtract_col names (variables: ['deaths'])." in _refusal(plan)
         )
 
+    def test_11_an_added_variable_that_is_absent(self, weights_dir, tmp_path):
+        _, plan = _one_store(weights_dir, tmp_path, _tiny(), add_col="costs")
+        assert (
+            "store damages_batch0.zarr has no variable 'costs', which data.add_col "
+            "names (variables: ['deaths', 'histclim_deaths'])." in _refusal(plan)
+        )
+
+    def test_15_an_added_variable_of_other_dimensions(self, weights_dir, tmp_path):
+        ds = _with_costs(_tiny())
+        ds["costs"] = ds["costs"].isel(model=0, drop=True)
+        _, plan = _one_store(weights_dir, tmp_path, ds, add_col="costs")
+        assert (
+            "data.add_col adds one variable to another of the same dimensions."
+            in _refusal(plan)
+        )
+
+    def test_16_an_added_variable_in_another_unit(self, weights_dir, tmp_path):
+        ds = _with_costs(_tiny())
+        ds["costs"].attrs["units"] = "2005 USD"
+        _, plan = _one_store(weights_dir, tmp_path, ds, add_col="costs")
+        assert (
+            "deaths is in '2019 USD' and costs in '2005 USD' in damages_batch0.zarr. "
+            "A sum needs one unit, and no setting can treat two units as the same. "
+            "Run it again once both variables state the same units." in _refusal(plan)
+        )
+
+    def test_18_an_added_variable_with_no_value(self, weights_dir, tmp_path):
+        """The value is NaN everywhere once a variable of no value is
+        added, and the refusal names both."""
+        ds = _with_costs(_tiny())
+        ds["costs"][:] = np.nan
+        root = tmp_path / "stores"
+        write_store(root / "damages_batch0.zarr", ds)
+        cfg = _cfg(
+            weights_dir,
+            root,
+            tmp_path / "out",
+            expect={
+                "batch": ["batch0"],
+                "rcp": ["rcp85"],
+                "gcm": ["g0"],
+                "iam": ["IIASA GDP"],
+            },
+            windows=[[2050, 2050]],
+            add_col="costs",
+        )
+        with pytest.raises(ValueError) as error:
+            run_pipeline(cfg)
+        assert (
+            "deaths with costs added in damages_batch0.zarr is NaN in all 1 cells"
+            in str(error.value)
+        )
+
     def test_12_region_not_a_dimension(self, weights_dir, tmp_path):
         _, plan = _one_store(weights_dir, tmp_path, _tiny().rename(region="place"))
         assert (
@@ -834,6 +1008,58 @@ class TestDryRun:
             "store's level batch is 'batch0'. The store and its place in the tree "
             "disagree." in _refusal(plan)
         )
+
+    def test_14_the_store_level_along_a_dimension_of_one_value(
+        self, weights_dir, tmp_path
+    ):
+        """A store of one batch may hold batch as a dimension of length
+        one. data.level_coords checks its one value against the level
+        that picked the store, and the dimension is then no refusal.
+        Without that key it is one, and a value that is not the level's
+        is refused for the value alone."""
+        level_coords = {"iam": "model", "batch": "batch"}
+        store = _tiny().expand_dims(batch=["batch0"])
+        _, plan = _one_store(weights_dir, tmp_path, store, level_coords=level_coords)
+        assert plan.refusals == () and plan.missing == []
+
+        _, plan = _one_store(weights_dir, tmp_path / "undeclared", store)
+        assert (
+            "deaths in damages_batch0.zarr has dimension 'batch' of length 1, "
+            "which no tree level selects." in _refusal(plan)
+        )
+
+        _, plan = _one_store(
+            weights_dir,
+            tmp_path / "other",
+            _tiny().expand_dims(batch=["batch3"]),
+            level_coords=level_coords,
+        )
+        assert (
+            "store damages_batch0.zarr: coordinate 'batch' holds 'batch3' and the "
+            "store's level batch is 'batch0'. The store and its place in the tree "
+            "disagree." in _refusal(plan)
+        )
+        assert "which no tree level selects" not in _refusal(plan)
+
+    def test_14_the_store_level_along_a_dimension_of_two_values(
+        self, weights_dir, tmp_path
+    ):
+        """A store holds one value of the level that picks it, so a
+        dimension of two is refused for its values and as a dimension."""
+        two = _tiny().expand_dims(batch=["batch0", "batch1"])
+        _, plan = _one_store(
+            weights_dir,
+            tmp_path,
+            two,
+            level_coords={"iam": "model", "batch": "batch"},
+        )
+        said = _refusal(plan)
+        assert (
+            "store damages_batch0.zarr: coordinate 'batch', which data.level_coords "
+            "says holds level 'batch', holds 2 values, and a store holds one value "
+            "of a level in tree.store." in said
+        )
+        assert "has dimension 'batch' of length 2, which no tree level selects" in said
 
     def test_15_two_sets_of_dimensions(self, weights_dir, tmp_path):
         ds = _tiny()
