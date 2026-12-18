@@ -91,9 +91,7 @@ def whole(tmp_path: Path) -> Path:
 
 
 def _recorded(table: Path) -> dict:
-    return json.loads((table / "weights.manifest.json").read_text())[
-        "partial_coverage"
-    ]
+    return json.loads((table / "weights.manifest.json").read_text())["partial_coverage"]
 
 
 def _run(table: Path, tmp_path: Path, name: str, accepted=None, **kwargs):
@@ -144,9 +142,7 @@ def test_a_run_is_refused_before_any_leaf_without_the_declaration(partly, tmp_pa
     assert said in str(error.value)
     assert not (tmp_path / "out").exists()
     # the declaration the refusal names is one the run takes
-    plan = _run(
-        partly, tmp_path, "out", {"count": 1, "smallest": 0.333}, dry_run=True
-    )
+    plan = _run(partly, tmp_path, "out", {"count": 1, "smallest": 0.333}, dry_run=True)
     assert plan.refusals == ()
 
 
@@ -163,8 +159,7 @@ def test_more_units_than_declared_are_refused(tmp_path):
     assert _recorded(table)["count"] == 2
     said = _refused(table, tmp_path, {"count": 1, "smallest": 0.1})
     assert (
-        "the weights table records 2 source units that its targets hold in part"
-        in said
+        "the weights table records 2 source units that its targets hold in part" in said
     )
     assert "weights.partial_coverage.count accepts 1." in said
 

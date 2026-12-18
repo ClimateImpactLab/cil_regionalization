@@ -3043,9 +3043,7 @@ def _config_identity(cfg: MonteCarloPipelineConfig) -> dict:
             {
                 # what a level selects along decides what is read
                 "store": {"path": cfg.tree.store, "coords": _store_coords(cfg)},
-                **_set(
-                    subtract_col=cfg.data.subtract_col, add_col=cfg.data.add_col
-                ),
+                **_set(subtract_col=cfg.data.subtract_col, add_col=cfg.data.add_col),
             }
             if cfg.tree.store is not None
             else {}
@@ -5118,9 +5116,7 @@ def _store_leaf(
     value = data_cfg.value_col
     # what the value's column holds, as a message names it
     held = (
-        value
-        if data_cfg.add_col is None
-        else f"{value} with {data_cfg.add_col} added"
+        value if data_cfg.add_col is None else f"{value} with {data_cfg.add_col} added"
     )
     # what is left of a store leaf's columns is its region
     regions = frame.drop(

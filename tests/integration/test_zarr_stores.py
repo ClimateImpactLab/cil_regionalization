@@ -246,7 +246,9 @@ def test_an_added_variable_is_in_the_value_before_the_difference(weights_dir, tm
     ds["costs"][0, 2, 0, 0, 3] = np.nan
     added = tmp_path / "added"
     write_store(added / "damages_batch0.zarr", ds)
-    got = run_pipeline(_cfg(weights_dir, added, tmp_path / "out_added", add_col="costs"))
+    got = run_pipeline(
+        _cfg(weights_dir, added, tmp_path / "out_added", add_col="costs")
+    )
 
     summed = tmp_path / "summed"
     write_store(
@@ -798,8 +800,7 @@ class TestDryRun:
         assert (
             "deaths is in '2019 USD' and costs in '2005 USD' in damages_batch0.zarr. "
             "A sum needs one unit, and no setting can treat two units as the same. "
-            "Run it again once both variables state the same units."
-            in _refusal(plan)
+            "Run it again once both variables state the same units." in _refusal(plan)
         )
 
     def test_18_an_added_variable_with_no_value(self, weights_dir, tmp_path):
