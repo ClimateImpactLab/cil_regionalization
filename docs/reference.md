@@ -1494,13 +1494,37 @@ refused before the tree is walked, by the dry run as well.
 
 Can be left out.
 
-Where the weights artifact lives and which weight to apply.
+The weights of a pipeline run, which applies them to each leaf.
+
+A table built against targets that do not hold every source unit
+whole records the units they hold in part, by the share of each
+unit's own area that lies in the targets. Such a unit's weights sum
+to one over that part, so its whole value goes to the targets it
+meets. A run is refused on a table that records any, unless
+``partial_coverage`` declares how many it accepts and how small a
+share, and the table holds no more and none smaller.
 
 | key | type | default |
 | --- | --- | --- |
 | `dir` | str, not empty | required |
 | `stem` | str | "weights" |
 | `weight` | str, not empty | required |
+
+### `[weights.partial_coverage]`
+
+Can be left out.
+
+The partial coverage a run accepts of its weights table.
+``count`` is the most source units the table may record as partly
+covered by its targets, and ``smallest`` the least share of its own
+area any of them may have in them. A table with more such units, or
+with one of a smaller share, is refused, so the declaration is of
+the table that was looked at and another is met again.
+
+| key | type | default |
+| --- | --- | --- |
+| `count` | int, at least 1 | required |
+| `smallest` | float, at least 0, at most 1 | required |
 
 ### `[tree]`
 

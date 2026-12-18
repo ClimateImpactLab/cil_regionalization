@@ -215,12 +215,38 @@ def _store_levels(store: str) -> list[str]:
     return [name for _, name, _, _ in string.Formatter().parse(store) if name]
 
 
+class PartialCoverage(_Strict):
+    """The partial coverage a run accepts of its weights table.
+    ``count`` is the most source units the table may record as partly
+    covered by its targets, and ``smallest`` the least share of its own
+    area any of them may have in them. A table with more such units, or
+    with one of a smaller share, is refused, so the declaration is of
+    the table that was looked at and another is met again."""
+
+    count: int = Field(ge=1)
+    smallest: float = Field(ge=0, le=1)
+
+
 class WeightsRef(_Strict):
     """Where the weights artifact lives and which weight to apply."""
 
     dir: str = Field(min_length=1)
     stem: str = "weights"
     weight: str = Field(min_length=1)
+
+
+class PipelineWeightsRef(WeightsRef):
+    """The weights of a pipeline run, which applies them to each leaf.
+
+    A table built against targets that do not hold every source unit
+    whole records the units they hold in part, by the share of each
+    unit's own area that lies in the targets. Such a unit's weights sum
+    to one over that part, so its whole value goes to the targets it
+    meets. A run is refused on a table that records any, unless
+    ``partial_coverage`` declares how many it accepts and how small a
+    share, and the table holds no more and none smaller."""
+
+    partial_coverage: Optional[PartialCoverage] = None
 
 
 class TreeConfig(_Strict):
@@ -1018,7 +1044,7 @@ class MonteCarloPipelineConfig(_Strict):
     aggregation. A config that needs an extra the environment lacks is
     refused before the tree is walked, by the dry run as well."""
 
-    weights: Optional[WeightsRef] = None
+    weights: Optional[PipelineWeightsRef] = None
     tree: TreeConfig
     data: DataConfig
     stats: StatsConfig
@@ -1580,6 +1606,15 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
     if cfg.tree.store is not None and stage != "reduce":
         found = _stores_checked(cfg, leaves, stage)
         missing = [leaf for leaf in leaves if leaf in found["missing"]]
+    refusals = list(found.get("refusals", ()))
+    if cfg.weights is not None and stage != "reduce":
+        # a table whose targets hold some source units in part is taken
+        # only as the config declares, and the plan says so before a leaf
+        # is read
+        try:
+            _partial_coverage_accepted(cfg, _recorded_partial_coverage(cfg))
+        except ValueError as error:
+            refusals.append(str(error))
     return PipelinePlan(
         leaves=leaves,
         missing=missing,
@@ -1594,7 +1629,7 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
         stage=stage,
         notes=found.get("notes", ()),
         missing_lines=found.get("missing_lines", ()),
-        refusals=found.get("refusals", ()),
+        refusals=tuple(refusals),
         stores=found.get("stores", ()),
     )
 
@@ -1754,6 +1789,10 @@ def _aggregation(
     identity = _aggregation_identity(cfg, artifact, artifact_sha256, join_tables)
     job = {
         "reduce": stage == "all" and not by_blocks,
+        # judged here once, before any leaf is read
+        "allow_partial_coverage": _partial_coverage_accepted(
+            cfg, artifact.partial_coverage if artifact is not None else None
+        ),
         "artifact_sha256": artifact_sha256,
         "join_sha256": [t.sha256 for t in join_tables],
         "joined": frozenset(j.name for j in cfg.join),
@@ -2265,6 +2304,17 @@ def _from_folder(path: Optional[Path], folder: Path) -> Optional[str]:
     return None if path is None else Path(path).relative_to(folder).as_posix()
 
 
+def _accepted(cfg: MonteCarloPipelineConfig) -> dict:
+    """What a manifest records of the partial coverage the config
+    accepts of its weights table, and nothing where it declares none.
+    What the table itself records is in the table's own manifest, which
+    the run's manifest names by its hash."""
+    declared = cfg.weights.partial_coverage if cfg.weights is not None else None
+    if declared is None:
+        return {}
+    return {"partial_coverage_accepted": declared.model_dump()}
+
+
 def _paths(cfg: MonteCarloPipelineConfig) -> dict:
     """Where the weights and the tree were, recorded and never compared,
     and the column the mass balance groups by, which gives each leaf's
@@ -2289,6 +2339,7 @@ def _made_by(cfg: MonteCarloPipelineConfig, identity: dict) -> dict:
         "aggregation": identity,
         "aggregation_digest": leaf_format.canonical_digest(identity),
         **_paths(cfg),
+        **_accepted(cfg),
     }
 
 
@@ -2822,6 +2873,68 @@ def _artifact_sha256(weights_dir: str, stem: str) -> dict[str, str]:
     }
 
 
+def _recorded_partial_coverage(cfg: MonteCarloPipelineConfig) -> Optional[dict]:
+    """The table's own record of the source units its targets hold in
+    part, read from its manifest. None where the manifest is not there,
+    which the run meets when it loads the table."""
+    path = Path(cfg.weights.dir) / f"{cfg.weights.stem}.manifest.json"
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text()).get("partial_coverage")
+
+
+def _partial_coverage_accepted(
+    cfg: MonteCarloPipelineConfig, record: Optional[dict]
+) -> bool:
+    """Whether the weights are applied to a table that records source
+    units its targets hold in part, which is so where ``record``, the
+    table's own, names some and ``weights.partial_coverage`` accepts as
+    many and as small a share. Raises where the table records some and
+    the config declares nothing, fewer, or a larger smallest share. A
+    table that records none is applied as it is, whatever the config
+    declares."""
+    count = (record or {}).get("count", 0)
+    if not count:
+        return False
+    units = record.get("units", [])
+    worst = min(units, key=lambda unit: unit["coverage_ratio"], default=None)
+    smallest = worst["coverage_ratio"] if worst is not None else None
+    named = (
+        ""
+        if worst is None
+        else ", the smallest "
+        + f"{smallest:.6g} of "
+        + json.dumps({k: v for k, v in worst.items() if k != "coverage_ratio"})
+    )
+    found = (
+        f"the weights table records {count} source units that its targets hold "
+        f"in part, below {record.get('threshold')} of their own area{named}"
+    )
+    declared = cfg.weights.partial_coverage
+    if declared is None:
+        floor = math.floor((smallest or 0.0) * 1000) / 1000
+        raise ValueError(
+            f"{found}. Their weights sum to one over the part the targets hold, "
+            f"so the whole value of such a unit goes to the targets it meets. "
+            f"Once it is known where those units lie, declare what the run "
+            f"accepts under [weights.partial_coverage], as count = {count} and "
+            f"smallest = {floor:g}."
+        )
+    if count > declared.count:
+        raise ValueError(
+            f"{found}, and weights.partial_coverage.count accepts "
+            f"{declared.count}. The table is not the one the declaration was "
+            f"made for."
+        )
+    if smallest is not None and smallest < declared.smallest:
+        raise ValueError(
+            f"{found}, and weights.partial_coverage.smallest accepts "
+            f"{declared.smallest:g}. The table is not the one the declaration "
+            f"was made for."
+        )
+    return True
+
+
 def _load_artifact(
     weights_dir: str, stem: str
 ) -> tuple[WeightsArtifact, dict[str, str]]:
@@ -3013,6 +3126,7 @@ def _leaves_start(
         **({"stores": [store.record for store in plan.stores]} if plan.stores else {}),
         # recorded, and never compared
         **_paths(cfg),
+        **_accepted(cfg),
         "leaves": [
             {
                 "leaf": list(leaf.values),
@@ -4804,6 +4918,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                     denominator_col=data_cfg.denominator_col,
                     policies=policies,
                     group_col=data_cfg.group_col,
+                    allow_partial_coverage=job["allow_partial_coverage"],
                 )
             id_fields = list(artifact.schema.id_fields)
             # a leaf says the targets it leaves out and those with no

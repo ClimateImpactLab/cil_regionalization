@@ -4,6 +4,7 @@
 
 - A store may hold the level that picks it as a dimension of one value, as a store of one batch holds a dimension `batch` of length one. `data.level_coords` names its coordinate, whose one value has to be the level's, and a leaf takes the dimension at its one position. Such a store was refused whatever its config declared.
 - `data.add_col` names a variable of the same store that is added to the value, cell for cell, before a step at "file" and before `data.subtract_col` is taken off, as a store's costs are added to its deaths. It has to have the value's dimensions and unit, a cell either has no value in has none, and the leaves' identity and the store's record name it.
+- A pipeline config declares the partial coverage it accepts of its weights table under `[weights.partial_coverage]`, as the most source units the table may record as held in part by its targets, `count`, and the least share of its own area any of them may have in them, `smallest`. A run on a table that records such units is refused before any leaf is read unless the config declares them, and where the table holds more or a smaller share than declared. Before this no config could take such a table, since only `apply_weights` had the argument. The manifests record what was accepted under `partial_coverage_accepted`.
 
 ## v0.7.0
 
