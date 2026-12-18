@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A store may hold the level that picks it as a dimension of one value, as a store of one batch holds a dimension `batch` of length one. `data.level_coords` names its coordinate, whose one value has to be the level's, and a leaf takes the dimension at its one position. Such a store was refused whatever its config declared.
+
 ## v0.7.0
 
 - A weights config leaves source units out by name with `drop` under `[source]`. The table is the one a source without them gives, and the manifest names each under `dropped_source_units` with the weights it would have had, every region whose other weights moved with how far, and every region left with no unit. Under "per_source" no other weight moves, and under "per_destination" those of the regions the unit lay in do. A config that sets no `drop` gives the table and the config hash it gave.

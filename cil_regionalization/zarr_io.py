@@ -80,7 +80,9 @@ class Store:
     that says why declared leaves are not in the store with the leaves,
     by their place in the selections given. ``positions`` holds each
     leaf's index along each dimension it selects, and ``chunks`` the
-    chunk length of the value along each dimension."""
+    chunk length of the value along each dimension. ``held`` are the
+    dimensions of one value that the coordinate of a level that picks
+    the store lies along, which a leaf takes at their one position."""
 
     name: str
     path: Path
@@ -89,6 +91,7 @@ class Store:
     record: Optional[dict]
     positions: tuple[Optional[dict], ...]
     chunks: dict
+    held: tuple[str, ...] = ()
 
 
 def inspect_store(
@@ -137,7 +140,9 @@ def inspect_store(
         "outside_hierarchy": sorted(outside),
     }
     with ds:
-        refusals, absent, positions = _checked(ds, name, picked, selections, declared)
+        refusals, absent, positions, held = _checked(
+            ds, name, picked, selections, declared
+        )
         for variable in _read(declared):
             if variable in ds.data_vars:
                 units = ds[variable].attrs.get("units")
@@ -156,6 +161,7 @@ def inspect_store(
         record,
         tuple(positions),
         record["chunks"].get(declared.value_col, {}),
+        tuple(held),
     )
 
 
@@ -272,8 +278,9 @@ def _leaves(n: int) -> str:
 
 
 def _checked(ds, name, picked, selections, declared: Declared):
-    """The refusals of store ``name``, the declared leaves it lacks, and
-    each leaf's index along each dimension it selects."""
+    """The refusals of store ``name``, the declared leaves it lacks,
+    each leaf's index along each dimension it selects, and the
+    dimensions of one value that hold the store's own level."""
     refusals: list[str] = []
     absent: list[tuple[str, tuple[int, ...]]] = []
     positions: list[Optional[dict]] = [{} for _ in selections]
@@ -399,8 +406,16 @@ def _checked(ds, name, picked, selections, declared: Declared):
         for i in lacking:
             positions[i] = None
 
+    held: list[str] = []
     for level, coord in declared.checked:
         refusals += _store_level(ds, name, level, coord, picked[level])
+        # The store's one value of its level may lie along a dimension of
+        # that one value, as a store of one batch holds a dimension batch
+        # of length one. A leaf takes it at its one position. Whether the
+        # value is the level's is the refusal above, and not the
+        # dimension's.
+        if coord in ds.coords and ds[coord].ndim == 1 and ds[coord].size == 1:
+            held.append(ds[coord].dims[0])
     axes = dict(declared.axis_values)
     for axis, held in axes.items():
         refusals += _axis(ds, name, axis, held)
@@ -418,7 +433,13 @@ def _checked(ds, name, picked, selections, declared: Declared):
                 f"declared in data.axis_values."
             )
 
-    known = {region, time, *selected.values(), *(a for a in axes if a in ds.dims)}
+    known = {
+        region,
+        time,
+        *selected.values(),
+        *(a for a in axes if a in ds.dims),
+        *held,
+    }
     for variable in present:
         for dim in ds[variable].dims:
             if dim in known:
@@ -469,7 +490,7 @@ def _checked(ds, name, picked, selections, declared: Declared):
                 f"holding several values. No key declares such a coordinate, so "
                 f"a store that holds one is refused."
             )
-    return refusals, absent, positions
+    return refusals, absent, positions, held
 
 
 def _store_level(ds, name, level, coord, value) -> list[str]:
@@ -524,8 +545,10 @@ def _axis(ds, name, axis, declared) -> list[str]:
 class GroupRead:
     """What a task reads of one store for several leaves. ``positions``
     holds each leaf's index along each dimension it selects.
-    ``squeezed`` are the axes of one value that are dimensions, and
-    ``dropped`` the coordinates a leaf leaves out."""
+    ``squeezed`` are the dimensions of one value a leaf takes at their
+    one position, the axes that are dimensions and those that hold the
+    store's own level, and ``dropped`` the coordinates a leaf leaves
+    out."""
 
     path: str
     name: str

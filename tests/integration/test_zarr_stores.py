@@ -190,6 +190,48 @@ def test_a_store_leaf_is_the_netcdf_leaf_of_its_selection(weights_dir, tmp_path)
         pd.testing.assert_frame_equal(by_store[leaf], frame, check_exact=True)
 
 
+def test_a_store_level_held_as_a_dimension_changes_no_leaf(weights_dir, tmp_path):
+    """A store of one batch that holds batch as a dimension of length
+    one, among its other dimensions, with its own value "0" where its
+    file is named batch0, gives the leaves and the statistics of the
+    same store without that dimension. The level is then "0", written
+    in the file's name around the braces."""
+    plain = tmp_path / "plain"
+    write_store(plain / "damages_batch0.zarr", _dataset(0))
+    want = run_pipeline(_cfg(weights_dir, plain, tmp_path / "out_plain"))
+
+    held = tmp_path / "held"
+    ds = _dataset(0).expand_dims(batch=["0"]).transpose("rcp", "batch", ...)
+    assert ds["deaths"].dims[1] == "batch" and ds.sizes["batch"] == 1
+    write_store(held / "damages_batch0.zarr", ds)
+    raw = _raw(
+        weights_dir,
+        held,
+        tmp_path / "out_held",
+        expect={
+            "batch": ["0"],
+            "rcp": ["rcp45", "rcp85"],
+            "gcm": ["g0", "g1", "g2"],
+            "iam": MODELS,
+        },
+        level_coords={"iam": "model", "batch": "batch"},
+    )
+    raw["tree"]["store"] = "damages_batch{batch}.zarr"
+    got = run_pipeline(MonteCarloPipelineConfig.model_validate(raw))
+
+    pd.testing.assert_frame_equal(got.stats, want.stats, check_exact=True)
+    by_plain = _leaf_frames(tmp_path / "out_plain", "deaths")
+    by_held = _leaf_frames(tmp_path / "out_held", "deaths")
+    assert len(by_plain) == 12
+    assert [leaf[1:] for leaf in by_held] == [leaf[1:] for leaf in by_plain]
+    assert {leaf[0] for leaf in by_held} == {"0"}
+    for leaf, frame in by_plain.items():
+        assert "batch" not in by_held[("0", *leaf[1:])].columns
+        pd.testing.assert_frame_equal(
+            by_held[("0", *leaf[1:])], frame, check_exact=True
+        )
+
+
 def _chunked(weights_dir, tmp_path, gcm_chunk: int, n_workers: int = 1):
     """A run over one store of ten gcms, chunked ``gcm_chunk`` along gcm."""
     gcms = tuple(f"g{i}" for i in range(10))
@@ -834,6 +876,58 @@ class TestDryRun:
             "store's level batch is 'batch0'. The store and its place in the tree "
             "disagree." in _refusal(plan)
         )
+
+    def test_14_the_store_level_along_a_dimension_of_one_value(
+        self, weights_dir, tmp_path
+    ):
+        """A store of one batch may hold batch as a dimension of length
+        one. data.level_coords checks its one value against the level
+        that picked the store, and the dimension is then no refusal.
+        Without that key it is one, and a value that is not the level's
+        is refused for the value alone."""
+        level_coords = {"iam": "model", "batch": "batch"}
+        store = _tiny().expand_dims(batch=["batch0"])
+        _, plan = _one_store(weights_dir, tmp_path, store, level_coords=level_coords)
+        assert plan.refusals == () and plan.missing == []
+
+        _, plan = _one_store(weights_dir, tmp_path / "undeclared", store)
+        assert (
+            "deaths in damages_batch0.zarr has dimension 'batch' of length 1, "
+            "which no tree level selects." in _refusal(plan)
+        )
+
+        _, plan = _one_store(
+            weights_dir,
+            tmp_path / "other",
+            _tiny().expand_dims(batch=["batch3"]),
+            level_coords=level_coords,
+        )
+        assert (
+            "store damages_batch0.zarr: coordinate 'batch' holds 'batch3' and the "
+            "store's level batch is 'batch0'. The store and its place in the tree "
+            "disagree." in _refusal(plan)
+        )
+        assert "which no tree level selects" not in _refusal(plan)
+
+    def test_14_the_store_level_along_a_dimension_of_two_values(
+        self, weights_dir, tmp_path
+    ):
+        """A store holds one value of the level that picks it, so a
+        dimension of two is refused for its values and as a dimension."""
+        two = _tiny().expand_dims(batch=["batch0", "batch1"])
+        _, plan = _one_store(
+            weights_dir,
+            tmp_path,
+            two,
+            level_coords={"iam": "model", "batch": "batch"},
+        )
+        said = _refusal(plan)
+        assert (
+            "store damages_batch0.zarr: coordinate 'batch', which data.level_coords "
+            "says holds level 'batch', holds 2 values, and a store holds one value "
+            "of a level in tree.store." in said
+        )
+        assert "has dimension 'batch' of length 2, which no tree level selects" in said
 
     def test_15_two_sets_of_dimensions(self, weights_dir, tmp_path):
         ds = _tiny()

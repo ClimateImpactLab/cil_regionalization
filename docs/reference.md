@@ -1589,8 +1589,10 @@ of the same store, of the same dimensions and units, whose values
 are taken off the value's, cell for cell. ``level_coords`` names the
 coordinate a level selects along, where its name is not the level's.
 A coordinate of one value with no dimension holds the store's one
-value of its level, and so does the coordinate named for a level
-that picks the store. ``axis_values`` and
+value of its level. So does the coordinate named for a level that
+picks the store, which may also lie along a dimension of that one
+value, as a store of one batch holds a dimension batch of length
+one. ``axis_values`` and
 ``dropped_labels`` keep their meaning. A dimension or a coordinate
 that none of these declares is refused, whether or not
 ``axis_values`` is set. The dry run reads each store's own metadata
