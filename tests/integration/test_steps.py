@@ -517,6 +517,45 @@ class TestTheTwoStages:
         _stats(raw, stage="reduce")
         assert _manifest(tmp_path / "out", "again")["steps"][0]["op"] == "exp"
 
+    def test_the_reduce_takes_the_leaves_of_a_recentred_aggregation(
+        self, weights_dir, tmp_path
+    ):
+        """It went red with the window compared as a list in the leaves'
+        record and as a tuple in the config."""
+        raw = _raw(
+            weights_dir,
+            _tree(tmp_path / "tree", _scaled),
+            tmp_path / "out",
+            [],
+            steps=[{"op": "recentre", "window": [2050, 2051], "at": "source"}],
+        )
+        raw["output"]["write_leaves"] = True
+        _stats(raw, stage="aggregate")
+        raw["output"].update(stem="again", leaves_stem="statistics")
+        raw["reduce"] = {"pandas": {"memory_gb": 1.0, "n_workers": None}}
+        _stats(raw, stage="reduce")
+        assert _manifest(tmp_path / "out", "again")["steps"][0]["window"] == [
+            2050,
+            2051,
+        ]
+
+    def test_the_reduce_refuses_leaves_of_another_window(self, weights_dir, tmp_path):
+        """The window is still part of what the leaves were made with."""
+        raw = _raw(
+            weights_dir,
+            _tree(tmp_path / "tree", _scaled),
+            tmp_path / "out",
+            [],
+            steps=[{"op": "recentre", "window": [2050, 2051], "at": "source"}],
+        )
+        raw["output"]["write_leaves"] = True
+        _stats(raw, stage="aggregate")
+        raw["output"].update(stem="again", leaves_stem="statistics")
+        raw["reduce"] = {"pandas": {"memory_gb": 1.0, "n_workers": None}}
+        raw["step"] = [{"op": "recentre", "window": [2050, 2050], "at": "source"}]
+        with pytest.raises(ValueError, match=r"aggregated with steps = \["):
+            _stats(raw, stage="reduce")
+
     def test_the_reduce_refuses_leaves_of_other_steps(self, weights_dir, tmp_path):
         """It went red with the steps left out of the identity."""
         raw = self._aggregated(weights_dir, tmp_path)

@@ -3442,15 +3442,24 @@ def _load_leaves_document(path: Path) -> tuple[dict, str]:
     return document, hashlib.sha256(raw).hexdigest()
 
 
+def _as_recorded(value):
+    """``value`` as a manifest holds it, written as JSON and read back,
+    so a tuple is a list there as it is in the record it is compared
+    with."""
+    return json.loads(json.dumps(value))
+
+
 def _check_identity(cfg: MonteCarloPipelineConfig, document: dict) -> list[str]:
     """Raise if the config would aggregate other leaves than those the
-    manifest describes, naming the field. A path that differs is not a
-    reason to refuse. It comes back as a note, and so does a weights
-    artifact that is no longer where the config says."""
+    manifest describes, naming the field. The config's side is taken in
+    the form the manifest holds, so a step's window, a tuple in the
+    config and a list in the manifest, compares as one. A path that
+    differs is not a reason to refuse. It comes back as a note, and so
+    does a weights artifact that is no longer where the config says."""
     recorded = document["aggregation"]
     ours = _config_identity(cfg)
     for key in list(ours) + [k for k in _OPTIONAL_IDENTITY if k not in ours]:
-        if recorded.get(key) != ours.get(key):
+        if recorded.get(key) != _as_recorded(ours.get(key)):
             raise ValueError(
                 f"the leaves were aggregated with {key} = {recorded.get(key)!r} "
                 f"and the config has {ours.get(key)!r}. Stage 'reduce' pools "
