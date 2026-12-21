@@ -169,11 +169,16 @@ from cil_regionalization.statistics_input import (
 from cil_regionalization.stats import (
     _quantile_label,
     _warn_if_unweighted_models,
+    PARTIAL_NAMED,
     _window_label,
     check_quantile_method,
     check_summation,
+    over_whole_windows,
+    partial_record,
+    partial_windows,
     pooled_statistics,
     window_means,
+    window_years,
 )
 from cil_regionalization.steps import (
     ALLOWED,
@@ -1335,6 +1340,25 @@ def _check_pass(cfg: "MonteCarloPipelineConfig") -> None:
                     f"{where} reads {step.by!r}, joined at {joins_at[step.by]}. A "
                     f"step reads a join made at its own point."
                 )
+        if step.skip_zero is not None:
+            if step.skip_zero not in joins_at:
+                raise ValueError(
+                    f"{where} skips where {step.skip_zero!r} is zero, which is "
+                    f"not a join. skip_zero names a column a [[join]] adds."
+                )
+            if joins_at[step.skip_zero] != step.at:
+                raise ValueError(
+                    f"{where} skips where {step.skip_zero!r} is zero, joined at "
+                    f"{joins_at[step.skip_zero]}. A step reads a join made at "
+                    f"its own point."
+                )
+            if cfg.data.kind != "ratio" or step.skip_zero != cfg.data.denominator_col:
+                raise ValueError(
+                    f"{where} skips where {step.skip_zero!r} is zero, which is "
+                    f"not the denominator of a ratio. A group is spared only "
+                    f"where it weighs nothing, and a region weighs nothing in "
+                    f"its unit's ratio where data.denominator_col is zero."
+                )
         # dividing by a constant scales every cell alike, so the weights
         # sum what they would have summed
         if step.op == "divide" and step.by is not None and cfg.weights is not None:
@@ -2172,6 +2196,7 @@ def run_pipeline(
     # that two runs of one config list them alike
     place = {leaf.values: i for i, leaf in enumerate(plan.leaves)}
     in_plan = sorted(outcomes, key=lambda o: place[tuple(o["leaf"])])
+    partial = partial_record(o.pop("partial_windows") for o in in_plan)
     if plan.leaves_manifest_path is not None:
         # the leaves manifest holds each leaf's record, and this run
         # keeps what it alone knows of each
@@ -2213,6 +2238,7 @@ def run_pipeline(
         **_made_by(cfg, identity),
         "statistics_identity": made,
         "statistics_digest": leaf_format.canonical_digest(made),
+        "partial_windows": partial,
         "leaves_manifest": _from_folder(plan.leaves_manifest_path, out_root),
         "artifact_sha256": artifact_sha256,
         "weight": cfg.weights.weight if cfg.weights is not None else None,
@@ -2752,23 +2778,63 @@ def _steps_record(cfg: MonteCarloPipelineConfig) -> list[dict]:
 
 def _with_bounded(records: list[dict], reports: list[dict]) -> list[dict]:
     """``records`` with, for each "min" step, the cells whose value its
-    bound took, over the leaves, and how many leaves had such cells."""
+    bound took, over the leaves, and how many leaves had such cells, and
+    for each recentre with ``skip_zero`` the groups it spared that lacked
+    a year of the window, over the leaves, and how many leaves had such
+    groups."""
     out = []
     for record in records:
-        if record["op"] != "min":
+        if record["op"] == "min":
+            counts = [
+                r.get("bounded", {}).get(str(record["place"]), 0) for r in reports
+            ]
+            out.append(
+                {
+                    **record,
+                    "bounded": {
+                        "cells": int(sum(counts)),
+                        "leaves": sum(1 for c in counts if c),
+                    },
+                }
+            )
+        elif record.get("skip_zero") is not None:
+            counts = [
+                r.get("skipped", {}).get(str(record["place"]), 0) for r in reports
+            ]
+            out.append(
+                {
+                    **record,
+                    "skipped": {
+                        "groups": int(sum(counts)),
+                        "leaves": sum(1 for c in counts if c),
+                    },
+                }
+            )
+        else:
             out.append(record)
-            continue
-        counts = [r.get("bounded", {}).get(str(record["place"]), 0) for r in reports]
-        out.append(
-            {
-                **record,
-                "bounded": {
-                    "cells": int(sum(counts)),
-                    "leaves": sum(1 for c in counts if c),
-                },
-            }
-        )
     return out
+
+
+def _partial_named(leaf, partial: dict) -> tuple[int, list]:
+    """How many groups of a leaf's rows cover one of the windows in part,
+    and the first of them, each with its leaf, its window, where it is
+    and the years it has a value in. They have no value in that
+    window."""
+    count, named = 0, []
+    for (lo, hi), found in partial.items():
+        count += len(found.groups)
+        for row in found.groups.head(PARTIAL_NAMED - len(named)).to_dict("records"):
+            years = int(row.pop("years"))
+            named.append(
+                {
+                    "leaf": "/".join(leaf.values),
+                    "window": _window_label(lo, hi),
+                    "at": {k: _plain(v) for k, v in row.items()},
+                    "years": years,
+                    "of": window_years(lo, hi),
+                }
+            )
+    return count, named
 
 
 def _step_notes(cfg: MonteCarloPipelineConfig) -> list[str]:
@@ -2781,6 +2847,8 @@ def _step_notes(cfg: MonteCarloPipelineConfig) -> list[str]:
             operand = f" {step.constant:g}"
         elif step.window is not None:
             operand = f" over {step.window[0]}-{step.window[1]}"
+            if step.skip_zero is not None:
+                operand += f", a group with {step.skip_zero} zero in every row spared"
         else:
             operand = ""
         lines.append(f"step {i} at {step.at}: {step.op}{operand}")
@@ -3222,6 +3290,7 @@ def _complete_leaves(
                     else {}
                 ),
                 **({"bounded": outcome["bounded"]} if "bounded" in outcome else {}),
+                **({"skipped": outcome["skipped"]} if "skipped" in outcome else {}),
                 **(
                     {"task_leaves": outcome["task_leaves"]}
                     if "task_leaves" in outcome
@@ -3661,7 +3730,9 @@ def _reduce_request(
         summation=cfg.stats.summation,
         time_reduction=cfg.stats.time_reduction,
         include_n_bin_members=warming is not None,
-        whole_spans=warming is not None,
+        # a window mean is never over fewer years than its window, and a
+        # warming level's span is a window
+        whole_spans=(warming is not None or cfg.stats.time_reduction == "window_mean"),
         n_workers=cfg.run.n_workers,
     )
     return request, reasons
@@ -4238,6 +4309,7 @@ def _run_reduce(
         )
     _log_memory("reduce start")
     stats, report = backend.run(request)
+    partial = report.pop("partial_windows", None)
     stats = stats[request.columns]
     if warming is not None:
         stats = with_warming_level(stats, cfg)
@@ -4301,6 +4373,7 @@ def _run_reduce(
         "n_members_forced": forced,
         "notes": notes,
         "reduce": report,
+        **({"partial_windows": partial} if partial is not None else {}),
         "artifact_sha256": document["aggregation"]["artifact"]["sha256"],
         "weight": cfg.weights.weight,
         "spatial_aggregation": "weighted",
@@ -4900,6 +4973,11 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
         cells_bounded = {
             str(i): bounded.get(i, 0) for i, st in job["steps"] if st.op == "min"
         } or None
+        groups_skipped = {
+            str(i): bounded.get(i, 0)
+            for i, st in job["steps"]
+            if st.op == "recentre" and st.skip_zero is not None
+        } or None
 
         leaf_frame = None
         if artifact is None:
@@ -5008,6 +5086,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                 "said": said,
                 **({"join_missing": join_missing} if join_missing is not None else {}),
                 **({"bounded": cells_bounded} if cells_bounded is not None else {}),
+                **({"skipped": groups_skipped} if groups_skipped is not None else {}),
                 **({"units": compared} if compared is not None else {}),
                 "mass_balance_rel_error": rel_error,
                 "output": str(leaf.output_path),
@@ -5030,10 +5109,20 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
         labels_first = all(
             c in (stats_cfg.time_col, data_cfg.value_col) for c in out_frame.columns
         )
-        reduced = window_means(
-            _labelled(out_frame, labels) if labels_first else out_frame,
+        windowed = _labelled(out_frame, labels) if labels_first else out_frame
+        # a group that covers a window in part has no value in it
+        partial = partial_windows(
+            windowed,
             time_col=stats_cfg.time_col,
+            value_col=data_cfg.value_col,
             windows=stats_cfg.windows,
+        )
+        reduced = over_whole_windows(
+            window_means,
+            windowed,
+            partial,
+            stats_cfg.windows,
+            time_col=stats_cfg.time_col,
             value_col=data_cfg.value_col,
             summation=stats_cfg.summation,
         )
@@ -5066,11 +5155,13 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
             "rows_out": int(len(out_frame)),
             "rows_zero_denominator": int(len(leaf_frame) - len(out_frame)),
             "rows_reduced": int(len(reduced)),
+            "partial_windows": _partial_named(leaf, partial),
             "coverage": coverage,
             "target_coverage": targets,
             "said": said,
             **({"join_missing": join_missing} if join_missing is not None else {}),
             **({"bounded": cells_bounded} if cells_bounded is not None else {}),
+            **({"skipped": groups_skipped} if groups_skipped is not None else {}),
             **({"units": compared} if compared is not None else {}),
             "mass_balance_rel_error": rel_error,
             "output": str(leaf.output_path) if leaf.output_path else None,

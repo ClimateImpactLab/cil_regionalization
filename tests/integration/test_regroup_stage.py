@@ -1097,10 +1097,12 @@ class TestWarmingLevels:
             _regroup(_regroup_cfg(states, root / "out", stats=_at_levels(gmst)))
         assert not (root / "out").exists()
 
-    def test_a_country_without_a_year_of_a_period_is_refused(self, setup):
+    def test_a_country_without_a_year_of_a_period_is_left_out_there(self, setup):
         """u6, all of B3, has no denominator in 2051 in leaf k0/z0, so B
         has a value for one of the two years of 2050-2051 there, and a
-        mean over fewer years than the period is another quantity."""
+        mean over fewer years than the period is another quantity. The
+        member is left out at B in that period and the manifest names it.
+        0.8.1 refused the table."""
         root = setup["root"]
         tree = _tree(
             root,
@@ -1111,13 +1113,37 @@ class TestWarmingLevels:
             ),
         )
         states, _ = _aggregate(setup, "ratio", tree=tree)
-        with pytest.raises(
-            ValueError,
-            match=r"leaf k0/z0 has a value for 1 of the 2 years 2050 to 2051 at "
-            r"\{'iso': 'B'",
-        ):
-            _regroup(_regroup_cfg(states, root / "out", stats=_at_levels(_gmst(root))))
-        assert not (root / "out").exists()
+        got = _regroup(
+            _regroup_cfg(states, root / "out", stats=_at_levels(_gmst(root)))
+        ).stats
+        (manifest,) = (root / "out").glob("*.manifest.json")
+        record = json.loads(manifest.read_text())["partial_windows"]
+        assert record["left_out"] == 1
+        ((named,),) = [record["first"]]
+        assert named["leaf"] == "k0/z0"
+        assert named["window"].startswith("2050-2051 at ")
+        assert named["at"] == {"iso": "B"}
+        assert (named["years"], named["of"]) == (1, 2)
+        apart = {**setup, "root": root / "whole"}
+        whole_tree = _tree(
+            apart["root"], gdp=lambda combo, unit, year: 3 + int(unit[1])
+        )
+        whole = _regroup(
+            _regroup_cfg(
+                _aggregate(apart, "ratio", tree=whole_tree)[0],
+                root / "whole" / "out",
+                stats=_at_levels(_gmst(root)),
+            )
+        ).stats
+        keys = ["iso", "warming_level", "window", "statistic"]
+        both = whole.merge(got, on=keys, suffixes=("_whole", "_got"))
+        moved = both["n_members_whole"] != both["n_members_got"]
+        assert moved.any()
+        assert set(both.loc[moved, "iso"]) == {"B"}
+        assert set(both.loc[moved, "window"]) == {"2050-2051"}
+        assert (
+            both.loc[moved, "n_members_whole"] - both.loc[moved, "n_members_got"] == 1
+        ).all()
 
     def test_the_dry_run_plans_it_and_writes_nothing(self, setup):
         root = setup["root"]
@@ -1187,3 +1213,44 @@ def test_a_temperature_table_under_no_declared_root_is_refused(tmp_path):
         match=r"stats.warming_levels.gmst is /data/gmst.csv, which is under no root",
     ):
         RegroupPipelineConfig.model_validate(raw)
+
+
+class TestPartialWindows:
+    def test_a_country_that_covers_a_window_in_part_is_left_out_there(self, setup):
+        """u6, all of B3, has no row in 2051 in leaf k0/z0, so B has a
+        value for one of the two years of 2050-2051 there. The member is
+        left out at B in that window, where 0.8.1 took 2050 as its mean,
+        and the manifest names it."""
+        root = setup["root"]
+        tree = _tree(root, drop={(("k0", "z0"), "u6", 2051)})
+        states, _ = _aggregate(setup, "ratio", tree=tree)
+        got = _regroup(_regroup_cfg(states, root / "out")).stats
+        (manifest,) = (root / "out").glob("*.manifest.json")
+        assert json.loads(manifest.read_text())["partial_windows"] == {
+            "left_out": 1,
+            "first": [
+                {
+                    "leaf": "k0/z0",
+                    "window": "2050-2051",
+                    "at": {"iso": "B"},
+                    "years": 1,
+                    "of": 2,
+                }
+            ],
+        }
+        apart = {**setup, "root": root / "whole"}
+        whole = _regroup(
+            _regroup_cfg(
+                _aggregate(apart, "ratio", tree=_tree(apart["root"]))[0],
+                root / "whole" / "out",
+            )
+        ).stats
+        keys = ["iso", "window", "statistic"]
+        both = whole.merge(got, on=keys, suffixes=("_whole", "_got"))
+        moved = both["n_members_whole"] != both["n_members_got"]
+        assert set(map(tuple, both.loc[moved, ["iso", "window"]].values)) == {
+            ("B", "2050-2051")
+        }
+        assert (
+            both.loc[moved, "n_members_whole"] - both.loc[moved, "n_members_got"] == 1
+        ).all()

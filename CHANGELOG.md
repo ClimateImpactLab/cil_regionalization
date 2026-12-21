@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A recentre can take `skip_zero`, which spares a region whose ratio denominator is zero in every row from being refused for a missing year of the window.
+- A window mean is never taken over fewer years than its window. A member covering a window only in part at a unit is left out of that unit's statistics there, and `n_members` counts the members taken.
+
 ## v0.8.1
 
 - A reduce takes the leaves of an aggregation whose steps hold a window, as a recentre's does. It refused them as leaves of other steps: it compared the leaves' record of the steps, where the window was written as JSON and read back as a list, with the config's, where the window is a tuple. The config's side is now taken in the form the manifest holds. No statistic, record or digest changes: the manifests wrote the identity as JSON already, and `canonical_digest` writes a tuple and a list alike.

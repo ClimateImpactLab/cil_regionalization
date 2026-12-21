@@ -217,9 +217,10 @@ class TestTheArithmetic:
     def test_a_nan_in_one_input_is_nan_and_not_the_other_value(
         self, weights_dir, tmp_path
     ):
-        """u2 is NaN in 2050 in one leaf of a, so T2 is NaN there and its
-        window mean takes 2051 alone, as in the run of the summed values.
-        T1 keeps u1 in a, so only T2 is compared."""
+        """u2 is NaN in 2050 in one leaf of a, so T2 is NaN there, and
+        that member covers T2's first window in part and is left out of
+        it, as in the run of the summed values. T1 keeps u1 in a, so only
+        T2 is compared."""
 
         def hole(combo, frame):
             if combo == ("k0", "z1"):
@@ -232,6 +233,18 @@ class TestTheArithmetic:
         got = _combine(_combine_raw(tmp_path, [("a", a), ("b", b)])).stats
         want = _plain(tmp_path, "c", weights_dir, scale=4.0, offset=5.0, edit=hole)
         _same(got[got["target_id"] == "T2"], want[want["target_id"] == "T2"])
+        assert _manifest(tmp_path)["partial_windows"] == {
+            "left_out": 1,
+            "first": [
+                {
+                    "leaf": "k0/z1",
+                    "window": "2050-2051",
+                    "at": {"target_id": "T2"},
+                    "years": 1,
+                    "of": 2,
+                }
+            ],
+        }
 
 
 class TestTheBlocks:

@@ -38,6 +38,23 @@ A [`[[join]]`](../reference.md#join) adds a column from a table. A
 [`[[step]]`](../reference.md#step) changes each value. Joins and steps
 listed out of this order are refused before any leaf is read.
 
+A recentre subtracts each region's mean over its window, so every
+region of a leaf has to hold the window whole, and a leaf where one
+does not is refused. A recentre's `skip_zero` names the ratio's
+denominator. A region whose denominator is zero in every row of the
+leaf weighs nothing in its unit's ratio, and under `skip_zero` it takes
+the value zero in every row of the leaf, which adds nothing to either
+sum in any year, and is not refused for a year of the window it lacks.
+A unit that no other region weighs has a denominator that sums to zero
+in every year, and is left out of the table and named under
+`target_coverage`, as every such unit is, whatever years its regions
+have a value in. A region whose denominator is not zero in every row is
+recentred as before, and refused as before where it lacks a year of
+the window. `skip_zero` is refused on another op, and where it names a
+column that is not a join made at the step's own point or is not the
+denominator of a ratio. A step that sets no `skip_zero` has the
+identity it had, so leaves aggregated before are reduced as they were.
+
 ## Roots
 
 A config says once where the machine keeps the files a run reads, in a
@@ -91,6 +108,16 @@ every other file it names in the same way. A statistics file that does
 not hash to its record is not the file the manifest describes. That
 happens when a run stops between writing the two, or when a refused
 run's manifest sits beside an earlier run's statistics.
+
+A recentre with `skip_zero` is recorded in the leaves manifest under
+its step, with `skipped`: how many regions it spared that lacked a
+year of the window, over the leaves, and in how many leaves. Each
+leaf's record gives its own count. A statistics manifest that took window means says under
+`partial_windows` how many groups of the leaves covered a window only
+in part and were left out, `left_out`, and names the first ten under
+`first`, each with its leaf, window, place, the years it has a value in
+and the years of the window. A table whose leaves cover every window
+says `left_out` 0.
 
 Two hashes say what made the numbers. `aggregation_digest` covers
 everything that decides the leaves, such as the weights, the data, how

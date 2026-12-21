@@ -583,3 +583,331 @@ def test_the_dry_run_lists_the_steps_in_order(weights_dir, tmp_path):
     assert "step 1 at source: exp" in lines
     assert "step 2 at source: min by cap" in lines
     assert "step 3 at source: multiply 2" in lines
+
+
+class TestSkipZero:
+    """A recentre's ``skip_zero`` names the ratio's denominator. A region
+    whose denominator is zero in every row of a leaf weighs nothing in
+    its unit's ratio, so it takes the value zero, which adds nothing to
+    either sum, and is not refused for lacking a year of the window.
+    Here u2 has no area and, in every leaf, no value in 2050. T2 is
+    half of u2 and nothing else, so its denominator sums to zero."""
+
+    AREA = {"u1": 2.0, "u2": 0.0}
+    RECENTRE = {"op": "recentre", "window": [2050, 2051], "at": "source"}
+    SPARED = {**RECENTRE, "skip_zero": "area"}
+    MULTIPLY = {"op": "multiply", "by": "area", "at": "source"}
+
+    @staticmethod
+    def _gap(leaf: pd.DataFrame) -> pd.Series:
+        """u2 without a value in 2050."""
+        return _scaled(leaf).where(
+            ~((leaf["unit_id"] == "u2") & (leaf["year"] == 2050))
+        )
+
+    def _ratio(self, weights_dir, tmp_path, tree, out, steps, area=None):
+        table = _by_unit_year(
+            tmp_path / f"area-{out.name}.parquet", "ha", area or self.AREA
+        )
+        return _raw(
+            weights_dir,
+            tree,
+            out,
+            [_join("area", table, "ha")],
+            steps=steps,
+            kind="ratio",
+            denominator_col="area",
+        )
+
+    def test_a_region_short_of_a_year_is_refused_without_it(
+        self, weights_dir, tmp_path
+    ):
+        tree = _tree(tmp_path / "tree", self._gap)
+        raw = self._ratio(
+            weights_dir, tmp_path, tree, tmp_path / "a", [self.RECENTRE, self.MULTIPLY]
+        )
+        with pytest.raises(
+            ValueError, match=r"lacks a value in some year of 2050-2051"
+        ):
+            _stats(raw)
+
+    def test_a_region_of_no_area_short_of_a_year_gives_the_table_it_gives_whole(
+        self, weights_dir, tmp_path
+    ):
+        """Bit for bit the run over leaves where u2 has every year, and T2
+        is left out of both and named for its denominator, as a unit no
+        region weighs always is. It went red with the zero groups left in
+        the check, and with them given no value, which wrote T2 rows of
+        no value."""
+        out = tmp_path / "a"
+        result = _stats(
+            self._ratio(
+                weights_dir,
+                tmp_path,
+                _tree(tmp_path / "tree", self._gap),
+                out,
+                [self.SPARED, self.MULTIPLY],
+            )
+        )
+        whole = _stats(
+            self._ratio(
+                weights_dir,
+                tmp_path,
+                _tree(tmp_path / "whole", _scaled),
+                tmp_path / "b",
+                [self.SPARED, self.MULTIPLY],
+            )
+        ).stats
+        pd.testing.assert_frame_equal(result.stats, whole)
+        assert set(result.stats["target_id"]) == {"T1"}
+        for folder in (out, tmp_path / "b"):
+            left_out = _manifest(folder)["target_coverage"]["left_out"]
+            assert left_out["zero denominator"] == {"count": 1, "ids": [["T2"]]}
+        n = len(result.leaf_reports)
+        assert all(r["skipped"] == {"1": 1} for r in result.leaf_reports)
+        record = _manifest(out)["steps"][0]
+        assert record["skip_zero"] == "area"
+        assert record["skipped"] == {"groups": n, "leaves": n}
+
+    def test_a_region_of_no_area_without_a_later_year_leaves_its_unit_out(
+        self, weights_dir, tmp_path
+    ):
+        """u2 holds the window and has no value in 2080. Bit for bit the
+        run over leaves where it has every year, with T2 left out and named
+        for its denominator and no group spared. It went red with only the
+        groups short of the window given the value zero, which wrote T2
+        rows of no value."""
+
+        def late(leaf: pd.DataFrame) -> pd.Series:
+            return _scaled(leaf).where(
+                ~((leaf["unit_id"] == "u2") & (leaf["year"] == 2080))
+            )
+
+        out = tmp_path / "a"
+        result = _stats(
+            self._ratio(
+                weights_dir,
+                tmp_path,
+                _tree(tmp_path / "tree", late),
+                out,
+                [self.SPARED, self.MULTIPLY],
+            )
+        )
+        whole = _stats(
+            self._ratio(
+                weights_dir,
+                tmp_path,
+                _tree(tmp_path / "whole", _scaled),
+                tmp_path / "b",
+                [self.SPARED, self.MULTIPLY],
+            )
+        ).stats
+        pd.testing.assert_frame_equal(result.stats, whole)
+        assert set(result.stats["target_id"]) == {"T1"}
+        manifest = _manifest(out)
+        assert manifest["target_coverage"]["left_out"]["zero denominator"] == {
+            "count": 1,
+            "ids": [["T2"]],
+        }
+        assert manifest["steps"][0]["skipped"] == {"groups": 0, "leaves": 0}
+
+    def test_a_region_of_no_area_that_holds_the_window_gives_the_table_without_it(
+        self, weights_dir, tmp_path
+    ):
+        """Bit for bit the table of the same recentre without ``skip_zero``,
+        with no group spared."""
+        tree = _tree(tmp_path / "tree", _scaled)
+        got = _stats(
+            self._ratio(
+                weights_dir,
+                tmp_path,
+                tree,
+                tmp_path / "a",
+                [self.SPARED, self.MULTIPLY],
+            )
+        )
+        want = _stats(
+            self._ratio(
+                weights_dir,
+                tmp_path,
+                tree,
+                tmp_path / "b",
+                [self.RECENTRE, self.MULTIPLY],
+            )
+        ).stats
+        pd.testing.assert_frame_equal(got.stats, want)
+        assert _manifest(tmp_path / "a")["steps"][0]["skipped"] == {
+            "groups": 0,
+            "leaves": 0,
+        }
+        assert "skip_zero" not in _manifest(tmp_path / "b")["steps"][0]
+
+    @pytest.mark.parametrize(
+        "area",
+        [{"u1": 2.0, "u2": 3.0}, "zero in 2050 alone"],
+        ids=["with area", "zero in one year"],
+    )
+    def test_a_region_that_weighs_something_is_still_refused(
+        self, weights_dir, tmp_path, area
+    ):
+        """It went red with every short group spared."""
+        tree = _tree(tmp_path / "tree", self._gap)
+        steps = [self.SPARED, self.MULTIPLY]
+        if area == "zero in 2050 alone":
+            table = _table(
+                tmp_path / "area-years.parquet",
+                {
+                    "region": [u for u in ("u1", "u2") for _ in YEARS],
+                    "yr": YEARS * 2,
+                    "ha": [2.0] * len(YEARS) + [0.0, 1.0, 1.0, 1.0],
+                },
+            )
+            raw = _raw(
+                weights_dir,
+                tree,
+                tmp_path / "a",
+                [_join("area", table, "ha")],
+                steps=steps,
+                kind="ratio",
+                denominator_col="area",
+            )
+        else:
+            raw = self._ratio(weights_dir, tmp_path, tree, tmp_path / "a", steps, area)
+        with pytest.raises(
+            ValueError, match=r"lacks a value in some year of 2050-2051"
+        ):
+            _stats(raw)
+
+    @pytest.mark.parametrize(
+        "steps,joins,data,match",
+        [
+            (
+                [{"op": "exp", "skip_zero": "area", "at": "source"}],
+                ["area"],
+                {"kind": "ratio", "denominator_col": "area"},
+                r"op 'exp' takes no skip_zero",
+            ),
+            (
+                [
+                    {
+                        "op": "recentre",
+                        "window": [2050, 2051],
+                        "skip_zero": "pop",
+                        "at": "source",
+                    }
+                ],
+                ["area"],
+                {"kind": "ratio", "denominator_col": "area"},
+                r"skips where 'pop' is zero, which is not a join",
+            ),
+            (
+                [
+                    {
+                        "op": "recentre",
+                        "window": [2050, 2051],
+                        "skip_zero": "price",
+                        "at": "source",
+                    },
+                    {"op": "multiply", "by": "price", "at": "source"},
+                ],
+                ["area", "price"],
+                {"kind": "ratio", "denominator_col": "area"},
+                r"skips where 'price' is zero, which is not the denominator of a ratio",
+            ),
+            (
+                [
+                    {
+                        "op": "recentre",
+                        "window": [2050, 2051],
+                        "skip_zero": "area",
+                        "at": "source",
+                    },
+                    {"op": "multiply", "by": "area", "at": "source"},
+                ],
+                ["area"],
+                {"denominator_col": "area"},
+                r"skips where 'area' is zero, which is not the denominator of a ratio",
+            ),
+            (
+                [
+                    {
+                        "op": "recentre",
+                        "window": [2050, 2051],
+                        "skip_zero": "area",
+                        "at": "source",
+                    },
+                ],
+                ["area at file"],
+                {"kind": "ratio", "denominator_col": "area"},
+                r"skips where 'area' is zero, joined at file",
+            ),
+        ],
+        ids=[
+            "not a recentre",
+            "not a join",
+            "not the denominator",
+            "not a ratio",
+            "at another point",
+        ],
+    )
+    def test_a_skip_zero_that_does_not_fit_is_refused(
+        self, weights_dir, tmp_path, steps, joins, data, match
+    ):
+        """Each went red with its check left out."""
+        made = {
+            "area": _join("area", "/a.parquet", "ha"),
+            "area at file": _join("area", "/a.parquet", "ha", at="file"),
+            "price": _join("price", "/p.parquet", "usd"),
+        }
+        with pytest.raises(ValueError, match=match):
+            MonteCarloPipelineConfig.model_validate(
+                _raw(
+                    weights_dir,
+                    tmp_path / "tree",
+                    tmp_path / "out",
+                    [made[j] for j in joins],
+                    steps=steps,
+                    **data,
+                )
+            )
+
+    def test_the_reduce_refuses_leaves_made_without_it(self, weights_dir, tmp_path):
+        """A recentre that sets no skip_zero has the identity it had
+        before the field was, and one that sets it another."""
+        from cil_regionalization.steps import StepConfig
+
+        assert "skip_zero" not in StepConfig(**self.RECENTRE).identity()
+        assert StepConfig(**self.SPARED).identity()["skip_zero"] == "area"
+        tree = _tree(tmp_path / "tree", _scaled)
+        raw = self._ratio(
+            weights_dir,
+            tmp_path,
+            tree,
+            tmp_path / "out",
+            [self.RECENTRE, self.MULTIPLY],
+        )
+        raw["output"]["write_leaves"] = True
+        _stats(raw, stage="aggregate")
+        raw["output"].update(stem="again", leaves_stem="statistics")
+        raw["reduce"] = {"pandas": {"memory_gb": 1.0, "n_workers": None}}
+        _stats(raw, stage="reduce")
+        raw["step"] = [self.SPARED, self.MULTIPLY]
+        with pytest.raises(ValueError, match=r"aggregated with steps = \["):
+            _stats(raw, stage="reduce")
+
+    def test_the_dry_run_says_what_is_spared(self, weights_dir, tmp_path):
+        plan = _stats(
+            self._ratio(
+                weights_dir,
+                tmp_path,
+                _tree(tmp_path / "tree", _scaled),
+                tmp_path / "out",
+                [self.SPARED, self.MULTIPLY],
+            ),
+            dry_run=True,
+        )
+        lines = [line.strip() for line in plan.notes]
+        assert (
+            "step 1 at source: recentre over 2050-2051, a group with area zero "
+            "in every row spared" in lines
+        )

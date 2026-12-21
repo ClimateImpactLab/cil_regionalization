@@ -199,9 +199,12 @@ class ReduceRequest:
 
     ``include_n_bin_members`` adds a column 'n_bin_members', the
     distinct ``bin_member`` of the leaves behind a statistic. Under
-    ``whole_spans`` a leaf that has a value for some years of one of
-    its windows and not for all of them is an error, where otherwise
-    the years it has are used.
+    ``whole_spans`` a group of a leaf's rows that has a value for some
+    years of one of its windows and not for all of them has no value in
+    that window, as a group with a value in none of its years has none,
+    so the member is left out of the statistics there and the counts
+    say so. The report counts such groups under 'partial_windows' and
+    names the first. Without it the years a group has are used.
     """
 
     leaves_root: str

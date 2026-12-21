@@ -379,9 +379,13 @@ class TestSharePerStatistic:
             (t, w): (1.0, 4) for t in ("T1", "T2") for w in ("2050-2051", "2080-2081")
         }
 
-    def test_a_year_with_no_value_is_in_no_window_mean(self, tmp_path, weights_dir):
-        """Neither unit has a value in 2050 in k0/z0, so its first window
-        mean is 2051 alone, which rests on the whole of each target."""
+    def test_a_member_that_covers_a_window_in_part_is_left_out_of_it(
+        self, tmp_path, weights_dir
+    ):
+        """Neither unit has a value in 2050 in k0/z0, so k0/z0 covers the
+        first window in part at each target and is left out of it, where
+        0.8.1 took its mean over 2051 alone. It covers the second window
+        whole."""
         got = self._shares(
             tmp_path,
             weights_dir,
@@ -392,7 +396,8 @@ class TestSharePerStatistic:
             ],
         )
         assert got == {
-            (t, w): (1.0, 6) for t in ("T1", "T2") for w in ("2050-2051", "2080-2081")
+            **{(t, "2050-2051"): (1.0, 5) for t in ("T1", "T2")},
+            **{(t, "2080-2081"): (1.0, 6) for t in ("T1", "T2")},
         }
 
     def test_a_year_outside_every_window_counts_for_nothing(
@@ -408,8 +413,10 @@ class TestSharePerStatistic:
         assert got == {("T1", "2050-2051"): (1.0, 6), ("T2", "2050-2051"): (1.0, 6)}
 
     def test_a_partial_year_counts_in_its_own_window_only(self, tmp_path, weights_dir):
-        """T1 rests on part of itself in 2080 in k0/z0. T2, all of whose
-        basis is u2, has no value then, and its mean is 2081's."""
+        """T1 rests on part of itself in 2080 in k0/z0, and has a value
+        in both years. T2, all of whose basis is u2, has no value then,
+        so k0/z0 covers its second window in part and is left out of it,
+        where 0.8.1 took 2081's value as the mean."""
         share = _t1_share(weights_dir)
         got = self._shares(
             tmp_path,
@@ -421,7 +428,7 @@ class TestSharePerStatistic:
             ("T1", "2050-2051"): (1.0, 6),
             ("T1", "2080-2081"): (share, 6),
             ("T2", "2050-2051"): (1.0, 6),
-            ("T2", "2080-2081"): (1.0, 6),
+            ("T2", "2080-2081"): (1.0, 5),
         }
 
     def test_a_leaf_in_another_kept_level_counts_for_nothing(

@@ -1097,8 +1097,10 @@ class TestBinMembers:
 
 
 class TestWholeSpans:
-    """Under ``whole_spans`` a leaf with a value for some years of a
-    window and not for all of them stops the run."""
+    """Under ``whole_spans`` a group of a leaf's rows with a value for
+    some years of a window and not for all of them has no value in that
+    window: the member is left out there, as a member with no value at
+    all is, and the statistics count the members they are taken over."""
 
     @staticmethod
     def _leaves(short: str) -> dict:
@@ -1121,7 +1123,12 @@ class TestWholeSpans:
 
     @pytest.mark.parametrize("pooled", [False, True], ids=["means", "years"])
     @pytest.mark.parametrize("short", ["row", "value"])
-    def test_a_leaf_short_of_a_year_is_refused_by_name(self, tmp_path, short, pooled):
+    def test_a_leaf_short_of_a_year_is_left_out_there_by_name(
+        self, tmp_path, short, pooled
+    ):
+        """It went red with the leaf refused, as 0.8.1 refused it, and
+        with the two years it has averaged, as 0.8.1's window means
+        took them."""
         window = (("2050-2052", 2050, 2052),)
         settings = dict(
             weighted=False,
@@ -1132,19 +1139,63 @@ class TestWholeSpans:
         )
         request, _ = build_request(tmp_path / "strict", whole_spans=True, **settings)
         request = dataclasses.replace(request, window_labels=("2050-2052",))
-        with pytest.raises(
-            ValueError,
-            match=r"leaf m0/d1 has a value for 2 of the 3 years 2050 to 2052 at "
-            r"\{'gid': 'T1', 'band': 'old'\}, and so for 1 of its 1 groups in "
-            r"this block. A mean over fewer years than the span is refused",
-        ):
-            _backend().run(request)
+        stats, report = _backend().run(request)
+        mean = stats.set_index("statistic").loc["mean"]
+        # the whole leaf alone, over its three years
+        assert mean["value"] == 2.0
+        assert mean["n_members"] == 1
+        assert report["partial_windows"] == {
+            "left_out": 1,
+            "first": [
+                {
+                    "leaf": "m0/d1",
+                    "window": "2050-2052",
+                    "at": {"gid": "T1", "band": "old"},
+                    "years": 2,
+                    "of": 3,
+                }
+            ],
+        }
         # without the flag the two years it has are used
         loose, _ = build_request(tmp_path / "loose", **settings)
         loose = dataclasses.replace(loose, window_labels=("2050-2052",))
-        stats, _ = _backend().run(loose)
+        stats, report = _backend().run(loose)
         mean = stats.set_index("statistic").loc["mean", "value"]
         assert mean == ((2.0 + 5.0) / 2 if not pooled else 16.0 / 5)
+        assert "partial_windows" not in report
+
+    def test_a_member_is_left_out_only_in_the_window_it_covers_in_part(self, tmp_path):
+        """2050 lies in both windows. The second leaf has it, so it counts
+        in 2050 and not in 2050-2052, which it lacks 2051 of. It went red
+        with the leaf's value taken out of the frame for every window."""
+        windows = (("2050-2052", 2050, 2052), ("2050", 2050, 2050))
+        request, _ = build_request(
+            tmp_path,
+            weighted=False,
+            n_members=True,
+            frames=self._leaves("value"),
+            windows_of=lambda model, draw: windows,
+            whole_spans=True,
+        )
+        request = dataclasses.replace(request, window_labels=("2050-2052", "2050"))
+        stats, report = _backend().run(request)
+        means = stats[stats["statistic"] == "mean"].set_index("window")
+        assert means.loc["2050-2052", "value"] == 2.0
+        assert means.loc["2050-2052", "n_members"] == 1
+        assert means.loc["2050", "value"] == 2.5
+        assert means.loc["2050", "n_members"] == 2
+        assert report["partial_windows"]["left_out"] == 1
+
+    def test_leaves_that_cover_their_windows_give_the_same_statistics(self, tmp_path):
+        """Bit for bit, with none left out, on every leaf of the parity
+        tests that holds its windows whole."""
+        settings = dict(weighted=True, n_members=True, missing=False)
+        whole, _ = build_request(tmp_path / "whole", whole_spans=True, **settings)
+        loose, _ = build_request(tmp_path / "loose", **settings)
+        got, report = _backend().run(whole)
+        want, _ = _backend().run(loose)
+        pd.testing.assert_frame_equal(got, want)
+        assert report["partial_windows"] == {"left_out": 0, "first": []}
 
     def test_a_group_with_no_value_at_all_is_not_a_short_span(self, tmp_path):
         """It has no mean over fewer years. It has no mean."""
@@ -1158,9 +1209,10 @@ class TestWholeSpans:
             whole_spans=True,
         )
         request = dataclasses.replace(request, window_labels=("2050-2052",))
-        stats, _ = _backend().run(request)
+        stats, report = _backend().run(request)
         assert set(stats["n_members"]) == {1}
         assert stats.set_index("statistic").loc["mean", "value"] == 2.0
+        assert report["partial_windows"]["left_out"] == 0
 
     def test_a_year_outside_every_window_may_be_missing(self, tmp_path):
         window = (("2050", 2050, 2050),)

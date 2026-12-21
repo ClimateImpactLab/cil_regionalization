@@ -5896,16 +5896,22 @@ class TestWarmingLevels:
         stats = run_pipeline(cfg).stats
         assert len(stats) == 2 * 4 * 3
 
-    def test_a_value_missing_in_one_year_of_a_span_is_refused_by_name(
+    def test_a_value_missing_in_one_year_of_a_span_leaves_the_member_out(
         self, weights_dir, tmp_path
     ):
-        """The year has its rows and one of them has no value. Found
-        when the leaf is read, and the leaves stay."""
+        """The year has its rows and one of them has no value. The member
+        is left out at that target in that span, as a scenario's window
+        means leave it out, and the manifest names it. 0.8.1 refused the
+        table."""
         import pyarrow.parquet as pq
 
         raw, out = self._raw(weights_dir, tmp_path)
         cfg = MonteCarloPipelineConfig.model_validate(raw)
         run_pipeline(cfg, stage="aggregate")
+        whole = run_pipeline(cfg, stage="reduce").stats
+        assert json.loads((out / "statistics.manifest.json").read_text())[
+            "partial_windows"
+        ] == {"left_out": 0, "first": []}
         entry = next(
             e
             for e in _leaves_manifest(out)["leaves"]
@@ -5935,12 +5941,32 @@ class TestWarmingLevels:
         (out / "leaves" / "statistics.leaves.manifest.json").write_text(
             json.dumps(document)
         )
-        with pytest.raises(
-            ValueError,
-            match=r"leaf b0/r45/m0 has a value for 3 of the 4 years 2080 to 2083 "
-            r"at \{'target_id': 'T2'\}",
-        ):
-            run_pipeline(cfg, stage="reduce")
+        got = run_pipeline(cfg, stage="reduce").stats
+        record = json.loads((out / "statistics.manifest.json").read_text())[
+            "partial_windows"
+        ]
+        assert record["left_out"] == 1
+        ((named,),) = [record["first"]]
+        assert named["window"].startswith("2080-2083 at ")
+        assert {k: v for k, v in named.items() if k != "window"} == {
+            "leaf": "b0/r45/m0",
+            "at": {"target_id": "T2"},
+            "years": 3,
+            "of": 4,
+        }
+        keys = ["target_id", "warming_level", "window", "statistic"]
+        both = whole.merge(got, on=keys, suffixes=("_whole", "_got"))
+        assert len(both) == len(whole) == len(got)
+        moved = both["n_members_whole"] != both["n_members_got"]
+        level = float(named["window"].split(" at ")[1])
+        assert set(both.loc[moved, "target_id"]) == {"T2"}
+        assert set(both.loc[moved, "window"]) == {"2080-2083"}
+        assert set(both.loc[moved, "warming_level"]) == {level}
+        assert (
+            both.loc[moved, "n_members_whole"] - both.loc[moved, "n_members_got"] == 1
+        ).all()
+        rest = both.loc[~moved]
+        assert (rest["value_whole"].fillna(-1) == rest["value_got"].fillna(-1)).all()
 
     def test_the_dry_run_reads_the_table_and_touches_nothing(
         self, weights_dir, tmp_path
@@ -5972,3 +5998,95 @@ class TestOrderedIndex:
         halves = pd.concat([stats.iloc[6:], stats.iloc[:6]])
         halves.index = list(range(6)) + list(range(6))
         pd.testing.assert_frame_equal(_ordered(halves, cfg), stats, check_exact=True)
+
+
+class TestPartialWindows:
+    """A member with a value for some years of a window at a target and
+    not for all of them is left out of that target's statistics in that
+    window, on both routes of a scenario's window means, and the
+    statistics manifest counts and names it. u2, all of T2, has no value
+    in 2081 in leaf k0/z0, so k0/z0 covers T2's 2080-2081 in part. T1
+    keeps u1 that year and covers it whole."""
+
+    NAMED = {
+        "left_out": 1,
+        "first": [
+            {
+                "leaf": "k0/z0",
+                "window": "2080-2081",
+                "at": {"target_id": "T2"},
+                "years": 1,
+                "of": 2,
+            }
+        ],
+    }
+
+    @staticmethod
+    def _raw(weights_dir, tmp_path, name: str, hole: bool = True) -> dict:
+        tree = tmp_path / ("tree" if hole else "whole")
+        if not tree.exists():
+            _build_tree(tree, _LEVELS)
+            if hole:
+                path = tree / "k0" / "z0" / "damages.parquet"
+                frame = pd.read_parquet(path)
+                at = (frame["unit_id"] == "u2") & (frame["year"] == 2081)
+                frame.loc[at, "value"] = np.nan
+                frame.to_parquet(path, index=False)
+        raw = _pipeline_cfg(weights_dir, tree, tmp_path / name, levels=_LEVELS)
+        raw = raw.model_dump()
+        raw["stats"]["include_n_members"] = True
+        return raw
+
+    def test_the_member_is_left_out_there_and_named(self, weights_dir, tmp_path):
+        """Stage "all", whose window means are taken leaf by leaf as the
+        leaves are aggregated. It went red with the mean taken over 2080
+        alone and counted, as 0.8.1 took it."""
+        got = run_pipeline(
+            MonteCarloPipelineConfig.model_validate(
+                self._raw(weights_dir, tmp_path, "a")
+            )
+        ).stats
+        whole = run_pipeline(
+            MonteCarloPipelineConfig.model_validate(
+                self._raw(weights_dir, tmp_path, "b", hole=False)
+            )
+        ).stats
+        manifest = json.loads((tmp_path / "a" / "statistics.manifest.json").read_text())
+        assert manifest["partial_windows"] == self.NAMED
+        keys = ["target_id", "window", "statistic"]
+        both = whole.merge(got, on=keys, suffixes=("_whole", "_got"))
+        moved = both["n_members_whole"] != both["n_members_got"]
+        assert set(map(tuple, both.loc[moved, ["target_id", "window"]].values)) == {
+            ("T2", "2080-2081")
+        }
+        assert (both.loc[moved, "n_members_got"] == 5).all()
+        assert (both.loc[moved, "n_members_whole"] == 6).all()
+
+    def test_the_two_routes_agree(self, weights_dir, tmp_path):
+        """The reduce of the leaves gives what stage "all" gives, and
+        names the same member."""
+        one = run_pipeline(
+            MonteCarloPipelineConfig.model_validate(
+                self._raw(weights_dir, tmp_path, "a")
+            )
+        ).stats
+        raw = self._raw(weights_dir, tmp_path, "b")
+        raw["output"]["write_leaves"] = True
+        run_pipeline(MonteCarloPipelineConfig.model_validate(raw), stage="aggregate")
+        raw["output"].update(stem="again", leaves_stem="statistics")
+        raw["reduce"] = {"pandas": {"memory_gb": 1.0}}
+        two = run_pipeline(
+            MonteCarloPipelineConfig.model_validate(raw), stage="reduce"
+        ).stats
+        _same_frames(one, two)
+        manifest = json.loads((tmp_path / "b" / "again.manifest.json").read_text())
+        assert manifest["partial_windows"] == self.NAMED
+
+    def test_leaves_that_cover_every_window_count_none(self, weights_dir, tmp_path):
+        run_pipeline(
+            MonteCarloPipelineConfig.model_validate(
+                self._raw(weights_dir, tmp_path, "b", hole=False)
+            )
+        )
+        manifest = json.loads((tmp_path / "b" / "statistics.manifest.json").read_text())
+        assert manifest["partial_windows"] == {"left_out": 0, "first": []}
