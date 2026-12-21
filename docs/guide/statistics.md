@@ -37,8 +37,27 @@ year. Their quantiles do not.
 
 A leaf with no row for a year of its window is refused, at every stage
 and in a combination. Its mean would cover fewer years than its label
-says. A year whose row is there but holds no value drops out of that
-draw's mean, and nothing records it.
+says.
+
+A window mean is never taken over fewer years than its window. A draw
+that has a value for some years of a window at a unit, and not for all
+of them, has no value there, as a draw with a value in none of its years
+has none. It is left out of that unit's statistics in that window, and
+`n_members` counts the draws taken. This holds on every route that takes
+a window mean: a reduce, a regroup, a combination and stage `"all"`,
+under a scenario's windows as under a warming level's spans. A regroup's
+group has a value in a year only where every unit it counts on has one,
+so a draw that covers a window whole at some units of a group and in
+part at another covers the group's window in part. Under `"pooled"` and
+`"per_year"` a scenario takes no window mean, and a draw's years are
+taken as they are. Under a warming level such a draw is left out of its
+span.
+
+Before 0.8.2 a scenario's window means took such a draw's mean over the
+years it had and counted it, and a warming level's refused the table.
+A table whose leaves cover every window is the same, bit for bit, under
+either. A table whose leaves do not loses each such draw at the unit
+and window where it covers part.
 
 ## Climate model weights
 
