@@ -499,7 +499,11 @@ def _plan_of(
         summation=cfg.stats.summation,
         time_reduction=cfg.stats.time_reduction,
         include_n_bin_members=warming is not None,
-        whole_spans=warming is not None,
+        # a window mean is never over fewer years than its window, and a
+        # warming level's span is a window
+        whole_spans=(
+            warming is not None or cfg.stats.time_reduction == "window_mean"
+        ),
         n_workers=cfg.run.n_workers,
         regroup=RegroupSpec(
             kind=kind,
@@ -773,6 +777,7 @@ def run_regroup(
     _log_memory("regroup start")
     stats, report = backend.run(request)
     zero = report.pop("zero_denominator", [])
+    partial = report.pop("partial_windows", None)
     stats = stats[request.columns]
     if warming is not None:
         stats = with_warming_level(stats, cfg)
@@ -808,6 +813,7 @@ def run_regroup(
         "statistics_digest": leaf_format.canonical_digest(made),
         "leaves_verified": verify_leaves,
         "reduce": report,
+        **({"partial_windows": partial} if partial is not None else {}),
         "sample_dims": cfg.stats.sample_dims,
         "windows": (
             []

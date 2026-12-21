@@ -1396,6 +1396,148 @@ def window_means(
     return out
 
 
+class PartialWindow(NamedTuple):
+    """The groups of a frame that have a value for some years of a window
+    and not for all of them. ``rows`` marks their rows inside the window,
+    and ``groups`` holds a row a group, its keys and then 'years', the
+    years of the window it has a value in."""
+
+    rows: np.ndarray
+    groups: pd.DataFrame
+
+
+def window_years(lo: float, hi: float) -> int:
+    """The years of the window from ``lo`` to ``hi``, both counted."""
+    return int(hi) - int(lo) + 1
+
+
+def partial_windows(
+    data: pd.DataFrame,
+    *,
+    time_col: str,
+    value_col: str,
+    windows: Sequence[tuple[float, float]],
+) -> dict[tuple[float, float], PartialWindow]:
+    """For each of ``windows`` in which a group of ``data`` has a value
+    for some of its years and not for all of them, those groups, by the
+    window's span. A group is what `window_means` takes a mean of: the
+    rows that agree on every column but the time, the value and the
+    share. A row missing a key is in no group. A group with a value in
+    no year of a window is not partial, since it has no value there
+    already."""
+    share = _share_of(data, [time_col, value_col])
+    group = [c for c in data.columns if c not in (time_col, value_col, share)]
+    times = data[time_col]
+    has_value = data[value_col].notna().to_numpy()
+    out: dict[tuple[float, float], PartialWindow] = {}
+    gid = None
+    for lo, hi in dict.fromkeys(tuple(w) for w in windows):
+        inside = times.between(lo, hi).to_numpy()
+        valid = inside & has_value
+        if not valid.any():
+            continue
+        if not group:
+            years = int(valid.sum())
+            if years != window_years(lo, hi):
+                out[(lo, hi)] = PartialWindow(inside, pd.DataFrame({"years": [years]}))
+            continue
+        if gid is None:
+            gid, n_groups = _grouping_ids(_identity_groups(data, group))
+            firsts = _first_rows(gid)
+        keyed = valid & (gid >= 0)
+        counts = np.bincount(gid[keyed], minlength=n_groups)
+        short = (counts > 0) & (counts != window_years(lo, hi))
+        if not short.any():
+            continue
+        ids = np.flatnonzero(short)
+        groups = data[group].take(firsts[ids]).reset_index(drop=True)
+        groups["years"] = counts[ids]
+        rows = inside & (gid >= 0) & short[np.maximum(gid, 0)]
+        out[(lo, hi)] = PartialWindow(rows, groups)
+    return out
+
+
+# the partial windows a block or a leaf, and then a run, names one by one
+PARTIAL_NAMED = 10
+
+
+def partial_record(found) -> dict:
+    """What a statistics manifest holds under ``partial_windows`` from
+    ``found``, each block's or leaf's count and first named, in order:
+    the groups of a leaf's rows that covered a window in part and so had
+    no value in it, and the first of them."""
+    count, first = 0, []
+    for n, named in found:
+        count += n
+        first += named[: PARTIAL_NAMED - len(first)]
+    return {"left_out": count, "first": first}
+
+
+def _plain(value):
+    """A value of a frame as JSON holds it."""
+    return value.item() if hasattr(value, "item") else value
+
+
+def whole_window_means(
+    data: pd.DataFrame,
+    *,
+    time_col: str,
+    windows: Sequence[tuple[float, float]],
+    value_col: str = "value",
+    window_col: str = "window",
+    summation: str,
+    partial: Optional[dict[tuple[float, float], PartialWindow]] = None,
+) -> pd.DataFrame:
+    """`window_means`, where a group that has a value for some years of a
+    window and not for all of them has no value in that window, as a
+    group with a value in none of its years has none. So no mean is
+    taken over fewer years than its window holds, and a member of a
+    sample that does not cover a window at a unit is left out of the
+    statistics there, which count the members they are taken over.
+
+    ``partial`` is what `partial_windows` gives for the same frame and
+    windows, worked out here where it is not given. Where no group is
+    partial, this is `window_means`, call for call."""
+    windows = [tuple(w) for w in windows]
+    if partial is None:
+        partial = partial_windows(
+            data, time_col=time_col, value_col=value_col, windows=windows
+        )
+    return over_whole_windows(
+        window_means,
+        data,
+        partial,
+        windows,
+        time_col=time_col,
+        value_col=value_col,
+        window_col=window_col,
+        summation=summation,
+    )
+
+
+def over_whole_windows(means, data, partial: dict, windows, **options) -> pd.DataFrame:
+    """``means``, `window_means` or a stand-in for it, called on
+    ``data`` over ``windows`` with ``options``, a group that ``partial``
+    marks in a window having no value in that window. Where none is
+    marked it is one call over every window, as without ``partial``;
+    otherwise a call a window, each over a frame without the marked
+    values of its own window, so a member left out of one window is
+    kept in another it covers."""
+    windows = [tuple(w) for w in windows]
+    if not any(span in partial for span in windows):
+        return means(data, windows=windows, **options)
+    value_col = options.get("value_col", "value")
+    pieces = []
+    for span in windows:
+        frame = data
+        if span in partial:
+            values = _float_values(data[value_col]).copy()
+            values[partial[span].rows] = np.nan
+            frame = data.assign(**{value_col: values})
+        pieces.append(means(frame, windows=[span], **options))
+    return pd.concat(pieces, ignore_index=True)
+
+
 def _window_label(lo: float, hi: float) -> str:
     def fmt(x: float) -> str:
         return str(int(x)) if float(x) == int(x) else f"{x:g}"

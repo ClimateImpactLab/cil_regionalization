@@ -169,11 +169,17 @@ from cil_regionalization.statistics_input import (
 from cil_regionalization.stats import (
     _quantile_label,
     _warn_if_unweighted_models,
+    PARTIAL_NAMED,
+    _plain,
     _window_label,
     check_quantile_method,
     check_summation,
+    over_whole_windows,
+    partial_record,
+    partial_windows,
     pooled_statistics,
     window_means,
+    window_years,
 )
 from cil_regionalization.steps import (
     ALLOWED,
@@ -2191,6 +2197,7 @@ def run_pipeline(
     # that two runs of one config list them alike
     place = {leaf.values: i for i, leaf in enumerate(plan.leaves)}
     in_plan = sorted(outcomes, key=lambda o: place[tuple(o["leaf"])])
+    partial = partial_record(o.pop("partial_windows") for o in in_plan)
     if plan.leaves_manifest_path is not None:
         # the leaves manifest holds each leaf's record, and this run
         # keeps what it alone knows of each
@@ -2232,6 +2239,7 @@ def run_pipeline(
         **_made_by(cfg, identity),
         "statistics_identity": made,
         "statistics_digest": leaf_format.canonical_digest(made),
+        "partial_windows": partial,
         "leaves_manifest": _from_folder(plan.leaves_manifest_path, out_root),
         "artifact_sha256": artifact_sha256,
         "weight": cfg.weights.weight if cfg.weights is not None else None,
@@ -2805,6 +2813,28 @@ def _with_bounded(records: list[dict], reports: list[dict]) -> list[dict]:
         else:
             out.append(record)
     return out
+
+
+def _partial_named(leaf, partial: dict) -> tuple[int, list]:
+    """How many groups of a leaf's rows cover one of the windows in part,
+    and the first of them, each with its leaf, its window, where it is
+    and the years it has a value in. They have no value in that
+    window."""
+    count, named = 0, []
+    for (lo, hi), found in partial.items():
+        count += len(found.groups)
+        for row in found.groups.head(PARTIAL_NAMED - len(named)).to_dict("records"):
+            years = int(row.pop("years"))
+            named.append(
+                {
+                    "leaf": "/".join(leaf.values),
+                    "window": _window_label(lo, hi),
+                    "at": {k: _plain(v) for k, v in row.items()},
+                    "years": years,
+                    "of": window_years(lo, hi),
+                }
+            )
+    return count, named
 
 
 def _step_notes(cfg: MonteCarloPipelineConfig) -> list[str]:
@@ -3700,7 +3730,11 @@ def _reduce_request(
         summation=cfg.stats.summation,
         time_reduction=cfg.stats.time_reduction,
         include_n_bin_members=warming is not None,
-        whole_spans=warming is not None,
+        # a window mean is never over fewer years than its window, and a
+        # warming level's span is a window
+        whole_spans=(
+            warming is not None or cfg.stats.time_reduction == "window_mean"
+        ),
         n_workers=cfg.run.n_workers,
     )
     return request, reasons
@@ -4277,6 +4311,7 @@ def _run_reduce(
         )
     _log_memory("reduce start")
     stats, report = backend.run(request)
+    partial = report.pop("partial_windows", None)
     stats = stats[request.columns]
     if warming is not None:
         stats = with_warming_level(stats, cfg)
@@ -4340,6 +4375,7 @@ def _run_reduce(
         "n_members_forced": forced,
         "notes": notes,
         "reduce": report,
+        **({"partial_windows": partial} if partial is not None else {}),
         "artifact_sha256": document["aggregation"]["artifact"]["sha256"],
         "weight": cfg.weights.weight,
         "spatial_aggregation": "weighted",
@@ -5075,10 +5111,20 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
         labels_first = all(
             c in (stats_cfg.time_col, data_cfg.value_col) for c in out_frame.columns
         )
-        reduced = window_means(
-            _labelled(out_frame, labels) if labels_first else out_frame,
+        windowed = _labelled(out_frame, labels) if labels_first else out_frame
+        # a group that covers a window in part has no value in it
+        partial = partial_windows(
+            windowed,
             time_col=stats_cfg.time_col,
+            value_col=data_cfg.value_col,
             windows=stats_cfg.windows,
+        )
+        reduced = over_whole_windows(
+            window_means,
+            windowed,
+            partial,
+            stats_cfg.windows,
+            time_col=stats_cfg.time_col,
             value_col=data_cfg.value_col,
             summation=stats_cfg.summation,
         )
@@ -5111,6 +5157,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
             "rows_out": int(len(out_frame)),
             "rows_zero_denominator": int(len(leaf_frame) - len(out_frame)),
             "rows_reduced": int(len(reduced)),
+            "partial_windows": _partial_named(leaf, partial),
             "coverage": coverage,
             "target_coverage": targets,
             "said": said,

@@ -570,6 +570,8 @@ def _plan(cfg: CombinePipelineConfig):
         quantile_method=cfg.stats.quantile_method,
         summation=cfg.stats.summation,
         time_reduction=cfg.stats.time_reduction,
+        # a window mean is never over fewer years than its window
+        whole_spans=cfg.stats.time_reduction == "window_mean",
         n_workers=cfg.run.n_workers,
         combine=tuple(
             CombinedRun(
@@ -750,6 +752,7 @@ def run_combine(
     )
     _log_memory("combine start")
     stats, report = backend.run(request)
+    partial = report.pop("partial_windows", None)
     stats = stats[request.columns]
     first = runs[0].document
     for id_field, column in zip(request.id_fields, first["schema"][1:]):
@@ -786,6 +789,7 @@ def run_combine(
         "n_members_forced": planned["reasons"],
         "leaves_verified": verify_leaves,
         "reduce": report,
+        **({"partial_windows": partial} if partial is not None else {}),
         "sample_dims": cfg.stats.sample_dims,
         "windows": (
             []

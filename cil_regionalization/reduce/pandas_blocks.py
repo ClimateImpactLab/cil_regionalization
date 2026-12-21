@@ -61,9 +61,15 @@ from cil_regionalization.stats import (
     _behind,
     _exact_group_sums,
     _float_values,
+    PARTIAL_NAMED,
+    _plain,
     _window_label,
+    over_whole_windows,
+    partial_record,
+    partial_windows,
     pooled_statistics,
     window_means,
+    window_years,
 )
 from cil_regionalization.workers import WorkerDied, shut_down_broken
 
@@ -497,6 +503,11 @@ class PandasBlocks(ReduceBackend):
             report["zero_denominator"] = sorted(
                 pair for r in results for pair in r.get("zero_denominator", ())
             )
+        if request.whole_spans:
+            report["partial_windows"] = partial_record(
+                r["partial_windows"]
+                for r in sorted(results, key=lambda r: r["block"][0])
+            )
         return stats[request.columns], report
 
 
@@ -866,10 +877,11 @@ def _share(frame: pd.DataFrame) -> list[str]:
 
 
 def _leaf_rows(
-    request: ReduceRequest, leaf, frame: pd.DataFrame
+    request: ReduceRequest, leaf, frame: pd.DataFrame, partial: dict
 ) -> pd.DataFrame | None:
     """One leaf's rows of a block reduced to its window means, under the
-    labels the request gives its windows. None if no window of the leaf
+    labels the request gives its windows, a group in ``partial`` with no
+    value in the window it covers in part. None if no window of the leaf
     has a row here."""
     times = frame[request.time_col]
     # one call for the distinct spans that have rows in this slice
@@ -879,10 +891,12 @@ def _leaf_rows(
     present = [span for span in spans if times.between(span[0], span[1]).any()]
     if not present:
         return None
-    reduced = window_means(
+    reduced = over_whole_windows(
+        window_means,
         frame,
+        partial,
+        present,
         time_col=request.time_col,
-        windows=present,
         value_col=request.value_col,
         summation=request.summation,
     )
@@ -899,12 +913,13 @@ def _leaf_rows(
 
 
 def _leaf_years(
-    request: ReduceRequest, leaf, frame: pd.DataFrame
+    request: ReduceRequest, leaf, frame: pd.DataFrame, partial: dict
 ) -> pd.DataFrame | None:
     """One leaf's rows of a block that lie inside its windows, each
     with its time value and under the label the request gives its
-    window. A row inside two windows comes back twice. None if no
-    window of the leaf has a row here."""
+    window, a group in ``partial`` with no value in the window it
+    covers in part. A row inside two windows comes back twice. None if
+    no window of the leaf has a row here."""
     time_col, value_col = request.time_col, request.value_col
     times = frame[time_col]
     labels = list(request.window_labels)
@@ -913,7 +928,7 @@ def _leaf_years(
         inside = times.between(start, end).to_numpy()
         if not inside.any():
             continue
-        piece = frame[inside]
+        piece = _blanked(frame, partial.get((start, end)), value_col)[inside]
         # one code a row, as for the levels
         piece.insert(
             len(piece.columns),
@@ -946,15 +961,17 @@ def _by_id(request: ReduceRequest, group: dict) -> dict:
 
 
 def _leaf_span(
-    request: ReduceRequest, leaf, frame: pd.DataFrame
+    request: ReduceRequest, leaf, frame: pd.DataFrame, partial: dict
 ) -> pd.DataFrame | None:
     """One leaf's rows of a block inside its one window, with their time
-    value, which stays a column of the statistics. None if the window
-    has no row here."""
+    value, which stays a column of the statistics, a group in
+    ``partial`` with no value in the window it covers in part. None if
+    the window has no row here."""
     ((_, start, end),) = leaf.windows
     inside = frame[request.time_col].between(start, end).to_numpy()
     if not inside.any():
         return None
+    frame = _blanked(frame, partial.get((start, end)), request.value_col)
     group = _group(frame, request.time_col, request.value_col)
     return frame.loc[
         inside, group + [request.time_col, request.value_col] + _share(frame)
@@ -1006,34 +1023,43 @@ def _with_counts(
     return stats
 
 
-def _check_whole_spans(request: ReduceRequest, leaf, frame: pd.DataFrame) -> None:
-    """Raise if a group of a leaf's rows has a value for some years of
-    one of the leaf's windows and not for all of them. Its window mean
-    would be over fewer years than the window says."""
-    times = frame[request.time_col]
-    has_value = frame[request.value_col].notna().to_numpy()
-    group = _group(frame, request.time_col, request.value_col)
-    for _, start, end in leaf.windows:
-        valid = times.between(start, end).to_numpy() & has_value
-        n_years = int(end) - int(start) + 1
-        sizes = frame.loc[valid, group].groupby(group, sort=False).size()
-        short = sizes[sizes != n_years]
-        if not len(short):
+def _blanked(frame: pd.DataFrame, partial, value_col: str) -> pd.DataFrame:
+    """``frame`` with no value in the rows ``partial`` marks, the rows of
+    the groups that cover a window in part. ``frame`` itself where there
+    are none."""
+    if partial is None:
+        return frame
+    values = frame[value_col].to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
+    values[partial.rows] = np.nan
+    return frame.assign(**{value_col: values})
+
+
+def _partial_named(request: ReduceRequest, leaf, partial: dict) -> tuple[int, list]:
+    """How many groups of a leaf's rows cover one of its windows in part,
+    window by window, and the first of them, each with its leaf, its
+    window, where it is and the years it has a value in. They have no
+    value in that window."""
+    count, named = 0, []
+    for label, start, end in leaf.windows:
+        found = partial.get((start, end))
+        if found is None:
             continue
-        first = short.index[0] if len(group) > 1 else (short.index[0],)
-        where = dict(zip(group, first))
-        ordinal = where.pop(leaf_format.ORDINAL_COLUMN)
-        where = {
-            **dict(zip(request.id_fields, _STATE["targets"].ids[ordinal])),
-            **where,
-        }
-        raise ValueError(
-            f"leaf {'/'.join(leaf.levels)} has a value for "
-            f"{int(short.iloc[0])} of the {n_years} years {start:g} to "
-            f"{end:g} at {where}, and so for {len(short)} of its "
-            f"{len(sizes)} groups in this block. A mean over fewer years "
-            f"than the span is refused."
-        )
+        count += len(found.groups)
+        for row in found.groups.head(PARTIAL_NAMED - len(named)).to_dict("records"):
+            years = int(row.pop("years"))
+            ordinal = row.pop(leaf_format.ORDINAL_COLUMN)
+            ids = _STATE["targets"].ids[int(ordinal)]
+            where = {**dict(zip(request.id_fields, ids)), **row}
+            named.append(
+                {
+                    "leaf": "/".join(leaf.levels),
+                    "window": label,
+                    "at": {k: _plain(v) for k, v in where.items()},
+                    "years": years,
+                    "of": window_years(start, end),
+                }
+            )
+    return count, named
 
 
 def _regrouped(
@@ -1274,6 +1300,7 @@ def _pool_block(block: tuple[int, int]) -> dict:
     bins = list(dict.fromkeys(leaf.bin_member for leaf in request.leaves))
     frames, members, failed_opens = [], [], 0
     zero_denominator = []
+    partial_count, partial_first = 0, []
     for index, leaf in enumerate(request.leaves):
         if leaf.parts is None:
             table, failed = leaf_format.read_groups(
@@ -1312,12 +1339,24 @@ def _pool_block(block: tuple[int, int]) -> dict:
             failed_opens += failed
             if frame is None:
                 continue
+        partial = {}
         if request.whole_spans:
-            _check_whole_spans(request, leaf, frame)
+            partial = partial_windows(
+                frame,
+                time_col=request.time_col,
+                value_col=request.value_col,
+                windows=[(start, end) for _, start, end in leaf.windows],
+            )
+            if partial:
+                count, named = _partial_named(request, leaf, partial)
+                partial_count += count
+                partial_first += named[: PARTIAL_NAMED - len(partial_first)]
         if per_year:
-            reduced = _leaf_span(request, leaf, frame)
+            reduced = _leaf_span(request, leaf, frame, partial)
         else:
-            reduced = (_leaf_years if pooled else _leaf_rows)(request, leaf, frame)
+            reduced = (_leaf_years if pooled else _leaf_rows)(
+                request, leaf, frame, partial
+            )
         if reduced is None:
             continue
         pieces = [reduced]
@@ -1381,6 +1420,7 @@ def _pool_block(block: tuple[int, int]) -> dict:
             "failed_opens": failed_opens,
             "peak_gb": round(_peak_gb(), 2),
             "zero_denominator": zero_denominator,
+            "partial_windows": (partial_count, partial_first),
         }
     combined = pd.concat(frames, ignore_index=True)
     del frames
@@ -1422,4 +1462,5 @@ def _pool_block(block: tuple[int, int]) -> dict:
         "peak_gb": round(_peak_gb(), 2),
         "pid": os.getpid(),
         "zero_denominator": zero_denominator,
+        "partial_windows": (partial_count, partial_first),
     }
