@@ -1335,6 +1335,25 @@ def _check_pass(cfg: "MonteCarloPipelineConfig") -> None:
                     f"{where} reads {step.by!r}, joined at {joins_at[step.by]}. A "
                     f"step reads a join made at its own point."
                 )
+        if step.skip_zero is not None:
+            if step.skip_zero not in joins_at:
+                raise ValueError(
+                    f"{where} skips where {step.skip_zero!r} is zero, which is "
+                    f"not a join. skip_zero names a column a [[join]] adds."
+                )
+            if joins_at[step.skip_zero] != step.at:
+                raise ValueError(
+                    f"{where} skips where {step.skip_zero!r} is zero, joined at "
+                    f"{joins_at[step.skip_zero]}. A step reads a join made at "
+                    f"its own point."
+                )
+            if cfg.data.kind != "ratio" or step.skip_zero != cfg.data.denominator_col:
+                raise ValueError(
+                    f"{where} skips where {step.skip_zero!r} is zero, which is "
+                    f"not the denominator of a ratio. A group is spared only "
+                    f"where it weighs nothing, and a region weighs nothing in "
+                    f"its unit's ratio where data.denominator_col is zero."
+                )
         # dividing by a constant scales every cell alike, so the weights
         # sum what they would have summed
         if step.op == "divide" and step.by is not None and cfg.weights is not None:
@@ -2752,22 +2771,39 @@ def _steps_record(cfg: MonteCarloPipelineConfig) -> list[dict]:
 
 def _with_bounded(records: list[dict], reports: list[dict]) -> list[dict]:
     """``records`` with, for each "min" step, the cells whose value its
-    bound took, over the leaves, and how many leaves had such cells."""
+    bound took, over the leaves, and how many leaves had such cells, and
+    for each recentre with ``skip_zero`` the groups it left without a
+    value, over the leaves, and how many leaves had such groups."""
     out = []
     for record in records:
-        if record["op"] != "min":
+        if record["op"] == "min":
+            counts = [
+                r.get("bounded", {}).get(str(record["place"]), 0) for r in reports
+            ]
+            out.append(
+                {
+                    **record,
+                    "bounded": {
+                        "cells": int(sum(counts)),
+                        "leaves": sum(1 for c in counts if c),
+                    },
+                }
+            )
+        elif record.get("skip_zero") is not None:
+            counts = [
+                r.get("skipped", {}).get(str(record["place"]), 0) for r in reports
+            ]
+            out.append(
+                {
+                    **record,
+                    "skipped": {
+                        "groups": int(sum(counts)),
+                        "leaves": sum(1 for c in counts if c),
+                    },
+                }
+            )
+        else:
             out.append(record)
-            continue
-        counts = [r.get("bounded", {}).get(str(record["place"]), 0) for r in reports]
-        out.append(
-            {
-                **record,
-                "bounded": {
-                    "cells": int(sum(counts)),
-                    "leaves": sum(1 for c in counts if c),
-                },
-            }
-        )
     return out
 
 
@@ -2781,6 +2817,8 @@ def _step_notes(cfg: MonteCarloPipelineConfig) -> list[str]:
             operand = f" {step.constant:g}"
         elif step.window is not None:
             operand = f" over {step.window[0]}-{step.window[1]}"
+            if step.skip_zero is not None:
+                operand += f", a group with {step.skip_zero} zero in every row spared"
         else:
             operand = ""
         lines.append(f"step {i} at {step.at}: {step.op}{operand}")
@@ -3222,6 +3260,7 @@ def _complete_leaves(
                     else {}
                 ),
                 **({"bounded": outcome["bounded"]} if "bounded" in outcome else {}),
+                **({"skipped": outcome["skipped"]} if "skipped" in outcome else {}),
                 **(
                     {"task_leaves": outcome["task_leaves"]}
                     if "task_leaves" in outcome
@@ -4900,6 +4939,11 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
         cells_bounded = {
             str(i): bounded.get(i, 0) for i, st in job["steps"] if st.op == "min"
         } or None
+        groups_skipped = {
+            str(i): bounded.get(i, 0)
+            for i, st in job["steps"]
+            if st.op == "recentre" and st.skip_zero is not None
+        } or None
 
         leaf_frame = None
         if artifact is None:
@@ -5008,6 +5052,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
                 "said": said,
                 **({"join_missing": join_missing} if join_missing is not None else {}),
                 **({"bounded": cells_bounded} if cells_bounded is not None else {}),
+                **({"skipped": groups_skipped} if groups_skipped is not None else {}),
                 **({"units": compared} if compared is not None else {}),
                 "mass_balance_rel_error": rel_error,
                 "output": str(leaf.output_path),
@@ -5071,6 +5116,7 @@ def _process_leaf(task: tuple, operands: Optional[Callable] = None) -> dict:
             "said": said,
             **({"join_missing": join_missing} if join_missing is not None else {}),
             **({"bounded": cells_bounded} if cells_bounded is not None else {}),
+            **({"skipped": groups_skipped} if groups_skipped is not None else {}),
             **({"units": compared} if compared is not None else {}),
             "mass_balance_rel_error": rel_error,
             "output": str(leaf.output_path) if leaf.output_path else None,

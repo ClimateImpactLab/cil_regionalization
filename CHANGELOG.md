@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A recentre takes `skip_zero`, which names the ratio's denominator. A region whose denominator is zero in every row of a leaf weighs nothing in its unit's ratio, so it is not refused for lacking a year of the recentre's window: it has no value in that leaf, and the ratio leaves it out of both sums, as it leaves out any region without a value. A region that holds the whole window is recentred as before, and one whose denominator is not zero in every row is refused as before. The field is refused on another op, and where it names a column that is not a join made at the step's own point or not the denominator of a ratio. The leaves manifest says under the step, as `skipped`, how many regions it left without a value over the leaves and in how many leaves, and each leaf's record its own count. A step that sets no `skip_zero` has the identity it had, so leaves aggregated before are reduced as they were.
+
 ## v0.8.1
 
 - A reduce takes the leaves of an aggregation whose steps hold a window, as a recentre's does. It refused them as leaves of other steps: it compared the leaves' record of the steps, where the window was written as JSON and read back as a list, with the config's, where the window is a tuple. The config's side is now taken in the form the manifest holds. No statistic, record or digest changes: the manifests wrote the identity as JSON already, and `canonical_digest` writes a tuple and a list alike.
