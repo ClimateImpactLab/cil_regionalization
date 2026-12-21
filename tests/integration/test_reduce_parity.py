@@ -1164,9 +1164,7 @@ class TestWholeSpans:
         assert mean == ((2.0 + 5.0) / 2 if not pooled else 16.0 / 5)
         assert "partial_windows" not in report
 
-    def test_a_member_is_left_out_only_in_the_window_it_covers_in_part(
-        self, tmp_path
-    ):
+    def test_a_member_is_left_out_only_in_the_window_it_covers_in_part(self, tmp_path):
         """2050 lies in both windows. The second leaf has it, so it counts
         in 2050 and not in 2050-2052, which it lacks 2051 of. It went red
         with the leaf's value taken out of the frame for every window."""
@@ -1188,9 +1186,7 @@ class TestWholeSpans:
         assert means.loc["2050", "n_members"] == 2
         assert report["partial_windows"]["left_out"] == 1
 
-    def test_leaves_that_cover_their_windows_give_the_same_statistics(
-        self, tmp_path
-    ):
+    def test_leaves_that_cover_their_windows_give_the_same_statistics(self, tmp_path):
         """Bit for bit, with none left out, on every leaf of the parity
         tests that holds its windows whole."""
         settings = dict(weighted=True, n_members=True, missing=False)

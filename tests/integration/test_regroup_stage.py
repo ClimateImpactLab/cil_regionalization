@@ -1125,7 +1125,9 @@ class TestWarmingLevels:
         assert named["at"] == {"iso": "B"}
         assert (named["years"], named["of"]) == (1, 2)
         apart = {**setup, "root": root / "whole"}
-        whole_tree = _tree(apart["root"], gdp=lambda combo, unit, year: 3 + int(unit[1]))
+        whole_tree = _tree(
+            apart["root"], gdp=lambda combo, unit, year: 3 + int(unit[1])
+        )
         whole = _regroup(
             _regroup_cfg(
                 _aggregate(apart, "ratio", tree=whole_tree)[0],

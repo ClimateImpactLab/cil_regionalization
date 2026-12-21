@@ -1963,12 +1963,15 @@ not, since it scales every cell alike. "recentre" subtracts the mean
 over its ``window`` of years, which every group of a leaf has to hold
 in full. A recentre's ``skip_zero`` names the ratio's denominator, and
 a group whose denominator is zero in every row of the leaf, which
-weighs nothing in its unit's ratio, is then not refused for lacking a
-year of the window: it has no value, and a group that holds the whole
-window is recentred as before. A step that names an operand its op
-does not take is refused, and a step reads only a join made at its
-own point. The manifest records the steps, the cells each "min"
-bounded and the groups each recentre left without a value.
+weighs nothing in its unit's ratio, then takes the value zero in
+every row, which adds nothing to either sum of the ratio in any year,
+and is not refused for lacking a year of the window. A unit no other
+group weighs is left out as one whose denominator sums to zero. A
+group that weighs something is recentred as before. A step that
+names an operand its op does not take is refused, and a step reads
+only a join made at its own point. The manifest records the steps,
+the cells each "min" bounded and the groups each recentre spared
+that lacked a year of the window.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2757,12 +2760,15 @@ not, since it scales every cell alike. "recentre" subtracts the mean
 over its ``window`` of years, which every group of a leaf has to hold
 in full. A recentre's ``skip_zero`` names the ratio's denominator, and
 a group whose denominator is zero in every row of the leaf, which
-weighs nothing in its unit's ratio, is then not refused for lacking a
-year of the window: it has no value, and a group that holds the whole
-window is recentred as before. A step that names an operand its op
-does not take is refused, and a step reads only a join made at its
-own point. The manifest records the steps, the cells each "min"
-bounded and the groups each recentre left without a value.
+weighs nothing in its unit's ratio, then takes the value zero in
+every row, which adds nothing to either sum of the ratio in any year,
+and is not refused for lacking a year of the window. A unit no other
+group weighs is left out as one whose denominator sums to zero. A
+group that weighs something is recentred as before. A step that
+names an operand its op does not take is refused, and a step reads
+only a join made at its own point. The manifest records the steps,
+the cells each "min" bounded and the groups each recentre spared
+that lacked a year of the window.
 
 | key | type | default |
 | --- | --- | --- |

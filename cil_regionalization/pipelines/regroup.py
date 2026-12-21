@@ -501,9 +501,7 @@ def _plan_of(
         include_n_bin_members=warming is not None,
         # a window mean is never over fewer years than its window, and a
         # warming level's span is a window
-        whole_spans=(
-            warming is not None or cfg.stats.time_reduction == "window_mean"
-        ),
+        whole_spans=(warming is not None or cfg.stats.time_reduction == "window_mean"),
         n_workers=cfg.run.n_workers,
         regroup=RegroupSpec(
             kind=kind,

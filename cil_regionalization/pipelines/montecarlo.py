@@ -170,7 +170,6 @@ from cil_regionalization.stats import (
     _quantile_label,
     _warn_if_unweighted_models,
     PARTIAL_NAMED,
-    _plain,
     _window_label,
     check_quantile_method,
     check_summation,
@@ -2780,8 +2779,9 @@ def _steps_record(cfg: MonteCarloPipelineConfig) -> list[dict]:
 def _with_bounded(records: list[dict], reports: list[dict]) -> list[dict]:
     """``records`` with, for each "min" step, the cells whose value its
     bound took, over the leaves, and how many leaves had such cells, and
-    for each recentre with ``skip_zero`` the groups it left without a
-    value, over the leaves, and how many leaves had such groups."""
+    for each recentre with ``skip_zero`` the groups it spared that lacked
+    a year of the window, over the leaves, and how many leaves had such
+    groups."""
     out = []
     for record in records:
         if record["op"] == "min":
@@ -3732,9 +3732,7 @@ def _reduce_request(
         include_n_bin_members=warming is not None,
         # a window mean is never over fewer years than its window, and a
         # warming level's span is a window
-        whole_spans=(
-            warming is not None or cfg.stats.time_reduction == "window_mean"
-        ),
+        whole_spans=(warming is not None or cfg.stats.time_reduction == "window_mean"),
         n_workers=cfg.run.n_workers,
     )
     return request, reasons

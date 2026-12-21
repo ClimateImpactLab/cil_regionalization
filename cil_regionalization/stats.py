@@ -1474,8 +1474,8 @@ def partial_record(found) -> dict:
 
 
 def _plain(value):
-    """A value of a frame as JSON holds it."""
-    return value.item() if hasattr(value, "item") else value
+    """A numpy scalar as the Python value JSON writes."""
+    return value.item() if isinstance(value, np.generic) else value
 
 
 def whole_window_means(
