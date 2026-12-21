@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## v0.8.3
 
 - A recentre can take `skip_zero`, which spares a region whose ratio denominator is zero in every row from being refused for a missing year of the window.
 - A window mean is never taken over fewer years than its window. A member covering a window only in part at a unit is left out of that unit's statistics there, and `n_members` counts the members taken.
+- The tag v0.8.2 was put on a commit that declared 0.8.1, so a manifest written under it would have named 0.8.1. The tag is deleted, and no release takes the number 0.8.2.
 
 ## v0.8.1
 
