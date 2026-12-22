@@ -383,6 +383,12 @@ def _no_model_weights_at_the_path(root, raw):
     raw["stats"]["model_weights"] = str(root / "no_models.tsv")
 
 
+def _a_weighted_row_no_model_takes(root, raw):
+    (root / "models.tsv").write_text(
+        "model\tweight\nm1\t0.2\nm2\t0.5\nmodel_three\t0.2\nm4\t0.1\n"
+    )
+
+
 def _a_join_on_what_only_a_leaf_holds(root, raw):
     table = pd.read_parquet(root / "price.parquet").assign(sector="all")
     table.to_parquet(root / "price.parquet", index=False)
@@ -550,6 +556,11 @@ REFUSED = {
     "no model weights at the path": (
         _no_model_weights_at_the_path,
         r"the model weights at .*no_models\.tsv: ",
+    ),
+    "a row with weight that no model takes": (
+        _a_weighted_row_no_model_takes,
+        r"the model weights at .*models\.tsv: 1 row of the model weights file "
+        r".*models\.tsv is taken by no member: 'm4' with weight 0\.1\.",
     ),
     "a join on what only a leaf holds": (
         _a_join_on_what_only_a_leaf_holds,

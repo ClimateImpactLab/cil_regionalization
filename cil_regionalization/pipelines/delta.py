@@ -1123,7 +1123,7 @@ def _plan_model_weights(cfg: DeltaPipelineConfig, plan: DeltaPlan) -> None:
         weights = read_model_weights(
             cfg.stats.model_weights, table_names=cfg.stats.model_weight_names
         )
-        weights.check(members)
+        weights.check_whole(members)
     except (ValueError, OSError) as error:
         plan.refusals.append(f"the model weights at {cfg.stats.model_weights}: {error}")
         return
@@ -2280,12 +2280,13 @@ def _same_rows(one: pd.DataFrame, other: pd.DataFrame) -> bool:
 def _model_weights(stats: "DeltaStatsConfig", members: list[str]):
     """The weights table of ``stats`` and each member's weight, in the
     order of ``members``. Raises `DeltaRefused` where a member has no
-    row or the weights cannot mix."""
+    row, where a row whose weight is not zero is taken by no member, or
+    where the weights cannot mix."""
     try:
         weights = read_model_weights(
             stats.model_weights, table_names=stats.model_weight_names
         )
-        weights.check(members)
+        weights.check_whole(members)
     except (ValueError, OSError) as error:
         raise DeltaRefused(
             f"the model weights at {stats.model_weights}: {error}"
@@ -2361,17 +2362,13 @@ def _write_statistics(path: Path, pieces: list[pd.DataFrame]) -> None:
     leaf_format._replace(tmp, path)
 
 
-def _weights_record(stats: "DeltaStatsConfig", weights, members, by_member) -> dict:
+def _weights_record(weights, members: list[str], scenarios: int) -> dict:
+    """The table as `ModelWeights.record` gives it, as a Monte Carlo
+    manifest records it, for the leaves mixed: each member's once in each
+    of ``scenarios``. So it holds every row of the table, the rows no
+    member took under 'unmatched_rows'."""
     return {
-        "path": stats.model_weights,
-        "sha256": weights.sha256,
-        "rows": {
-            member: {
-                "row": stats.model_weight_names.get(member, member),
-                "weight": float(weight),
-            }
-            for member, weight in zip(members, by_member)
-        },
+        **weights.record(member for _ in range(scenarios) for member in members),
         "rescaled": "to sum to one over the models mixed in each target and window",
     }
 
@@ -2405,7 +2402,8 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
     pieces: list[pd.DataFrame] = []
     groups: list[dict] = []
     raised: list[dict] = []
-    for scenario in itertools.product(*(cfg.tree.expect[name] for name in others)):
+    scenarios = list(itertools.product(*(cfg.tree.expect[name] for name in others)))
+    for scenario in scenarios:
         normals = []
         for member in members:
             values = list(scenario)
@@ -2457,7 +2455,7 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
         },
         "mixed": {"level": level, "members": list(members)},
         "groups": groups,
-        "model_weights": _weights_record(cfg.stats, weights, members, by_member),
+        "model_weights": _weights_record(weights, members, len(scenarios)),
         "include_mean": cfg.stats.include_mean,
         "quantiles": list(cfg.stats.quantiles),
         "variance": "g V g' of the gradient at the target",
@@ -2600,7 +2598,8 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
     pieces: list[pd.DataFrame] = []
     groups: list[dict] = []
     raised: list[dict] = []
-    for scenario in itertools.product(*(said["expect"][name] for name in others)):
+    scenarios = list(itertools.product(*(said["expect"][name] for name in others)))
+    for scenario in scenarios:
         rows: Optional[pd.DataFrame] = None
         means, variances = [], []
         raised_in: tuple[list, list] = ([], [])
@@ -2686,7 +2685,7 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
         },
         "mixed": {"level": level, "members": list(members)},
         "groups": groups,
-        "model_weights": _weights_record(cfg.stats, weights, members, by_member),
+        "model_weights": _weights_record(weights, members, len(scenarios)),
         "include_mean": cfg.stats.include_mean,
         "quantiles": list(cfg.stats.quantiles),
         "variance": "g V g' of the gradient at the target",

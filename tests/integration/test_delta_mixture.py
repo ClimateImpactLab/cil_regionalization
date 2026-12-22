@@ -75,6 +75,12 @@ def inverted(weights, means, variances, q: float) -> float:
     return (lo + hi) / 2
 
 
+def one_model_table(root: Path) -> None:
+    """The table of a run of m2 alone, which takes its whole weight:
+    the three-model table would leave m1 and m3 weighing in no model."""
+    (root / "models.tsv").write_text("model\tweight\nm2\t0.5\n")
+
+
 def statistics(result) -> dict:
     """The statistics a run wrote, by target, window and statistic."""
     frame = pd.read_parquet(result.stats_path)
@@ -112,6 +118,7 @@ class TestTheMixture:
         raw = build(tmp_path)
         raw["tree"]["expect"]["gcm"] = ["m2"]
         raw["stats"]["model_weight_names"] = {}
+        one_model_table(tmp_path)
         result = delta.run_delta(config(raw), stage="all")
         ours = normals(tmp_path)
         said = statistics(result)
@@ -130,6 +137,7 @@ class TestTheMixture:
         raw = build(tmp_path)
         raw["tree"]["expect"]["gcm"] = ["m2"]
         raw["stats"]["model_weight_names"] = {}
+        one_model_table(tmp_path)
         result = delta.run_delta(config(raw), stage="all")
         said = statistics(result)
         matrix = read(stored(tmp_path), "vcv")
@@ -422,6 +430,11 @@ class TestTheReduceRefuses:
         [
             ("m1\t-0.2\nm2\t0.5\nmodel_three\t0.3\n", "models.tsv"),
             ("m1\t0\nm2\t0\nmodel_three\t0\n", "models.tsv"),
+            # a row with weight that none of the three takes
+            (
+                "m1\t0.2\nm2\t0.5\nmodel_three\t0.2\nm4\t0.1\n",
+                "taken by no member: 'm4' with weight 0.1.",
+            ),
         ],
     )
     def test_weights_that_cannot_mix(self, tmp_path, rows, said):
@@ -431,6 +444,17 @@ class TestTheReduceRefuses:
         reason = refused(raw)
         assert reason.startswith("the model weights at ") and said in reason
         assert not (tmp_path / "out" / "delta.parquet").exists()
+
+    def test_a_row_of_weight_zero_no_model_takes_passes_and_is_recorded(self, tmp_path):
+        """As agriculture's table holds access1-0* at 0.0 for a model its
+        tree lacks."""
+        raw = build(tmp_path)
+        (tmp_path / "models.tsv").write_text(
+            "model\tweight\nm1\t0.2\nm2\t0.5\nmodel_three\t0.3\nm4\t0\n"
+        )
+        delta.run_delta(config(raw), stage="all")
+        said = json.loads((tmp_path / "out" / "delta.manifest.json").read_text())
+        assert said["model_weights"]["unmatched_rows"] == {"m4": 0.0}
 
     def test_a_variance_below_zero(self, tmp_path):
         """A covariance that is not one: its quadratic form is negative
@@ -612,11 +636,16 @@ class TestTheManifest:
         assert said["model_weights"]["path"] == under_disk(
             raw["stats"]["model_weights"]
         )
-        assert said["model_weights"]["rows"] == {
-            "m1": {"row": "m1", "weight": 0.2},
-            "m2": {"row": "m2", "weight": 0.5},
-            "m3": {"row": "model_three", "weight": 0.3},
+        # as a Monte Carlo manifest records them: each member's row,
+        # weight and leaves mixed, and every row no member took
+        assert said["model_weights"]["members"] == {
+            "m1": {"row": "m1", "weight": 0.2, "n_leaves": 1},
+            "m2": {"row": "m2", "weight": 0.5, "n_leaves": 1},
+            "m3": {"row": "model_three", "weight": 0.3, "n_leaves": 1},
         }
+        assert said["model_weights"]["unmatched_rows"] == {}
+        assert said["model_weights"]["table_names"] == {"m3": "model_three"}
+        assert said["model_weights"]["table_names_unused"] == {}
         assert said["model_weights"]["rescaled"] == (
             "to sum to one over the models mixed in each target and window"
         )

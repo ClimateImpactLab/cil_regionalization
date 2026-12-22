@@ -67,7 +67,9 @@ by the SMME weights, one table for each RCP, on
 draw counts by its model's weight, and every batch of a model repeats
 it. Without weights every draw counts the same. Each model's row is
 matched by name, and `examples/model_weights/` declares the rows for
-the models whose names differ.
+the models whose names differ. The models of a run take the whole
+table: the weights are rescaled to sum to one, so a row with weight
+that no model takes is refused, and a row of weight zero passes.
 
 ## Quantiles
 

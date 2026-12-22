@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A model weights table is refused where a row whose weight is not zero is taken by none of the members whose leaves a run takes: by a reduce, a delta run and its total, a regroup and a combination, before any leaf is read. A model declared in `tree.expect` whose every leaf `tree.exclude` leaves out takes no row. The members' weights are rescaled to sum to one, so such a row's weight was spread over them in silence, as an rcp45 run given the rcp85 table under its row names spread `gfdl-esm2g_06`'s 0.04. A row of weight zero that no member takes passes, as agriculture's `access1-0*` does. A regroup that takes fewer models than its table weights is refused the same way. `ModelWeights.check_whole` makes the check, and `check` is as it was.
+- A delta run's and a total's statistics manifest record the model weights through `ModelWeights.record`, as a Monte Carlo manifest does: each member's row, weight and number of leaves, and every row no member took under `unmatched_rows`, beside `rescaled`. Their `rows` is gone.
+
 ## v0.8.3
 
 - A recentre can take `skip_zero`, which spares a region whose ratio denominator is zero in every row from being refused for a missing year of the window.

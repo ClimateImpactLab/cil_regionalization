@@ -2609,7 +2609,10 @@ def _model_dims(
 
 def _model_weights(cfg: MonteCarloPipelineConfig) -> Optional[ModelWeights]:
     """The model weights table, read once, or None if the config has
-    none. Raises if a declared value of the weight level has no row."""
+    none. Raises if a declared value of the weight level has no row, or
+    if a row whose weight is not zero is taken by none of the values the
+    leaves of the run hold, those `tree.exclude` leaves out every leaf of
+    taking no row."""
     if cfg.stats.model_weights is None:
         return None
     # The file is read here and nowhere else. The workers get these
@@ -2619,8 +2622,17 @@ def _model_weights(cfg: MonteCarloPipelineConfig) -> Optional[ModelWeights]:
         cfg.stats.model_weights, table_names=cfg.stats.model_weight_names
     )
     # fail before the run, not after it: every declared value of the
-    # weight level must have a row in the table, and one of its own
-    model_weights.check(cfg.tree.expect[cfg.stats.model_weight_level])
+    # weight level must have a row in the table, and one of its own, and
+    # the values the run's leaves hold must take every row that carries
+    # weight, so a model whose every leaf is excluded takes none
+    level = cfg.stats.model_weight_level
+    model_weights.check(cfg.tree.expect[level])
+    at = cfg.tree.levels.index(level)
+    held = {
+        leaf[at]
+        for leaf in declared_leaves(cfg.tree.levels, cfg.tree.expect, cfg.tree.exclude)
+    }
+    model_weights.check_whole([m for m in cfg.tree.expect[level] if m in held])
     return model_weights
 
 

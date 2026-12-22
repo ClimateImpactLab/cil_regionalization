@@ -407,7 +407,7 @@ def _plan_of(
         model_weights = read_model_weights(
             cfg.stats.model_weights, table_names=cfg.stats.model_weight_names
         )
-        model_weights.check(
+        model_weights.check_whole(
             list(dict.fromkeys(e["leaf"][weight_level] for e in entries))
         )
     time_col = cfg.stats.time_col

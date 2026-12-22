@@ -478,7 +478,7 @@ def _plan(cfg: CombinePipelineConfig):
         model_weights = read_model_weights(
             cfg.stats.model_weights, table_names=cfg.stats.model_weight_names
         )
-        model_weights.check(list(dict.fromkeys(m[weight_level] for m in members)))
+        model_weights.check_whole(list(dict.fromkeys(m[weight_level] for m in members)))
 
     time_col = cfg.stats.time_col
     windows = tuple((_window_label(lo, hi), lo, hi) for lo, hi in _windows(cfg))

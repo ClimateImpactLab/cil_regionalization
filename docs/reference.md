@@ -663,6 +663,22 @@ ModelWeights.check(members: Iterable[str]) -> None
 Raises if a member has no row in the table, naming the row
 each one comes closest to, or if two members take one row.
 
+#### `ModelWeights.check_whole`
+
+```python
+ModelWeights.check_whole(members: Iterable[str]) -> None
+```
+
+Raises as `check` does, and where a row whose weight is not
+zero is taken by none of ``members``, naming each such row with
+its weight. The members of a run take the whole weight of its
+table: their weights are rescaled to sum to one, so the weight of
+a row none of them takes would be spread over them in silence. A
+row of weight zero that no member takes passes, since it moves no
+weight. Call it once with the members a run declares, before any
+leaf is read. `record` and `attach` call `check` and not this, on
+the members of the leaves pooled, which can be fewer.
+
 #### `ModelWeights.weight_of`
 
 ```python

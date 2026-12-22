@@ -270,6 +270,20 @@ class TestTheBlocks:
 class TestMembers:
     FEWER = {"kumquat": ["k0", "k1"], "zeppelin": ["z0", "z1"]}
 
+    def test_a_row_with_weight_no_model_takes_is_refused(self, weights_dir, tmp_path):
+        """As a reduce with that table refuses it, before anything is
+        combined."""
+        stats = _model_weights(tmp_path)
+        pd.DataFrame(
+            {"model": ["z0", "z1", "z2", "z3"], "weight": [0.5, 0.3, 0.1, 0.1]}
+        ).to_csv(stats["model_weights"], sep="\t", index=False)
+        a = _leaves(tmp_path, "a", weights_dir)
+        b = _leaves(tmp_path, "b", weights_dir, scale=3.0, offset=5.0)
+        with pytest.raises(
+            ValueError, match=r"taken by no member: 'z3' with weight 0\.1\."
+        ):
+            _combine(_combine_raw(tmp_path, [("a", a), ("b", b)], stats=stats))
+
     def test_member_sets_that_differ_are_refused(self, weights_dir, tmp_path):
         a = _leaves(tmp_path, "a", weights_dir)
         b = _leaves(tmp_path, "b", weights_dir, levels=self.FEWER)
