@@ -6,7 +6,10 @@ trees. The gradient tree holds, for each region and year, the derivative
 of the impact with respect to each regression coefficient, with the
 coefficients' covariance and the variance the two give. The central
 tree holds the point estimate of the same run of the same model. Each
-has a histclim sibling where the run takes a difference.
+has a histclim sibling where the run takes a difference. Where the
+response is linear in the coefficients the config can declare that
+instead of a central tree, and the central value is the regression's
+coefficients times the gradient.
 
 The config declares both trees, the weights, the joins and steps that
 value a cell, the sources it leaves out, how a target with no people is
@@ -143,16 +146,38 @@ class TreeFiles(_Strict):
         return self
 
 
+class CentralFromCoefficients(_Strict):
+    """The central value of each region and year taken from the
+    gradient tree alone, as the regression's coefficients times the
+    gradient, where no tree of point estimates is read. That holds only
+    where the response is linear in the coefficients, each coefficient
+    times a term in which no coefficient enters, which is a property of
+    the model and not of the files: ``response = "linear"`` declares it,
+    and ``response_source`` says in words where the declaration comes
+    from. ``csvv`` is the regression's file. Its ``gamma`` line is the
+    coefficients, and every gradient file has to hold its ``gammavcv`` as
+    float32 for its covariance, or the leaf is refused. Its sha256 is
+    recorded."""
+
+    csvv: str = Field(min_length=1)
+    response: Literal["linear"]
+    response_source: str = Field(min_length=1)
+
+
 class DeltaTreeConfig(_Strict):
     """The two trees of a delta run. ``levels`` and ``expect`` are
     declared once and read by both, so the two cannot be declared apart,
     and the leaves are every combination of the values. ``gradient`` is
-    the delta-method tree and ``central`` the tree of point estimates."""
+    the delta-method tree and ``central`` the tree of point estimates.
+    ``central_from_coefficients`` takes the central value from the
+    gradient tree and the regression's coefficients in place of
+    ``central``, and a config declares one of the two."""
 
     levels: list[str] = Field(min_length=1)
     expect: dict[str, list[str]]
     gradient: TreeFiles
-    central: TreeFiles
+    central: Optional[TreeFiles] = None
+    central_from_coefficients: Optional[CentralFromCoefficients] = None
 
     @model_validator(mode="after")
     def _coherent(self) -> "DeltaTreeConfig":
@@ -166,6 +191,14 @@ class DeltaTreeConfig(_Strict):
                 raise ValueError(f"tree.expect.{level} must list at least one value")
             if len(set(values)) != len(values):
                 raise ValueError(f"tree.expect.{level} lists a value twice")
+        if (self.central is None) == (self.central_from_coefficients is None):
+            raise ValueError(
+                "tree declares both central and central_from_coefficients, or "
+                "neither. A run takes its central value from a tree of point "
+                "estimates or from the coefficients, and from one of the two."
+            )
+        if self.central is None:
+            return self
         one = self.gradient.subtract_filename is None
         other = self.central.subtract_filename is None
         if one != other:
@@ -184,16 +217,18 @@ class DeltaDataConfig(_Strict):
     total and "intensive" for a rate, and ``version`` the version of the
     sources. ``units_stated`` is what ``value_col`` states of its units,
     False where it states none, and a file that states anything else is
-    refused. ``units`` is what the values are. It is recorded, and
-    nothing is converted by it."""
+    refused. ``value_col`` and ``units_stated`` are of a central tree,
+    and a run that takes its central value from the coefficients reads
+    no such file and declares neither. ``units`` is what the values are.
+    It is recorded, and nothing is converted by it."""
 
     format: Literal["netcdf"]
     region_dim: str = Field(min_length=1)
     region_labels: str = Field(min_length=1)
-    value_col: str = Field(min_length=1)
+    value_col: Optional[str] = Field(default=None, min_length=1)
     kind: Literal["extensive", "intensive"]
     version: str = Field(min_length=1)
-    units_stated: UnitsStated
+    units_stated: Optional[UnitsStated] = None
     units: str = Field(min_length=1)
 
 
@@ -354,16 +389,40 @@ class DeltaPipelineConfig(_Strict):
     def read_paths(self) -> dict[str, Optional[str]]:
         """Every path the run reads, by the setting that names it. Each
         rooted one has to lie under a declared root."""
+        central = self.tree.central
+        coefficients = self.tree.central_from_coefficients
         return {
             "weights.dir": self.weights.dir,
             "tree.gradient.root": self.tree.gradient.root,
-            "tree.central.root": self.tree.central.root,
+            **({"tree.central.root": central.root} if central is not None else {}),
+            **(
+                {"tree.central_from_coefficients.csvv": coefficients.csvv}
+                if coefficients is not None
+                else {}
+            ),
             "stats.model_weights": self.stats.model_weights,
             **{f"the path of join {j.name!r}": j.path for j in self.join},
         }
 
     @model_validator(mode="after")
     def _coherent(self) -> "DeltaPipelineConfig":
+        declared = [
+            key
+            for key in ("value_col", "units_stated")
+            if getattr(self.data, key) is not None
+        ]
+        if self.tree.central is not None and len(declared) < 2:
+            raise ValueError(
+                "data.value_col and data.units_stated name the point estimate "
+                "in the central tree's files and what it states of its units, "
+                "and a run that reads tree.central declares both."
+            )
+        if self.tree.central is None and declared:
+            raise ValueError(
+                f"data declares {' and '.join(declared)}, which are of the "
+                f"files of a central tree, and the run takes its central value "
+                f"from tree.central_from_coefficients and reads no such file."
+            )
         if self.delta.gradient_col == self.data.value_col:
             raise ValueError(
                 f"delta.gradient_col and data.value_col are both "
@@ -547,6 +606,7 @@ def load_delta_config(path: str | Path) -> DeltaPipelineConfig:
         (data.get("weights"), "dir"),
         (tree.get("gradient"), "root"),
         (tree.get("central"), "root"),
+        (tree.get("central_from_coefficients"), "csvv"),
         (data.get("stats"), "model_weights"),
     ):
         resolve(block, key)
@@ -560,12 +620,14 @@ def load_delta_config(path: str | Path) -> DeltaPipelineConfig:
 @dataclass(frozen=True)
 class DeltaLeaf:
     """One combination of the levels, with its files in the two trees.
-    The histclim siblings are None where the run takes no difference."""
+    The histclim siblings are None where the run takes no difference,
+    and the central tree's files are None where the run takes its
+    central value from the coefficients."""
 
     values: tuple[str, ...]
     gradient: Path
     gradient_subtract: Optional[Path]
-    central: Path
+    central: Optional[Path]
     central_subtract: Optional[Path]
 
     @property
@@ -611,16 +673,19 @@ def resolve_delta_plan(cfg: DeltaPipelineConfig) -> DeltaPlan:
     leaves = []
     for values in itertools.product(*(tree.expect[level] for level in tree.levels)):
 
-        def at(files: TreeFiles, name: Optional[str]) -> Optional[Path]:
-            return None if name is None else Path(files.root).joinpath(*values, name)
+        def at(files: Optional[TreeFiles], name: Optional[str]) -> Optional[Path]:
+            if files is None or name is None:
+                return None
+            return Path(files.root).joinpath(*values, name)
 
+        central = tree.central
         leaves.append(
             DeltaLeaf(
                 values=tuple(values),
                 gradient=at(tree.gradient, tree.gradient.filename),
                 gradient_subtract=at(tree.gradient, tree.gradient.subtract_filename),
-                central=at(tree.central, tree.central.filename),
-                central_subtract=at(tree.central, tree.central.subtract_filename),
+                central=at(central, central and central.filename),
+                central_subtract=at(central, central and central.subtract_filename),
             )
         )
     years = sorted({y for lo, hi in cfg.stats.windows for y in range(lo, hi + 1)})
@@ -850,11 +915,113 @@ def _leaf_refusals(
     return refused
 
 
+@dataclass(frozen=True)
+class _Coefficients:
+    """The regression a run takes its central value from: the
+    coefficients, the hash its covariance has as float32 in a gradient
+    file, and the hash of the csvv's bytes."""
+
+    gamma: np.ndarray
+    covariance_sha256: str
+    sha256: str
+
+
+def _read_csvv(path: str) -> _Coefficients:
+    """The coefficients of the csvv at ``path``, from the line after
+    ``gamma``, and the hash of its ``gammavcv``, the lines after it, as
+    float32. Raises where the file has no such lines, where a value is
+    not a number, where the covariance is not square over the
+    coefficients, or where a coefficient is not finite."""
+    raw = Path(path).read_bytes()
+    lines = [line.strip() for line in raw.decode().splitlines()]
+
+    def after(name: str) -> int:
+        at = [i for i, line in enumerate(lines) if line == name]
+        if len(at) != 1:
+            raise ValueError(f"it has {len(at)} lines {name!r} and not one")
+        return at[0] + 1
+
+    def numbers(i: int) -> list[float]:
+        if i >= len(lines):
+            raise ValueError(f"it ends before line {i + 1}")
+        try:
+            return [float(x) for x in lines[i].split(",") if x.strip()]
+        except ValueError:
+            raise ValueError(
+                f"its line {i + 1} holds a value that is not a number"
+            ) from None
+
+    gamma = np.asarray(numbers(after("gamma")), dtype="float64")
+    start = after("gammavcv")
+    covariance = np.asarray(
+        [numbers(start + k) for k in range(len(gamma))], dtype="float64"
+    )
+    if not len(gamma) or covariance.shape != (len(gamma), len(gamma)):
+        raise ValueError(
+            f"its gammavcv is not square over the {len(gamma)} coefficients of its gamma"
+        )
+    bad = np.flatnonzero(~np.isfinite(gamma))
+    if bad.size:
+        raise ValueError(
+            f"its gamma is not finite in {bad.size} of its {len(gamma)} "
+            f"coefficients (first: the coefficient at {int(bad[0])})"
+        )
+    return _Coefficients(
+        gamma=gamma,
+        covariance_sha256=_covariance_sha256(covariance.astype("float32")),
+        sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def _coefficients_of(cfg: DeltaPipelineConfig) -> Optional[_Coefficients]:
+    """The regression of ``cfg``'s central value, or None where it reads
+    a central tree."""
+    declared = cfg.tree.central_from_coefficients
+    return None if declared is None else _read_csvv(declared.csvv)
+
+
+def _coefficient_refusals(
+    leaf: DeltaLeaf, facts: dict[str, dict], coefficients: _Coefficients
+) -> list[str]:
+    """Why ``leaf`` would be refused for a central value taken from
+    ``coefficients``, from what its gradient files state."""
+    refused = []
+    for what, fact in facts.items():
+        if "refused" in fact:
+            continue
+        where = f"leaf {leaf.name}: {what}, {fact['path']},"
+        n = len(coefficients.gamma)
+        if fact["coefficients"] != n:
+            refused.append(
+                f"{where} holds {fact['coefficients']} coefficients, and the "
+                f"csvv's gamma has {n}. The central value is the coefficients "
+                f"times the gradient, coefficient for coefficient."
+            )
+        elif fact["covariance_sha256"] != coefficients.covariance_sha256:
+            refused.append(
+                f"{where} holds a covariance that is not the csvv's gammavcv as "
+                f"float32. A gradient is of the regression whose covariance it "
+                f"holds, and its central value is taken from that regression's "
+                f"coefficients alone."
+            )
+    return refused
+
+
 def plan_delta(cfg: DeltaPipelineConfig) -> DeltaPlan:
     """The plan of ``cfg`` with what a run would be refused for, read from
     what every file states of itself and from the tables. No gradient is
     read and nothing is written."""
     plan = resolve_delta_plan(cfg)
+    regression = None
+    if cfg.tree.central_from_coefficients is not None:
+        try:
+            regression = _coefficients_of(cfg)
+        except (ValueError, OSError, UnicodeDecodeError) as error:
+            plan.refusals.append(
+                f"tree.central_from_coefficients.csvv, "
+                f"{cfg.tree.central_from_coefficients.csvv}, is refused, since "
+                f"{error}."
+            )
     present: list[tuple[DeltaLeaf, dict[str, Path]]] = []
     for leaf in plan.leaves:
         files = leaf.files()
@@ -900,6 +1067,8 @@ def plan_delta(cfg: DeltaPipelineConfig) -> DeltaPlan:
             what: described[_described_as(path, what)] for what, path in files.items()
         }
         plan.refusals += _leaf_refusals(cfg, leaf, facts, plan.years)
+        if regression is not None:
+            plan.refusals += _coefficient_refusals(leaf, facts, regression)
         read = [f for f in facts.values() if "refused" not in f]
         coefficients |= {f["coefficients"] for f in read if "coefficients" in f}
         covariances |= {
@@ -913,8 +1082,13 @@ def plan_delta(cfg: DeltaPipelineConfig) -> DeltaPlan:
                 f"The joins and the sources left out are checked against one "
                 f"set of regions."
             )
+    declared = cfg.tree.central_from_coefficients
     plan.notes.append(
         f"gradient tree {cfg.tree.gradient.root}, central tree {cfg.tree.central.root}"
+        if declared is None
+        else f"gradient tree {cfg.tree.gradient.root}, the central value the "
+        f"coefficients of {declared.csvv} times the gradient, the response "
+        f"declared {declared.response}"
     )
     if regions is None:
         return plan
@@ -1234,6 +1408,8 @@ class _Run:
     tables: list[JoinTable]
     # whether the table's partial coverage is taken, as the plan judged it
     allow_partial_coverage: bool = False
+    # the regression the central value is taken from, without a central tree
+    coefficients: Optional[_Coefficients] = None
     factors: dict = field(default_factory=dict)
 
 
@@ -1275,6 +1451,7 @@ def _set_up(cfg: DeltaPipelineConfig, years: list[int]) -> None:
         allow_partial_coverage=_partial_coverage_accepted(
             cfg.weights, artifact.partial_coverage
         ),
+        coefficients=_coefficients_of(cfg),
     )
 
 
@@ -1518,6 +1695,21 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
                     raise _LeafRefused(
                         "its two gradient files hold different covariances."
                     )
+        if run.coefficients is not None:
+            n = len(run.coefficients.gamma)
+            if covariance.shape[0] != n:
+                raise _LeafRefused(
+                    f"its gradient files hold {covariance.shape[0]} coefficients, "
+                    f"and the csvv's gamma has {n}. The central value is the "
+                    f"coefficients times the gradient, coefficient for coefficient."
+                )
+            if covariance_sha != run.coefficients.covariance_sha256:
+                raise _LeafRefused(
+                    "its gradient files hold a covariance that is not the csvv's "
+                    "gammavcv as float32. A gradient is of the regression whose "
+                    "covariance it holds, and its central value is taken from "
+                    "that regression's coefficients alone."
+                )
         left_out = {s.id for s in cfg.sources.left_out}
         keep = np.array([r not in left_out for r in regions])
         kept = [r for r in regions if r not in left_out]
@@ -1571,8 +1763,14 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
                     if f"the {tree} tree's histclim file" in parts
                     else parts[f"the {tree} tree's file"]
                 )
+                if f"the {tree} tree's file" in parts
+                else None
                 for tree in ("central", "gradient")
             )
+            if run.coefficients is not None:
+                # linear in the coefficients, so the central value of the
+                # difference is the coefficients times its gradient
+                central = (run.coefficients.gamma @ gradient)[None]
             # the central value rides as one more component, so that it
             # is valued, windowed and aggregated by the same arithmetic
             cell = np.concatenate([central, gradient])
@@ -1838,12 +2036,25 @@ def _declared(cfg: DeltaPipelineConfig) -> dict:
         "expect": cfg.tree.expect,
         "trees": {
             "gradient": cfg.tree.gradient.model_dump(exclude_none=True),
-            "central": cfg.tree.central.model_dump(exclude_none=True),
+            **(
+                {"central": cfg.tree.central.model_dump(exclude_none=True)}
+                if cfg.tree.central is not None
+                else {
+                    "central_from_coefficients": (
+                        cfg.tree.central_from_coefficients.model_dump()
+                    )
+                }
+            ),
         },
         "delta": cfg.delta.model_dump(),
-        "data": cfg.data.model_dump(),
+        # a run without a central tree declares nothing of its files
+        "data": cfg.data.model_dump(exclude_none=True),
         "units": {
-            "stated": cfg.data.units_stated,
+            **(
+                {"stated": cfg.data.units_stated}
+                if cfg.data.units_stated is not None
+                else {}
+            ),
             "declared": cfg.data.units,
             "gradient_stated": cfg.delta.gradient_units_stated,
         },
@@ -1916,6 +2127,17 @@ def _leaves_document(
             }
             for join in declared["joins"]
         ],
+        **(
+            {
+                "csvv": {
+                    "sha256": coefficients.sha256,
+                    "coefficients": len(coefficients.gamma),
+                    "gammavcv_float32_sha256": coefficients.covariance_sha256,
+                }
+            }
+            if (coefficients := _coefficients_of(cfg)) is not None
+            else {}
+        ),
         "source_coverage": {
             "unmatched": _listed(coverage.unmatched),
             "zero_weight": _listed(coverage.zero_weight),
@@ -2699,7 +2921,11 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
                 # what each tree was read as. Where it was is the run's
                 # leaves manifest's to say, under its own roots.
                 "trees": {
-                    name: {key: value for key, value in tree.items() if key != "root"}
+                    name: {
+                        key: value
+                        for key, value in tree.items()
+                        if key not in ("root", "csvv")
+                    }
                     for name, tree in run.said["trees"].items()
                 },
                 "units": run.said["units"],

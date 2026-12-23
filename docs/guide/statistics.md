@@ -96,3 +96,7 @@ draws. That is the delta method. Adding up draws of regions drawn
 independently would understate the spread of a total. So the gradients
 are summed with the weights first, and the variance is taken once, at
 the unit. `aggregate_gradient` and `delta_method` do those two steps.
+Where the response is linear in the coefficients, a delta run can take
+each region's central value as the coefficients times its gradient, and
+read no tree of point estimates. Its config declares that, and names
+the regression's csvv, under `[tree.central_from_coefficients]`.

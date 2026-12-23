@@ -2644,6 +2644,9 @@ The two trees of a delta run. ``levels`` and ``expect`` are
 declared once and read by both, so the two cannot be declared apart,
 and the leaves are every combination of the values. ``gradient`` is
 the delta-method tree and ``central`` the tree of point estimates.
+``central_from_coefficients`` takes the central value from the
+gradient tree and the regression's coefficients in place of
+``central``, and a config declares one of the two.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2666,7 +2669,7 @@ sibling whose values are taken off it.
 
 ### `[tree.central]`
 
-Required.
+Can be left out.
 
 Where one of a delta run's two trees is. A leaf's file is at
 ``root/<v1>/.../<vN>/filename``, and ``subtract_filename`` names the
@@ -2678,6 +2681,28 @@ sibling whose values are taken off it.
 | `filename` | str, not empty | required |
 | `subtract_filename` | str, not empty | not set |
 
+### `[tree.central_from_coefficients]`
+
+Can be left out.
+
+The central value of each region and year taken from the
+gradient tree alone, as the regression's coefficients times the
+gradient, where no tree of point estimates is read. That holds only
+where the response is linear in the coefficients, each coefficient
+times a term in which no coefficient enters, which is a property of
+the model and not of the files: ``response = "linear"`` declares it,
+and ``response_source`` says in words where the declaration comes
+from. ``csvv`` is the regression's file. Its ``gamma`` line is the
+coefficients, and every gradient file has to hold its ``gammavcv`` as
+float32 for its covariance, or the leaf is refused. Its sha256 is
+recorded.
+
+| key | type | default |
+| --- | --- | --- |
+| `csvv` | str, not empty | required |
+| `response` | "linear" | required |
+| `response_source` | str, not empty | required |
+
 ### `[data]`
 
 Required.
@@ -2688,18 +2713,20 @@ estimate in the central tree's files. ``kind`` is "extensive" for a
 total and "intensive" for a rate, and ``version`` the version of the
 sources. ``units_stated`` is what ``value_col`` states of its units,
 False where it states none, and a file that states anything else is
-refused. ``units`` is what the values are. It is recorded, and
-nothing is converted by it.
+refused. ``value_col`` and ``units_stated`` are of a central tree,
+and a run that takes its central value from the coefficients reads
+no such file and declares neither. ``units`` is what the values are.
+It is recorded, and nothing is converted by it.
 
 | key | type | default |
 | --- | --- | --- |
 | `format` | "netcdf" | required |
 | `region_dim` | str, not empty | required |
 | `region_labels` | str, not empty | required |
-| `value_col` | str, not empty | required |
+| `value_col` | str, not empty | not set |
 | `kind` | "extensive" or "intensive" | required |
 | `version` | str, not empty | required |
-| `units_stated` | false or str | required |
+| `units_stated` | false or str | not set |
 | `units` | str, not empty | required |
 
 ### `[weights]`
