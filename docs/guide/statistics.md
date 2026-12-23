@@ -99,4 +99,7 @@ the unit. `aggregate_gradient` and `delta_method` do those two steps.
 Where the response is linear in the coefficients, a delta run can take
 each region's central value as the coefficients times its gradient, and
 read no tree of point estimates. Its config declares that, and names
-the regression's csvv, under `[tree.central_from_coefficients]`.
+the regression's csvv, under `[tree.central_from_coefficients]`. A
+delta run of a share, of GDP say, takes each year's ratio at the unit,
+its regions' dollars summed over their GDP summed, and then the mean of
+those ratios over the window.

@@ -2711,7 +2711,13 @@ What the files of the two trees hold. ``format``, ``region_dim``
 and ``region_labels`` are of both trees. ``value_col`` is the point
 estimate in the central tree's files. ``kind`` is "extensive" for a
 total and "intensive" for a rate, and ``version`` the version of the
-sources. ``units_stated`` is what ``value_col`` states of its units,
+sources. ``kind = "ratio"`` divides a total by a total, both summed
+to the target with the same weights, year by year: ``denominator_col``
+names the [[join]] that holds each region's denominator, and the
+leaf holds the mean over a window of each year's ratio, with the mean
+of the target's denominator beside it. A window with a year whose
+denominator sums to zero has no ratio there, and is left out for that
+target. ``units_stated`` is what ``value_col`` states of its units,
 False where it states none, and a file that states anything else is
 refused. ``value_col`` and ``units_stated`` are of a central tree,
 and a run that takes its central value from the coefficients reads
@@ -2724,7 +2730,8 @@ It is recorded, and nothing is converted by it.
 | `region_dim` | str, not empty | required |
 | `region_labels` | str, not empty | required |
 | `value_col` | str, not empty | not set |
-| `kind` | "extensive" or "intensive" | required |
+| `kind` | "extensive" or "intensive" or "ratio" | required |
+| `denominator_col` | str, not empty | not set |
 | `version` | str, not empty | required |
 | `units_stated` | false or str | not set |
 | `units` | str, not empty | required |

@@ -21,7 +21,10 @@ The aggregate takes each leaf to its targets. It values every cell
 before the weights, takes the mean over each window, and writes for
 each target and window the central value and the gradient, so that a
 variance is formed from the gradient at the target and never summed
-over regions. The central value goes through `apply_weights`, which
+over regions. A ratio, a valued impact over a denominator such as GDP,
+is taken year by year, each target's numerators summed over its
+denominators summed, and a window's share and gradient are the means
+of those over its years. The central value goes through `apply_weights`, which
 decides the targets, and the gradient through `aggregate_gradient`,
 and a leaf is refused where the two give the central value two sums.
 
@@ -59,7 +62,10 @@ from pydantic import Field, model_validator
 from cil_regionalization import leaves as leaf_format
 from cil_regionalization.apply import (
     _KIND_TO_DIRECTION,
+    DENOMINATOR_COLUMN,
+    NUMERATOR_COLUMN,
     SHARE_COLUMN,
+    ZERO_DENOMINATOR,
     _check_version_agreement,
     _load_hashed,
     WeightsArtifact,
@@ -215,7 +221,13 @@ class DeltaDataConfig(_Strict):
     and ``region_labels`` are of both trees. ``value_col`` is the point
     estimate in the central tree's files. ``kind`` is "extensive" for a
     total and "intensive" for a rate, and ``version`` the version of the
-    sources. ``units_stated`` is what ``value_col`` states of its units,
+    sources. ``kind = "ratio"`` divides a total by a total, both summed
+    to the target with the same weights, year by year: ``denominator_col``
+    names the [[join]] that holds each region's denominator, and the
+    leaf holds the mean over a window of each year's ratio, with the mean
+    of the target's denominator beside it. A window with a year whose
+    denominator sums to zero has no ratio there, and is left out for that
+    target. ``units_stated`` is what ``value_col`` states of its units,
     False where it states none, and a file that states anything else is
     refused. ``value_col`` and ``units_stated`` are of a central tree,
     and a run that takes its central value from the coefficients reads
@@ -226,10 +238,25 @@ class DeltaDataConfig(_Strict):
     region_dim: str = Field(min_length=1)
     region_labels: str = Field(min_length=1)
     value_col: Optional[str] = Field(default=None, min_length=1)
-    kind: Literal["extensive", "intensive"]
+    kind: Literal["extensive", "intensive", "ratio"]
+    denominator_col: Optional[str] = Field(default=None, min_length=1)
     version: str = Field(min_length=1)
     units_stated: Optional[UnitsStated] = None
     units: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _denominator(self) -> "DeltaDataConfig":
+        if self.kind == "ratio" and self.denominator_col is None:
+            raise ValueError(
+                "data.kind = 'ratio' names its denominator in "
+                "data.denominator_col, the [[join]] whose value each region's "
+                "numerator is set over, both summed to the target alike."
+            )
+        if self.kind != "ratio" and self.denominator_col is not None:
+            raise ValueError(
+                f"data.denominator_col is a ratio's, and data.kind is {self.kind!r}."
+            )
+        return self
 
 
 class SourceLeftOut(_Strict):
@@ -474,6 +501,12 @@ class DeltaPipelineConfig(_Strict):
             raise ValueError(
                 f"targets.people {self.targets.people!r} is not a join. It "
                 f"names the [[join]] that counts a target's people."
+            )
+        denominator = self.data.denominator_col
+        if denominator is not None and denominator not in names:
+            raise ValueError(
+                f"data.denominator_col {denominator!r} is not a join. It names "
+                f"the [[join]] that holds each region's denominator."
             )
         return self
 
@@ -1174,7 +1207,7 @@ def _plan_sources(
             )
     # In a rate a source with no weight has no say, as it should have
     # none. In a total its value is in no target's sum.
-    if coverage.zero_weight and cfg.data.kind == "extensive":
+    if coverage.zero_weight and cfg.data.kind in ("extensive", "ratio"):
         first = [i[0] for i in sorted(coverage.zero_weight)[:3]]
         plan.refusals.append(
             f"{at}: {len(coverage.zero_weight)} of the weights' sources have no "
@@ -1195,7 +1228,7 @@ def _policies(cfg: DeltaPipelineConfig) -> SourceUnitPolicies:
     rate."""
     return SourceUnitPolicies(
         on_unmatched=cfg.policies.on_unmatched,
-        on_zero_weight="error" if cfg.data.kind == "extensive" else "skip",
+        on_zero_weight="error" if cfg.data.kind in ("extensive", "ratio") else "skip",
         on_absent_from_data=cfg.policies.on_absent_from_data,
     )
 
@@ -1261,7 +1294,7 @@ def _plan_joins(
     run needs that a table has no value for. The joins key on the
     sources of ``artifact``."""
     (source_key,) = artifact.schema.source_units.key_columns
-    computing = {step.by for step in cfg.step} | {cfg.targets.people}
+    computing = _computing(cfg)
     level_rows = pd.DataFrame(
         [leaf.values for leaf in plan.leaves], columns=cfg.tree.levels
     )
@@ -1426,7 +1459,12 @@ def _leaves_manifest_path(cfg: DeltaPipelineConfig) -> Path:
 
 def _computing(cfg: DeltaPipelineConfig) -> set[str]:
     """The joins whose value the run computes with."""
-    return {step.by for step in cfg.step if step.by is not None} | {cfg.targets.people}
+    denominator = cfg.data.denominator_col
+    return (
+        {step.by for step in cfg.step if step.by is not None}
+        | {cfg.targets.people}
+        | ({denominator} if denominator is not None else set())
+    )
 
 
 def _set_up(cfg: DeltaPipelineConfig, years: list[int]) -> None:
@@ -1585,6 +1623,264 @@ def _ids(frame: pd.DataFrame, id_fields: list[str]) -> list[tuple]:
 def _listed(keys) -> list[list]:
     """Target keys as a manifest lists them, sorted."""
     return [list(key) for key in sorted(keys)]
+
+
+def _window_means(
+    run: _Run,
+    cells: np.ndarray,
+    kept: list[str],
+    used: list[int],
+    used_names: list[str],
+    left_out: set[str],
+    labels: list[str],
+):
+    """A leaf of a total or a rate taken to its targets: each cell's mean
+    over each window, its central value by `apply_weights` and its
+    gradient by `aggregate_gradient`, which have to give the central
+    value one sum. Gives the central value and weight share of each
+    target and window, the widest apart the two sums were, what
+    `apply_weights` left out, the targets' key types, each target's
+    windows of the gradient and the number of partial targets."""
+    cfg, artifact = run.cfg, run.artifact
+    id_fields = list(artifact.schema.id_fields)
+    (source_key,) = artifact.schema.source_units.key_columns
+    in_weights = set(artifact.frame[source_key])
+    n_coefficients = cells.shape[1] - 1
+    windowed = np.stack(
+        [window_gradient(cells, run.years, window) for window in cfg.stats.windows]
+    )
+    data = pd.DataFrame(
+        {
+            source_key: np.tile(np.asarray(kept, dtype=object), len(labels)),
+            "window": np.repeat(np.asarray(labels, dtype=object), len(kept)),
+            "value": windowed[:, 0, :].reshape(-1),
+        }
+    )
+    try:
+        applied = apply_weights(
+            artifact,
+            data,
+            kind=cfg.data.kind,
+            weight=cfg.weights.weight,
+            data_version=cfg.data.version,
+            value_col="value",
+            policies=_policies(cfg),
+            restrict_to_sources=[(s,) for s in sorted(in_weights - left_out)],
+            allow_partial_coverage=run.allow_partial_coverage,
+        )
+    except ValueError as error:
+        raise _LeafRefused(str(error)) from error
+    central = applied.frame
+
+    stacked = windowed[:, :, used].reshape(-1, len(used))
+    targets, aggregated = aggregate_gradient(
+        artifact,
+        used_names,
+        stacked,
+        weight=cfg.weights.weight,
+        normalize=cfg.data.kind == "intensive",
+    )
+    by_gradient = dict(
+        zip(
+            _ids(targets, id_fields),
+            aggregated.reshape(len(targets), len(labels), 1 + n_coefficients),
+        )
+    )
+    by_weights: dict[tuple, dict[str, tuple[float, float]]] = {}
+    for key, label, value, share in zip(
+        _ids(central, id_fields),
+        central["window"],
+        central["value"],
+        central[SHARE_COLUMN],
+    ):
+        by_weights.setdefault(key, {})[label] = (float(value), float(share))
+    apart = sorted(set(by_gradient) ^ set(by_weights))
+    if apart:
+        one = "aggregate_gradient" if apart[0] in by_gradient else "apply_weights"
+        raise _LeafRefused(
+            f"target {apart[0]} is a target of {one} and not of the other, "
+            f"one of {len(apart)} such. The gradient is aggregated by "
+            f"aggregate_gradient and the central value by apply_weights, and "
+            f"the two have to keep the same targets."
+        )
+    worst_tie = 0.0
+    for key in sorted(by_weights):
+        for w, label in enumerate(labels):
+            ours, theirs = float(by_gradient[key][w, 0]), by_weights[key][label][0]
+            size = max(abs(ours), abs(theirs))
+            apart_by = abs(ours - theirs) / size if size else 0.0
+            if not apart_by <= TWO_AGGREGATIONS_TOLERANCE:
+                raise _LeafRefused(
+                    f"target {key} in window {label}: the central value is "
+                    f"{ours!r} by aggregate_gradient and {theirs!r} by "
+                    f"apply_weights, a relative difference of {apart_by:.1e}, "
+                    f"over the tolerance of {TWO_AGGREGATIONS_TOLERANCE:.0e}. "
+                    f"The gradient is aggregated by the first and the targets "
+                    f"are decided by the second, so a leaf where they differ "
+                    f"is not written."
+                )
+            worst_tie = max(worst_tie, apart_by)
+
+    return (
+        by_weights,
+        worst_tie,
+        applied.targets.left_out,
+        {f: central[f].dtype for f in id_fields},
+        by_gradient,
+        len(applied.targets.partial),
+    )
+
+
+@dataclass
+class _RatioWindows:
+    """A ratio leaf's targets and windows. ``by_weights`` holds each
+    target's share and least weight share by window, ``gradients`` its
+    gradient and ``denominators`` its denominator's mean, only for the
+    windows whose every year has a ratio. ``short`` lists the targets and
+    windows that lack one, with the years that have one."""
+
+    by_weights: dict
+    gradients: dict
+    denominators: dict
+    short: list
+    left_out: dict
+    worst: float
+    id_types: dict
+
+
+def _ratio_windows(
+    run: _Run,
+    cells: np.ndarray,
+    denominator: np.ndarray,
+    kept: list[str],
+    used: list[int],
+    sources: list[str],
+    labels: list[str],
+) -> _RatioWindows:
+    """A ratio leaf taken to its targets, a window at a time: the window's
+    years stacked, once through `apply_weights`, which gives each target's
+    ratio, two sums and weight share in each year, and once through
+    `aggregate_gradient`, which gives each year's summed gradient beside
+    the two sums again. The two have to give each sum one value. A
+    year's gradient is its summed gradient over its summed denominator,
+    and a window's share and gradient are their means over its years,
+    its weight share the least of its years'. ``cells`` is the valued
+    cells by year, component and source, the central value first, and
+    ``denominator`` each source's denominator by year."""
+    cfg, artifact = run.cfg, run.artifact
+    id_fields = list(artifact.schema.id_fields)
+    (source_key,) = artifact.schema.source_units.key_columns
+    time_col, name = cfg.stats.time_col, cfg.data.denominator_col
+    n_components = cells.shape[1]
+    used_names = [kept[i] for i in used]
+    found = _RatioWindows({}, {}, {}, [], {}, 0.0, {})
+    for (lo, hi), label in zip(cfg.stats.windows, labels):
+        rows = [i for i, year in enumerate(run.years) if lo <= year <= hi]
+        years = [run.years[i] for i in rows]
+        data = pd.DataFrame(
+            {
+                source_key: np.tile(np.asarray(kept, dtype=object), len(rows)),
+                time_col: np.repeat(np.asarray(years, dtype="int64"), len(kept)),
+                "value": cells[rows, 0, :].reshape(-1),
+                name: denominator[rows].reshape(-1),
+            }
+        )
+        try:
+            applied = apply_weights(
+                artifact,
+                data,
+                kind="ratio",
+                weight=cfg.weights.weight,
+                data_version=cfg.data.version,
+                value_col="value",
+                denominator_col=name,
+                policies=_policies(cfg),
+                restrict_to_sources=[(s,) for s in sources],
+                allow_partial_coverage=run.allow_partial_coverage,
+            )
+        except ValueError as error:
+            raise _LeafRefused(str(error)) from error
+        for reason, keys in applied.targets.left_out.items():
+            # a target whose every year lacks a ratio is a short window
+            if reason != ZERO_DENOMINATOR:
+                found.left_out.setdefault(reason, set()).update(keys)
+        parts = applied.parts
+        # each year's components with its denominator after them, by source
+        stacked = np.concatenate(
+            [cells[rows][:, :, used], denominator[rows][:, None, used]], axis=1
+        ).reshape(len(rows) * (n_components + 1), len(used))
+        targets, aggregated = aggregate_gradient(
+            artifact, used_names, stacked, weight=cfg.weights.weight
+        )
+        aggregated = aggregated.reshape(len(targets), len(rows), n_components + 1)
+        keys = _ids(targets, id_fields)
+        at = {key: t for t, key in enumerate(keys)}
+        by_row = _ids(parts, id_fields)
+        apart = sorted(set(at) ^ set(by_row))
+        if apart:
+            one = "aggregate_gradient" if apart[0] in at else "apply_weights"
+            raise _LeafRefused(
+                f"target {apart[0]} is a target of {one} and not of the other "
+                f"in window {label}, one of {len(apart)} such. The gradient is "
+                f"aggregated by aggregate_gradient and the ratio by "
+                f"apply_weights, and the two have to keep the same targets."
+            )
+        t_of = np.array([at[key] for key in by_row], dtype="int64")
+        y_of = pd.Index(years).get_indexer(parts[time_col].to_numpy())
+        shape = (len(keys), len(rows))
+        sums = {}
+        for column in ("value", SHARE_COLUMN, NUMERATOR_COLUMN, DENOMINATOR_COLUMN):
+            held = np.full(shape, np.nan)
+            held[t_of, y_of] = parts[column].to_numpy(dtype="float64")
+            sums[column] = held
+        for what, ours, theirs in (
+            ("numerator", aggregated[:, :, 0], sums[NUMERATOR_COLUMN]),
+            ("denominator", aggregated[:, :, -1], sums[DENOMINATOR_COLUMN]),
+        ):
+            size = np.maximum(np.abs(ours), np.abs(theirs))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                apart_by = np.where(size > 0, np.abs(ours - theirs) / size, 0.0)
+            over = ~(apart_by <= TWO_AGGREGATIONS_TOLERANCE)
+            if over.any():
+                t, y = (int(i) for i in np.argwhere(over)[0])
+                raise _LeafRefused(
+                    f"target {keys[t]} in year {years[y]} of window {label}: "
+                    f"the {what} is {float(ours[t, y])!r} by aggregate_gradient "
+                    f"and {float(theirs[t, y])!r} by apply_weights, a relative "
+                    f"difference of {float(apart_by[t, y]):.1e}, over the "
+                    f"tolerance of {TWO_AGGREGATIONS_TOLERANCE:.0e}. The "
+                    f"gradient is aggregated by the first and the ratio by the "
+                    f"second, so a leaf where they differ is not written."
+                )
+            found.worst = max(found.worst, float(apart_by.max(initial=0.0)))
+        summed = sums[DENOMINATOR_COLUMN]
+        ratio_held = np.isfinite(summed) & (summed != 0)
+        whole = ratio_held.all(axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            gradient = (aggregated[:, :, 1:-1] / summed[:, :, None]).mean(axis=1)
+        share = sums["value"].mean(axis=1)
+        least = sums[SHARE_COLUMN].min(axis=1)
+        mean_denominator = summed.mean(axis=1)
+        for t, key in enumerate(keys):
+            if not whole[t]:
+                found.short.append(
+                    {
+                        "target": list(key),
+                        "window": label,
+                        "years": int(ratio_held[t].sum()),
+                        "of": len(rows),
+                    }
+                )
+                continue
+            found.by_weights.setdefault(key, {})[label] = (
+                float(share[t]),
+                float(least[t]),
+            )
+            found.gradients.setdefault(key, {})[label] = gradient[t]
+            found.denominators.setdefault(key, {})[label] = float(mean_denominator[t])
+        found.id_types = {f: parts[f].dtype for f in id_fields}
+    found.short.sort(key=lambda row: (row["target"], labels.index(row["window"])))
+    return found
 
 
 def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
@@ -1779,89 +2075,33 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
                 cell = cell * operand if step.op == "multiply" else cell / operand
             cells[y] = cell
     labels = [_window_label(lo, hi) for lo, hi in cfg.stats.windows]
-    windowed = np.stack(
-        [window_gradient(cells, run.years, window) for window in cfg.stats.windows]
-    )
-    del cells
-
     weighted = artifact.frame[
         artifact.frame[weight_column(cfg.weights.weight)].notna()
         & (artifact.frame[weight_column(cfg.weights.weight)] != 0)
     ]
     in_weights = set(artifact.frame[source_key])
-    data = pd.DataFrame(
-        {
-            source_key: np.tile(np.asarray(kept, dtype=object), len(labels)),
-            "window": np.repeat(np.asarray(labels, dtype=object), len(kept)),
-            "value": windowed[:, 0, :].reshape(-1),
-        }
-    )
-    try:
-        applied = apply_weights(
-            artifact,
-            data,
-            kind=cfg.data.kind,
-            weight=cfg.weights.weight,
-            data_version=cfg.data.version,
-            value_col="value",
-            policies=_policies(cfg),
-            restrict_to_sources=[(s,) for s in sorted(in_weights - left_out)],
-            allow_partial_coverage=run.allow_partial_coverage,
-        )
-    except ValueError as error:
-        raise _LeafRefused(str(error)) from error
-    central = applied.frame
-
     used = [i for i, r in enumerate(kept) if r in in_weights]
     used_names = [kept[i] for i in used]
-    stacked = windowed[:, :, used].reshape(-1, len(used))
-    targets, aggregated = aggregate_gradient(
-        artifact,
-        used_names,
-        stacked,
-        weight=cfg.weights.weight,
-        normalize=cfg.data.kind == "intensive",
-    )
-    by_gradient = dict(
-        zip(
-            _ids(targets, id_fields),
-            aggregated.reshape(len(targets), len(labels), 1 + n_coefficients),
+    if cfg.data.kind == "ratio":
+        ratio = _ratio_windows(
+            run,
+            cells,
+            factors[cfg.data.denominator_col],
+            kept,
+            used,
+            sorted(in_weights - left_out),
+            labels,
         )
-    )
-    by_weights: dict[tuple, dict[str, tuple[float, float]]] = {}
-    for key, label, value, share in zip(
-        _ids(central, id_fields),
-        central["window"],
-        central["value"],
-        central[SHARE_COLUMN],
-    ):
-        by_weights.setdefault(key, {})[label] = (float(value), float(share))
-    apart = sorted(set(by_gradient) ^ set(by_weights))
-    if apart:
-        one = "aggregate_gradient" if apart[0] in by_gradient else "apply_weights"
-        raise _LeafRefused(
-            f"target {apart[0]} is a target of {one} and not of the other, "
-            f"one of {len(apart)} such. The gradient is aggregated by "
-            f"aggregate_gradient and the central value by apply_weights, and "
-            f"the two have to keep the same targets."
+        del cells
+        by_weights = ratio.by_weights
+        worst_tie = ratio.worst
+        left_by_weights = ratio.left_out
+        id_types = ratio.id_types
+    else:
+        by_weights, worst_tie, left_by_weights, id_types, by_gradient, partial = (
+            _window_means(run, cells, kept, used, used_names, left_out, labels)
         )
-    worst_tie = 0.0
-    for key in sorted(by_weights):
-        for w, label in enumerate(labels):
-            ours, theirs = float(by_gradient[key][w, 0]), by_weights[key][label][0]
-            size = max(abs(ours), abs(theirs))
-            apart_by = abs(ours - theirs) / size if size else 0.0
-            if not apart_by <= TWO_AGGREGATIONS_TOLERANCE:
-                raise _LeafRefused(
-                    f"target {key} in window {label}: the central value is "
-                    f"{ours!r} by aggregate_gradient and {theirs!r} by "
-                    f"apply_weights, a relative difference of {apart_by:.1e}, "
-                    f"over the tolerance of {TWO_AGGREGATIONS_TOLERANCE:.0e}. "
-                    f"The gradient is aggregated by the first and the targets "
-                    f"are decided by the second, so a leaf where they differ "
-                    f"is not written."
-                )
-            worst_tie = max(worst_tie, apart_by)
+        del cells
 
     # the two measures of a target's people, over the targets kept so far
     people = factors[cfg.targets.people].sum(axis=0)[used]
@@ -1895,26 +2135,47 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
         if fed <= left_out
     ]
     left = {
-        **{
-            reason: _listed(keys)
-            for reason, keys in applied.targets.left_out.items()
-            if keys
-        },
+        **{reason: _listed(keys) for reason, keys in left_by_weights.items() if keys},
         **({EVERY_SOURCE_LEFT_OUT: emptied} if emptied else {}),
         **({NO_PEOPLE: _listed(decides)} if decides else {}),
     }
 
-    frame = pd.DataFrame(
-        [
-            (*key, label, *by_weights[key][label])
+    if cfg.data.kind == "ratio":
+        # a target and window whose window has a year without a ratio has
+        # no row
+        held = [
+            (key, label)
             for key in kept_targets
             for label in labels
-        ],
-        columns=id_fields + ["window", "value", SHARE_COLUMN],
-    ).astype({f: central[f].dtype for f in id_fields})
-    gradients = np.array(
-        [by_gradient[key][w, 1:] for key in kept_targets for w in range(len(labels))]
-    ).reshape(len(frame), n_coefficients)
+            if label in by_weights[key]
+        ]
+        frame = pd.DataFrame(
+            [
+                (*key, label, *by_weights[key][label], ratio.denominators[key][label])
+                for key, label in held
+            ],
+            columns=id_fields + ["window", "value", SHARE_COLUMN, DENOMINATOR_COLUMN],
+        ).astype(id_types)
+        gradients = np.array(
+            [ratio.gradients[key][label] for key, label in held]
+        ).reshape(len(frame), n_coefficients)
+        partial = len({key for key, label in held if by_weights[key][label][1] < 1.0})
+    else:
+        frame = pd.DataFrame(
+            [
+                (*key, label, *by_weights[key][label])
+                for key in kept_targets
+                for label in labels
+            ],
+            columns=id_fields + ["window", "value", SHARE_COLUMN],
+        ).astype(id_types)
+        gradients = np.array(
+            [
+                by_gradient[key][w, 1:]
+                for key in kept_targets
+                for w in range(len(labels))
+            ]
+        ).reshape(len(frame), n_coefficients)
     path = run.folder.joinpath(*leaf.values[:-1], f"{leaf.values[-1]}.parquet")
     record = {
         "format": LEAF_FORMAT,
@@ -1935,7 +2196,7 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
         "targets": {
             "asked": int(artifact.frame.groupby(id_fields, sort=False).ngroups),
             "kept": len(kept_targets),
-            "partial": len(applied.targets.partial),
+            "partial": partial,
             "left_out": left,
             "no_people": {
                 "decided_by": cfg.targets.no_people_by,
@@ -1944,6 +2205,7 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
                 "by_join_only": _listed(none_by_join - none_by_weights),
                 "by_weights_only": _listed(none_by_weights - none_by_join),
             },
+            **({"short_windows": ratio.short} if cfg.data.kind == "ratio" else {}),
         },
         "seconds": {
             "read": round(reading, 3),
@@ -2400,12 +2662,14 @@ def _written_run(manifest_path: Path) -> _WrittenRun:
 class _Normals:
     """One leaf as the normals of its rows. It holds the rows' keys
     with their weight share, each row's mean and variance, and which
-    rows had a variance raised to zero."""
+    rows had a variance raised to zero. A ratio's leaf holds each row's
+    denominator too, None in a leaf of another kind."""
 
     rows: pd.DataFrame
     mean: np.ndarray
     variance: np.ndarray
     raised: np.ndarray
+    denominator: Optional[np.ndarray] = None
 
 
 def _normals(run: _WrittenRun, values: list[str]) -> _Normals:
@@ -2424,7 +2688,10 @@ def _normals(run: _WrittenRun, values: list[str]) -> _Normals:
         .to_numpy()
         .reshape(table.num_rows, entry["coefficients"])
     )
-    keys = [c for c in frame.columns if c not in ("value", SHARE_COLUMN)]
+    # a ratio's denominator is a value of its row, and no key
+    keys = [
+        c for c in frame.columns if c not in ("value", SHARE_COLUMN, DENOMINATOR_COLUMN)
+    ]
     try:
         variance, raised = gradient_functions.variances_at_targets(
             gradient, run.covariances[entry["covariance"]]
@@ -2442,7 +2709,20 @@ def _normals(run: _WrittenRun, values: list[str]) -> _Normals:
         mean=frame["value"].to_numpy(dtype="float64"),
         variance=variance,
         raised=raised,
+        denominator=(
+            frame[DENOMINATOR_COLUMN].to_numpy(dtype="float64")
+            if DENOMINATOR_COLUMN in frame
+            else None
+        ),
     )
+
+
+def _one_denominator(one: _Normals, other: _Normals) -> bool:
+    """Whether two leaves' rows have one denominator, bit for bit, or
+    neither has one."""
+    if one.denominator is None or other.denominator is None:
+        return one.denominator is None and other.denominator is None
+    return one.denominator.tobytes() == other.denominator.tobytes()
 
 
 def _raised_rows(
@@ -2661,6 +2941,14 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
             values = list(scenario)
             values.insert(mixed_at, member)
             normals.append(_normals(run, values))
+            if not _one_denominator(normals[-1], normals[0]):
+                raise DeltaRefused(
+                    f"the models of {'/'.join(scenario)} do not share their "
+                    f"denominators: {member} gives another denominator than "
+                    f"{members[0]} in a target and window. A ratio's "
+                    f"denominator is the scenario's and not a model's, and a "
+                    f"mixture of shares of other denominators is no share of one."
+                )
             if not _same_rows(normals[-1].rows, normals[0].rows):
                 raise DeltaRefused(
                     f"the models of {'/'.join(scenario)} do not keep the same "
@@ -2735,7 +3023,7 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
 
 TOTAL_KIND = "delta total statistics"
 # What two runs have to share for their leaves to be summed.
-_SHARED = ("levels", "expect", "windows", "data", "weights")
+_SHARED = ("levels", "expect", "windows", "data", "weights", "denominator")
 
 
 @dataclass
@@ -2750,8 +3038,11 @@ def _shared(said: dict) -> dict:
     """What a run's leaves manifest says of the things two summed runs
     have to share. They are the levels and their values, the windows,
     the kind of value with its sources' version, and the weights table,
-    by its hash and not by its folder."""
+    by its hash and not by its folder, and a ratio's denominator, the
+    join by its name, keys, fixed values, value column and hash."""
     weights = said["weights"]
+    name = said["data"].get("denominator_col")
+    joins = {join["name"]: join for join in said.get("joins", [])}
     return {
         "levels": said["levels"],
         "expect": said["expect"],
@@ -2762,6 +3053,14 @@ def _shared(said: dict) -> dict:
             "normalization": weights["normalization"],
             "table": weights["sha256"]["table"],
         },
+        "denominator": (
+            None
+            if name is None
+            else {
+                key: joins.get(name, {}).get(key)
+                for key in ("name", "keys", "fixed", "value", "sha256")
+            }
+        ),
     }
 
 
@@ -2868,6 +3167,12 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
                     f"and {runs[1].manifest_path} keeps {len(other.rows)}, or "
                     f"other ones. A sum over the targets one run keeps is not "
                     f"the total of either."
+                )
+            if not _one_denominator(one, other):
+                raise DeltaRefused(
+                    f"leaf {'/'.join(values)}: the two runs' shares are not of "
+                    f"one denominator, bit for bit, in every target and window. "
+                    f"Two shares add only over one denominator."
                 )
             if rows is None:
                 rows = one.rows
