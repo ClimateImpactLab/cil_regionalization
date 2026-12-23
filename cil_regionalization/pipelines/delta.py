@@ -89,8 +89,10 @@ from cil_regionalization.roots import (
     under_roots,
 )
 from cil_regionalization.pipelines.montecarlo import (
+    PipelineWeightsRef,
     RunConfig,
-    WeightsRef,
+    _accepted,
+    _partial_coverage_accepted,
     _read_toml,
     _resolved,
 )
@@ -315,6 +317,9 @@ class DeltaPipelineConfig(_Strict):
     a ``[delta]`` table. One run takes one pair of trees and one weights
     table.
 
+    ``[weights]`` is the montecarlo pipeline's, with the partial
+    coverage it accepts of its table under ``[weights.partial_coverage]``,
+    and is judged by the same code before any leaf is read.
     ``[[join]]`` and ``[[step]]`` are the montecarlo pipeline's, and
     value each cell before the weights. A gradient passes only through a
     step that scales every cell by a number that does not depend on the
@@ -327,7 +332,7 @@ class DeltaPipelineConfig(_Strict):
     delta: DeltaNames
     tree: DeltaTreeConfig
     data: DeltaDataConfig
-    weights: WeightsRef
+    weights: PipelineWeightsRef
     join: list[JoinConfig] = Field(default_factory=list)
     step: list[StepConfig] = Field(default_factory=list)
     sources: SourcesConfig = Field(default_factory=SourcesConfig)
@@ -1056,6 +1061,19 @@ def _plan_weights(
         f"weights {cfg.weights.dir}: {artifact.normalization}, "
         f"{len(artifact.frame[ids].drop_duplicates())} targets, source key {keys[0]}"
     )
+    # a table whose targets hold some source units in part is taken only
+    # as the config declares, and the plan says so before a leaf is read
+    try:
+        if _partial_coverage_accepted(cfg.weights, artifact.partial_coverage):
+            declared = cfg.weights.partial_coverage
+            plan.notes.append(
+                f"weights {cfg.weights.dir}: "
+                f"{artifact.partial_coverage['count']} source units held in part "
+                f"by the targets, accepted as weights.partial_coverage declares "
+                f"(count = {declared.count}, smallest = {declared.smallest:g})"
+            )
+    except ValueError as error:
+        plan.refusals.append(f"the weights at {cfg.weights.dir}: {error}")
     return artifact
 
 
@@ -1214,6 +1232,8 @@ class _Run:
     folder: Path
     artifact: WeightsArtifact
     tables: list[JoinTable]
+    # whether the table's partial coverage is taken, as the plan judged it
+    allow_partial_coverage: bool = False
     factors: dict = field(default_factory=dict)
 
 
@@ -1252,6 +1272,9 @@ def _set_up(cfg: DeltaPipelineConfig, years: list[int]) -> None:
         folder=_leaves_dir(cfg) / cfg.output.stem,
         artifact=artifact,
         tables=tables,
+        allow_partial_coverage=_partial_coverage_accepted(
+            cfg.weights, artifact.partial_coverage
+        ),
     )
 
 
@@ -1585,6 +1608,7 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
             value_col="value",
             policies=_policies(cfg),
             restrict_to_sources=[(s,) for s in sorted(in_weights - left_out)],
+            allow_partial_coverage=run.allow_partial_coverage,
         )
     except ValueError as error:
         raise _LeafRefused(str(error)) from error
@@ -1823,7 +1847,8 @@ def _declared(cfg: DeltaPipelineConfig) -> dict:
             "declared": cfg.data.units,
             "gradient_stated": cfg.delta.gradient_units_stated,
         },
-        "weights": cfg.weights.model_dump(),
+        # the partial coverage accepted only where the config declares it
+        "weights": cfg.weights.model_dump(exclude_none=True),
         "joins": [
             {
                 "name": join.name,
@@ -1849,7 +1874,12 @@ def _as_declared(manifest: dict, declared: dict) -> dict:
     what the aggregate read and added to it."""
     said = {key: manifest.get(key) for key in declared}
     if isinstance(said["weights"], dict):
-        said["weights"] = {key: said["weights"].get(key) for key in declared["weights"]}
+        # a partial coverage the leaves were written under is declared
+        # whether or not the config declares one
+        keys = [*declared["weights"]]
+        if "partial_coverage" in said["weights"] and "partial_coverage" not in keys:
+            keys.append("partial_coverage")
+        said["weights"] = {key: said["weights"].get(key) for key in keys}
     if isinstance(said["joins"], list) and declared["joins"]:
         said["joins"] = [
             {key: join.get(key) for key in declared["joins"][0]}
@@ -2461,6 +2491,7 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
         "variance": "g V g' of the gradient at the target",
         "negative_variance_tolerance": NEGATIVE_VARIANCE_TOLERANCE,
         "variances_raised_to_zero": _raised_record(raised, len(members)),
+        **_accepted(cfg.weights),
         "package_versions": collect_package_versions(),
     }
     manifest = leaf_format.write_document(
