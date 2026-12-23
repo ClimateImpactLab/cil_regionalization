@@ -87,6 +87,39 @@ class ModelWeights:
                 f"{_listed(names)}{more}. Each member needs a row of its own."
             )
 
+    def check_whole(self, members: Iterable[str]) -> None:
+        """Raises as `check` does, and where a row whose weight is not
+        zero is taken by none of ``members``, naming each such row with
+        its weight. The members of a run take the whole weight of its
+        table: their weights are rescaled to sum to one, so the weight of
+        a row none of them takes would be spread over them in silence. A
+        row of weight zero that no member takes passes, since it moves no
+        weight. Call it once with the members a run declares, before any
+        leaf is read. `record` and `attach` call `check` and not this, on
+        the members of the leaves pooled, which can be fewer."""
+        members = list(dict.fromkeys(members))
+        self.check(members)
+        taken = {self._row_of(member) for member in members}
+        untaken = [
+            f"{name!r} with weight {weight:g}"
+            for row, (name, weight) in enumerate(zip(self.names, self.weights))
+            if row not in taken and weight != 0
+        ]
+        if untaken:
+            shown = untaken[:5] + (
+                [f"{len(untaken) - 5} more"] if len(untaken) > 5 else []
+            )
+            rows = "1 row" if len(untaken) == 1 else f"{len(untaken)} rows"
+            raise ValueError(
+                f"{rows} of the model weights file {self.path} "
+                f"{'is' if len(untaken) == 1 else 'are'} taken by no member: "
+                f"{_listed(shown, quote=False)}. The members' weights are "
+                f"rescaled to sum to one, so that weight would be spread over "
+                f"them in silence. Give the run the table of its own members, "
+                f"or the members the table weights. A row of weight zero that "
+                f"no member takes passes."
+            )
+
     def _unmatched(self, absent: list[str]) -> str:
         shown = []
         for member in absent[:5]:

@@ -663,6 +663,22 @@ ModelWeights.check(members: Iterable[str]) -> None
 Raises if a member has no row in the table, naming the row
 each one comes closest to, or if two members take one row.
 
+#### `ModelWeights.check_whole`
+
+```python
+ModelWeights.check_whole(members: Iterable[str]) -> None
+```
+
+Raises as `check` does, and where a row whose weight is not
+zero is taken by none of ``members``, naming each such row with
+its weight. The members of a run take the whole weight of its
+table: their weights are rescaled to sum to one, so the weight of
+a row none of them takes would be spread over them in silence. A
+row of weight zero that no member takes passes, since it moves no
+weight. Call it once with the members a run declares, before any
+leaf is read. `record` and `attach` call `check` and not this, on
+the members of the leaves pooled, which can be fewer.
+
 #### `ModelWeights.weight_of`
 
 ```python
@@ -2584,6 +2600,9 @@ The config of a delta run, read by `cilreg pipeline` when it has
 a ``[delta]`` table. One run takes one pair of trees and one weights
 table.
 
+``[weights]`` is the montecarlo pipeline's, with the partial
+coverage it accepts of its table under ``[weights.partial_coverage]``,
+and is judged by the same code before any leaf is read.
 ``[[join]]`` and ``[[step]]`` are the montecarlo pipeline's, and
 value each cell before the weights. A gradient passes only through a
 step that scales every cell by a number that does not depend on the
@@ -2625,6 +2644,9 @@ The two trees of a delta run. ``levels`` and ``expect`` are
 declared once and read by both, so the two cannot be declared apart,
 and the leaves are every combination of the values. ``gradient`` is
 the delta-method tree and ``central`` the tree of point estimates.
+``central_from_coefficients`` takes the central value from the
+gradient tree and the regression's coefficients in place of
+``central``, and a config declares one of the two.
 
 | key | type | default |
 | --- | --- | --- |
@@ -2647,7 +2669,7 @@ sibling whose values are taken off it.
 
 ### `[tree.central]`
 
-Required.
+Can be left out.
 
 Where one of a delta run's two trees is. A leaf's file is at
 ``root/<v1>/.../<vN>/filename``, and ``subtract_filename`` names the
@@ -2659,6 +2681,28 @@ sibling whose values are taken off it.
 | `filename` | str, not empty | required |
 | `subtract_filename` | str, not empty | not set |
 
+### `[tree.central_from_coefficients]`
+
+Can be left out.
+
+The central value of each region and year taken from the
+gradient tree alone, as the regression's coefficients times the
+gradient, where no tree of point estimates is read. That holds only
+where the response is linear in the coefficients, each coefficient
+times a term in which no coefficient enters, which is a property of
+the model and not of the files: ``response = "linear"`` declares it,
+and ``response_source`` says in words where the declaration comes
+from. ``csvv`` is the regression's file. Its ``gamma`` line is the
+coefficients, and every gradient file has to hold its ``gammavcv`` as
+float32 for its covariance, or the leaf is refused. Its sha256 is
+recorded.
+
+| key | type | default |
+| --- | --- | --- |
+| `csvv` | str, not empty | required |
+| `response` | "linear" | required |
+| `response_source` | str, not empty | required |
+
 ### `[data]`
 
 Required.
@@ -2667,33 +2711,66 @@ What the files of the two trees hold. ``format``, ``region_dim``
 and ``region_labels`` are of both trees. ``value_col`` is the point
 estimate in the central tree's files. ``kind`` is "extensive" for a
 total and "intensive" for a rate, and ``version`` the version of the
-sources. ``units_stated`` is what ``value_col`` states of its units,
+sources. ``kind = "ratio"`` divides a total by a total, both summed
+to the target with the same weights, year by year: ``denominator_col``
+names the [[join]] that holds each region's denominator, and the
+leaf holds the mean over a window of each year's ratio, with the mean
+of the target's denominator beside it. A window with a year whose
+denominator sums to zero has no ratio there, and is left out for that
+target. ``units_stated`` is what ``value_col`` states of its units,
 False where it states none, and a file that states anything else is
-refused. ``units`` is what the values are. It is recorded, and
-nothing is converted by it.
+refused. ``value_col`` and ``units_stated`` are of a central tree,
+and a run that takes its central value from the coefficients reads
+no such file and declares neither. ``units`` is what the values are.
+It is recorded, and nothing is converted by it.
 
 | key | type | default |
 | --- | --- | --- |
 | `format` | "netcdf" | required |
 | `region_dim` | str, not empty | required |
 | `region_labels` | str, not empty | required |
-| `value_col` | str, not empty | required |
-| `kind` | "extensive" or "intensive" | required |
+| `value_col` | str, not empty | not set |
+| `kind` | "extensive" or "intensive" or "ratio" | required |
+| `denominator_col` | str, not empty | not set |
 | `version` | str, not empty | required |
-| `units_stated` | false or str | required |
+| `units_stated` | false or str | not set |
 | `units` | str, not empty | required |
 
 ### `[weights]`
 
 Required.
 
-Where the weights artifact lives and which weight to apply.
+The weights of a pipeline run, which applies them to each leaf.
+
+A table built against targets that do not hold every source unit
+whole records the units they hold in part, by the share of each
+unit's own area that lies in the targets. Such a unit's weights sum
+to one over that part, so its whole value goes to the targets it
+meets. A run is refused on a table that records any, unless
+``partial_coverage`` declares how many it accepts and how small a
+share, and the table holds no more and none smaller.
 
 | key | type | default |
 | --- | --- | --- |
 | `dir` | str, not empty | required |
 | `stem` | str | "weights" |
 | `weight` | str, not empty | required |
+
+### `[weights.partial_coverage]`
+
+Can be left out.
+
+The partial coverage a run accepts of its weights table.
+``count`` is the most source units the table may record as partly
+covered by its targets, and ``smallest`` the least share of its own
+area any of them may have in them. A table with more such units, or
+with one of a smaller share, is refused, so the declaration is of
+the table that was looked at and another is met again.
+
+| key | type | default |
+| --- | --- | --- |
+| `count` | int, at least 1 | required |
+| `smallest` | float, at least 0, at most 1 | required |
 
 ### `[[join]]`
 

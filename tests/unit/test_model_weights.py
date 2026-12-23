@@ -276,6 +276,57 @@ class TestMatching:
             weights.weight_of("ACCESS1-3")
 
 
+class TestWhole:
+    """The members a run declares take every row that carries weight."""
+
+    def test_a_row_with_weight_no_member_takes_is_refused_by_name(self, tmp_path):
+        """An rcp45 run with the rcp85 configs' row names on the rcp85
+        table: every member has a row, so `check` passes it, and the row
+        gfdl-esm2g_06 with weight 0.04 is taken by none. Went red under
+        the mutation that skips the rows no member takes."""
+        table = _table(
+            tmp_path,
+            models=["mri-cgcm3*", "inmcm4*", "gfdl-esm2g_06"],
+            weights=[0.56, 0.4, 0.04],
+        )
+        weights = read_model_weights(table)
+        weights.check(["mri-cgcm3*", "inmcm4*"])
+        with pytest.raises(ValueError) as error:
+            weights.check_whole(["mri-cgcm3*", "inmcm4*"])
+        assert str(error.value) == (
+            f"1 row of the model weights file {table} is taken by no member: "
+            f"'gfdl-esm2g_06' with weight 0.04. The members' weights are "
+            f"rescaled to sum to one, so that weight would be spread over them "
+            f"in silence. Give the run the table of its own members, or the "
+            f"members the table weights. A row of weight zero that no member "
+            f"takes passes."
+        )
+
+    def test_a_row_of_weight_zero_no_member_takes_passes(self, tmp_path):
+        """Agriculture's rcp85 table holds access1-0* at 0.0 for a model
+        its tree lacks, as this one does. Went red under the mutation
+        that refuses every row no member takes, which would refuse the
+        rebuild of its 36 tables."""
+        weights = read_model_weights(_table(tmp_path), table_names=NAMES)
+        weights.check_whole(MEMBERS)
+        assert weights.record(MEMBERS)["unmatched_rows"] == {"access1-0*": 0.0}
+
+    def test_it_refuses_what_check_refuses(self, tmp_path):
+        weights = read_model_weights(_table(tmp_path))
+        with pytest.raises(ValueError, match="5 members have no row"):
+            weights.check_whole(MEMBERS)
+
+    def test_past_five_the_refusal_counts_the_rest(self, tmp_path):
+        models = [f"m{i}" for i in range(8)]
+        weights = read_model_weights(_table(tmp_path, models, [0.125] * 8))
+        with pytest.raises(
+            ValueError,
+            match=r"7 rows of .* are taken by no member: 'm1' with weight "
+            r"0\.125, .* and 2 more\.",
+        ):
+            weights.check_whole(["m0", "m0"])
+
+
 class TestRecord:
     def test_it_counts_leaves_and_lists_the_rows_left_over(self, tmp_path):
         """Failed with each member counted once, and with the rows left

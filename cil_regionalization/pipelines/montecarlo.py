@@ -1636,7 +1636,9 @@ def resolve_plan(cfg: MonteCarloPipelineConfig, stage: Stage = "all") -> Pipelin
         # only as the config declares, and the plan says so before a leaf
         # is read
         try:
-            _partial_coverage_accepted(cfg, _recorded_partial_coverage(cfg))
+            _partial_coverage_accepted(
+                cfg.weights, _recorded_partial_coverage(cfg.weights)
+            )
         except ValueError as error:
             refusals.append(str(error))
     return PipelinePlan(
@@ -1815,7 +1817,7 @@ def _aggregation(
         "reduce": stage == "all" and not by_blocks,
         # judged here once, before any leaf is read
         "allow_partial_coverage": _partial_coverage_accepted(
-            cfg, artifact.partial_coverage if artifact is not None else None
+            cfg.weights, artifact.partial_coverage if artifact is not None else None
         ),
         "artifact_sha256": artifact_sha256,
         "join_sha256": [t.sha256 for t in join_tables],
@@ -2330,12 +2332,12 @@ def _from_folder(path: Optional[Path], folder: Path) -> Optional[str]:
     return None if path is None else Path(path).relative_to(folder).as_posix()
 
 
-def _accepted(cfg: MonteCarloPipelineConfig) -> dict:
-    """What a manifest records of the partial coverage the config
-    accepts of its weights table, and nothing where it declares none.
-    What the table itself records is in the table's own manifest, which
-    the run's manifest names by its hash."""
-    declared = cfg.weights.partial_coverage if cfg.weights is not None else None
+def _accepted(weights: Optional[PipelineWeightsRef]) -> dict:
+    """What a manifest records of the partial coverage a config accepts
+    of its weights table, by its ``weights``, and nothing where it
+    declares none. What the table itself records is in the table's own
+    manifest, which the run's manifest names by its hash."""
+    declared = weights.partial_coverage if weights is not None else None
     if declared is None:
         return {}
     return {"partial_coverage_accepted": declared.model_dump()}
@@ -2365,7 +2367,7 @@ def _made_by(cfg: MonteCarloPipelineConfig, identity: dict) -> dict:
         "aggregation": identity,
         "aggregation_digest": leaf_format.canonical_digest(identity),
         **_paths(cfg),
-        **_accepted(cfg),
+        **_accepted(cfg.weights),
     }
 
 
@@ -2609,7 +2611,10 @@ def _model_dims(
 
 def _model_weights(cfg: MonteCarloPipelineConfig) -> Optional[ModelWeights]:
     """The model weights table, read once, or None if the config has
-    none. Raises if a declared value of the weight level has no row."""
+    none. Raises if a declared value of the weight level has no row, or
+    if a row whose weight is not zero is taken by none of the values the
+    leaves of the run hold, those `tree.exclude` leaves out every leaf of
+    taking no row."""
     if cfg.stats.model_weights is None:
         return None
     # The file is read here and nowhere else. The workers get these
@@ -2619,8 +2624,17 @@ def _model_weights(cfg: MonteCarloPipelineConfig) -> Optional[ModelWeights]:
         cfg.stats.model_weights, table_names=cfg.stats.model_weight_names
     )
     # fail before the run, not after it: every declared value of the
-    # weight level must have a row in the table, and one of its own
-    model_weights.check(cfg.tree.expect[cfg.stats.model_weight_level])
+    # weight level must have a row in the table, and one of its own, and
+    # the values the run's leaves hold must take every row that carries
+    # weight, so a model whose every leaf is excluded takes none
+    level = cfg.stats.model_weight_level
+    model_weights.check(cfg.tree.expect[level])
+    at = cfg.tree.levels.index(level)
+    held = {
+        leaf[at]
+        for leaf in declared_leaves(cfg.tree.levels, cfg.tree.expect, cfg.tree.exclude)
+    }
+    model_weights.check_whole([m for m in cfg.tree.expect[level] if m in held])
     return model_weights
 
 
@@ -2941,18 +2955,19 @@ def _artifact_sha256(weights_dir: str, stem: str) -> dict[str, str]:
     }
 
 
-def _recorded_partial_coverage(cfg: MonteCarloPipelineConfig) -> Optional[dict]:
+def _recorded_partial_coverage(weights: PipelineWeightsRef) -> Optional[dict]:
     """The table's own record of the source units its targets hold in
-    part, read from its manifest. None where the manifest is not there,
-    which the run meets when it loads the table."""
-    path = Path(cfg.weights.dir) / f"{cfg.weights.stem}.manifest.json"
+    part, read from the manifest of the table ``weights`` names. None
+    where the manifest is not there, which the run meets when it loads
+    the table."""
+    path = Path(weights.dir) / f"{weights.stem}.manifest.json"
     if not path.is_file():
         return None
     return json.loads(path.read_text()).get("partial_coverage")
 
 
 def _partial_coverage_accepted(
-    cfg: MonteCarloPipelineConfig, record: Optional[dict]
+    weights: Optional[PipelineWeightsRef], record: Optional[dict]
 ) -> bool:
     """Whether the weights are applied to a table that records source
     units its targets hold in part, which is so where ``record``, the
@@ -2960,7 +2975,7 @@ def _partial_coverage_accepted(
     many and as small a share. Raises where the table records some and
     the config declares nothing, fewer, or a larger smallest share. A
     table that records none is applied as it is, whatever the config
-    declares."""
+    declares. A Monte Carlo run and a delta run decide it here alike."""
     count = (record or {}).get("count", 0)
     if not count:
         return False
@@ -2978,7 +2993,7 @@ def _partial_coverage_accepted(
         f"the weights table records {count} source units that its targets hold "
         f"in part, below {record.get('threshold')} of their own area{named}"
     )
-    declared = cfg.weights.partial_coverage
+    declared = weights.partial_coverage if weights is not None else None
     if declared is None:
         floor = math.floor((smallest or 0.0) * 1000) / 1000
         raise ValueError(
@@ -3192,7 +3207,7 @@ def _leaves_start(
         **({"stores": [store.record for store in plan.stores]} if plan.stores else {}),
         # recorded, and never compared
         **_paths(cfg),
-        **_accepted(cfg),
+        **_accepted(cfg.weights),
         "leaves": [
             {
                 "leaf": list(leaf.values),

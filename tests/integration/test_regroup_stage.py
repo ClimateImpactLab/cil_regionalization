@@ -860,6 +860,30 @@ class TestFewerLeaves:
         record = _manifest(root / "fewer")["model_weights_record"]
         assert "z1" not in json.dumps(record)
 
+    def test_a_row_with_weight_no_model_taken_takes_is_refused(self, setup):
+        """A regroup's members are those of the leaves it takes. So one
+        that leaves out a model its table weights is refused, as a reduce
+        with that table would be, and one that takes every model is not."""
+        root = setup["root"]
+        states, _ = _aggregate(setup, "extensive")
+        table = root / "model_weights.tsv"
+        table.write_text(
+            "quantile\tmodel\tweight\n1\tz0\t0.25\n1\tz1\t0.25\n1\tz2\t0.5\n"
+        )
+        weighted = _stats(
+            model_weights=str(table),
+            model_weight_level="zeppelin",
+            quantile_method="inverted_cdf",
+        )
+        assert not _regroup(
+            _regroup_cfg(states, root / "every", stats=weighted)
+        ).stats.empty
+        with pytest.raises(
+            ValueError,
+            match=r"taken by no member: 'z1' with weight 0\.25\.",
+        ):
+            _regroup(_narrowed(states, root / "fewer", stats=weighted))
+
     def test_a_leaf_it_does_not_take_is_not_read(self, setup):
         root = setup["root"]
         states, _ = _aggregate(setup, "extensive")

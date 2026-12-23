@@ -145,6 +145,8 @@ class TestTheTotal:
         for raw in (one, other):
             raw["tree"]["expect"]["gcm"] = ["m2"]
             raw["stats"]["model_weight_names"] = {}
+            # the table of its one model, which takes its whole weight
+            Path(raw["stats"]["model_weights"]).write_text("model\tweight\nm2\t0.5\n")
             delta.run_delta(config(raw), stage="aggregate")
         total = {
             "roots": ROOTS,
@@ -296,10 +298,12 @@ class TestTheDeclaration:
         assert said["groups"] == [
             {"rcp": "rcp85", "iam": "low", "ssp": "SSP3", "n_models": 3, "rows": 6}
         ]
-        assert said["model_weights"]["rows"]["m3"] == {
+        assert said["model_weights"]["members"]["m3"] == {
             "row": "model_three",
             "weight": 0.3,
+            "n_leaves": 1,
         }
+        assert said["model_weights"]["unmatched_rows"] == {}
 
 
 # for each model the first run and then the second, by the rows raised
@@ -429,6 +433,10 @@ class TestTwoRunsThatDiffer:
                 lambda raw: (
                     raw["tree"]["expect"].__setitem__("gcm", ["m1", "m2"]),
                     raw["stats"].__setitem__("model_weight_names", {}),
+                    # the table of its own two models
+                    Path(raw["stats"]["model_weights"]).write_text(
+                        "model\tweight\nm1\t0.2\nm2\t0.5\n"
+                    ),
                 ),
                 "expect",
             ),

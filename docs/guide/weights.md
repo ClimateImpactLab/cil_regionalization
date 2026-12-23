@@ -54,7 +54,10 @@ Weights exist for two versions of GADM, on Zenodo for
 [GADM 4.1](https://doi.org/10.5281/zenodo.21935431). Their units and
 keys differ, so results on one cannot be compared with the other.
 GADM 4.1 draws coastlines differently from the impact regions, so some
-coastal regions are only partly covered.
+coastal regions are only partly covered. A Monte Carlo run and a delta
+run take such a table only where the config declares, under
+`[weights.partial_coverage]`, how many such units it accepts and how
+small a share.
 
 ## Making your own weights
 

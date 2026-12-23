@@ -67,7 +67,9 @@ by the SMME weights, one table for each RCP, on
 draw counts by its model's weight, and every batch of a model repeats
 it. Without weights every draw counts the same. Each model's row is
 matched by name, and `examples/model_weights/` declares the rows for
-the models whose names differ.
+the models whose names differ. The models of a run take the whole
+table: the weights are rescaled to sum to one, so a row with weight
+that no model takes is refused, and a row of weight zero passes.
 
 ## Quantiles
 
@@ -94,3 +96,10 @@ draws. That is the delta method. Adding up draws of regions drawn
 independently would understate the spread of a total. So the gradients
 are summed with the weights first, and the variance is taken once, at
 the unit. `aggregate_gradient` and `delta_method` do those two steps.
+Where the response is linear in the coefficients, a delta run can take
+each region's central value as the coefficients times its gradient, and
+read no tree of point estimates. Its config declares that, and names
+the regression's csvv, under `[tree.central_from_coefficients]`. A
+delta run of a share, of GDP say, takes each year's ratio at the unit,
+its regions' dollars summed over their GDP summed, and then the mean of
+those ratios over the window.

@@ -482,6 +482,42 @@ class TestStatisticMethods:
         with pytest.raises(ValueError, match="summation='legacy'.*Use 'fast'"):
             self._cfg(*args, summation="legacy")
 
+    def test_a_row_with_weight_no_model_takes_is_refused_before_the_run(
+        self, weights_dir, tmp_path
+    ):
+        """A table that weights a model the tree does not have, as the
+        rcp85 table holds gfdl-esm2g_06 for an rcp45 run. It ran before,
+        with that weight spread over the three models in silence; a row
+        of weight zero still passes."""
+        tree = tmp_path / "tree"
+        _build_tree(tree, _LEVELS)
+        args = (weights_dir, tree)
+        options = dict(quantiles=[0.5, 0.95], quantile_method="inverted_cdf")
+        with pytest.raises(
+            ValueError,
+            match=r"1 row of the model weights file .* is taken by no member: "
+            r"'z3' with weight 0\.1\.",
+        ):
+            run_pipeline(
+                self._cfg(
+                    *args,
+                    tmp_path / "out",
+                    **options,
+                    **self._table(tmp_path, weights=(0.5, 0.3, 0.1, 0.1)),
+                )
+            )
+        assert not (tmp_path / "out").exists()
+        zero = run_pipeline(
+            self._cfg(
+                *args,
+                tmp_path / "zero",
+                **options,
+                **self._table(tmp_path, weights=(0.6, 0.3, 0.1, 0.0)),
+            )
+        )
+        manifest = json.loads(Path(zero.paths["manifest"]).read_text())
+        assert manifest["model_weights_record"]["unmatched_rows"] == {"z3": 0.0}
+
     def test_linear_with_model_weights_is_refused_when_the_config_is_read(
         self, weights_dir, tmp_path
     ):
@@ -1926,15 +1962,45 @@ class TestModelWeights:
         assert record["sha256"] == hashlib.sha256(original).hexdigest()
         assert [m["weight"] for m in record["members"].values()] == [0.6, 0.3, 0.1]
 
-    def test_the_manifest_records_the_members_attached(self, weights_dir, tmp_path):
-        """Every leaf of z2 is excluded, so z2 is declared and has a row
-        but no leaf was given its weight. It is listed with the rows no
-        member matched, next to a model the tree does not have."""
+    def test_a_model_whose_every_leaf_is_excluded_takes_no_row(
+        self, weights_dir, tmp_path
+    ):
+        """z2 is declared and has a row, and every leaf of z2 is excluded,
+        as a config copied from rcp85 can keep a model rcp45 lacks and
+        exclude its cells. Its weight would be spread over z0 and z1, so
+        it is refused as a model the tree does not have is. It ran when
+        the check took the declared values and not the leaves'."""
         tree = tmp_path / "tree"
         _build_tree(tree, _LEVELS)
         p = tmp_path / "weights.tsv"
         pd.DataFrame(
             {"model": ["Z0*", "z1", "z2", "ghost"], "weight": [0.6, 0.3, 0.1, 0.25]}
+        ).to_csv(p, sep="\t", index=False)
+        cfg = self._weighted_cfg(
+            weights_dir,
+            tree,
+            tmp_path / "out",
+            p,
+            exclude=[("k0", "z2"), ("k1", "z2")],
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"2 rows of the model weights file .* are taken by no member: "
+            r"'z2' with weight 0\.1 and 'ghost' with weight 0\.25\.",
+        ):
+            run_pipeline(cfg)
+
+    def test_the_manifest_records_the_members_attached(self, weights_dir, tmp_path):
+        """Every leaf of z2 is excluded, so z2 is declared and has a row
+        but no leaf was given its weight. It is listed with the rows no
+        member matched, next to a model the tree does not have. Both rows
+        weigh nothing, since a row with weight no member takes is
+        refused."""
+        tree = tmp_path / "tree"
+        _build_tree(tree, _LEVELS)
+        p = tmp_path / "weights.tsv"
+        pd.DataFrame(
+            {"model": ["Z0*", "z1", "z2", "ghost"], "weight": [0.6, 0.3, 0.0, 0.0]}
         ).to_csv(p, sep="\t", index=False)
         cfg = self._weighted_cfg(
             weights_dir,
@@ -1957,7 +2023,7 @@ class TestModelWeights:
                 "z0": {"row": "Z0*", "weight": 0.6, "n_leaves": 2},
                 "z1": {"row": "z1", "weight": 0.3, "n_leaves": 2},
             },
-            "unmatched_rows": {"z2": 0.1, "ghost": 0.25},
+            "unmatched_rows": {"z2": 0.0, "ghost": 0.0},
         }
 
     def test_a_run_without_model_weights_records_none(self, weights_dir, tmp_path):
