@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.6
 
 - The dry run of a total at warming levels gives, for each period, how many members are at each level, read from the temperature table as the total reads it, and refuses what the total refuses before it reads a leaf: a level of `[stats.warming_levels] member` that is not one of the runs' levels, and a member with no row in the table. In 0.8.5 it stopped with KeyError, as it read the model weights' level, which a total at warming levels has none of.
 
