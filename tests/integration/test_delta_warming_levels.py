@@ -22,6 +22,8 @@ from scipy.optimize import brentq
 from scipy.special import ndtr
 
 from cil_regionalization.pipelines import delta
+from cil_regionalization.pipelines.montecarlo import main as pipeline_main
+from tests.integration.test_delta_group_by import table as grouped_table
 from tests.integration.test_delta_plan import (
     FILENAME,
     SUBTRACT,
@@ -340,31 +342,125 @@ def test_a_member_that_is_not_a_tree_level_is_refused(tmp_path):
         config(raw)
 
 
+def total_raw(one: dict, other: dict, out: Path, warming: dict) -> dict:
+    return {
+        "roots": one["roots"],
+        "total": {
+            "runs": [
+                str(
+                    Path(raw["output"]["dir"])
+                    / "leaves"
+                    / f"{raw['output']['stem']}.leaves.manifest.json"
+                )
+                for raw in (one, other)
+            ],
+            "cross_covariance": "zero",
+            "cross_covariance_source": "the tests",
+        },
+        "stats": {
+            "include_mean": True,
+            "quantiles": [0.05, 0.5, 0.95],
+            "model_dims": ["gcm"],
+            "warming_levels": warming,
+        },
+        "output": {"dir": str(out), "stem": "total"},
+    }
+
+
 def total(one: dict, other: dict, out: Path, warming: dict) -> delta.DeltaTotalConfig:
-    return delta.DeltaTotalConfig.model_validate(
-        {
-            "roots": one["roots"],
-            "total": {
-                "runs": [
-                    str(
-                        Path(raw["output"]["dir"])
-                        / "leaves"
-                        / f"{raw['output']['stem']}.leaves.manifest.json"
-                    )
-                    for raw in (one, other)
-                ],
-                "cross_covariance": "zero",
-                "cross_covariance_source": "the tests",
-            },
-            "stats": {
-                "include_mean": True,
-                "quantiles": [0.05, 0.5, 0.95],
-                "model_dims": ["gcm"],
-                "warming_levels": warming,
-            },
-            "output": {"dir": str(out), "stem": "total"},
-        }
+    return delta.DeltaTotalConfig.model_validate(total_raw(one, other, out, warming))
+
+
+def two_runs_at_levels(root: Path, group_by=None) -> tuple[dict, dict]:
+    """Two runs at warming levels whose leaves are written, the second with
+    a constant of 2, both grouped by ``group_by`` where it is given."""
+    runs = []
+    for stem in ("one", "other"):
+        raw = warming_run(root / stem, stem=stem)
+        if group_by is not None:
+            raw["weights"] = {
+                "dir": str(grouped_table(root / stem / "table")),
+                "weight": "area",
+                "group_by": group_by,
+            }
+        runs.append(raw)
+    runs[1]["step"][-1]["constant"] = 2.0
+    for raw in runs:
+        delta.run_delta(config(raw), stage="aggregate")
+    return runs[0], runs[1]
+
+
+def test_a_total_at_warming_levels_is_planned_from_the_temperature_table(tmp_path):
+    """The plan of a total at warming levels reads each member's level
+    from the temperature table, as its runs' plans do, and writes
+    nothing."""
+    one, other = two_runs_at_levels(tmp_path)
+    lines = delta.plan_total(
+        total(one, other, tmp_path / "total", one["stats"]["warming_levels"])
     )
+    assert not [line for line in lines if line.startswith("REFUSED: ")]
+    assert (
+        lines[0]
+        == "2 runs, 1 scenarios, 6 members of gcm/rcp, 2 periods at warming levels"
+    )
+    assert (
+        lines[1] == "warming levels 2020-2022, of 6 members: 2 at 1, 3 at 2, 1 at none"
+    )
+    assert lines[2] == (
+        "warming levels 2024-2025, of 6 members: 0 at 1.5, 2 at 2.5, 4 at 3.5, 0 at 4.5, 0 at none"
+    )
+    assert lines[3].startswith("run ") and lines[4].startswith("run ")
+    assert "declared zero" in lines[5]
+    assert not (tmp_path / "total").exists()
+
+
+def test_the_dry_run_of_a_total_at_warming_levels_exits_0(tmp_path, capsys):
+    one, other = two_runs_at_levels(tmp_path)
+    raw = total_raw(one, other, tmp_path / "total", one["stats"]["warming_levels"])
+    path = _toml(raw, tmp_path / "total.toml")
+    assert pipeline_main([str(path), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "6 members of gcm/rcp" in out and "4 at 3.5" in out
+    assert not (tmp_path / "total").exists()
+
+
+def test_the_plan_and_the_run_of_a_total_refuse_a_member_with_no_temperature(tmp_path):
+    one, other = two_runs_at_levels(tmp_path)
+    warming = copy.deepcopy(one["stats"]["warming_levels"])
+    warming["gmst"] = str(write_gmst(tmp_path, drop=[("m3", "rcp85")]))
+    cfg = total(one, other, tmp_path / "total", warming)
+    lines = delta.plan_total(cfg)
+    assert (
+        lines[0].startswith("REFUSED: ")
+        and "no row in the temperature table" in lines[0]
+    )
+    with pytest.raises(delta.DeltaRefused, match="no row in the temperature table"):
+        delta.run_total(cfg)
+    assert not (tmp_path / "total").exists()
+
+
+def test_the_plan_and_the_run_of_a_total_refuse_a_member_off_the_runs_levels(tmp_path):
+    one, other = two_runs_at_levels(tmp_path)
+    warming = copy.deepcopy(one["stats"]["warming_levels"])
+    warming["member"] = ["gcm", "scenario"]
+    cfg = total(one, other, tmp_path / "total", warming)
+    lines = delta.plan_total(cfg)
+    assert lines[0].startswith("REFUSED: ") and "are not levels of the runs" in lines[0]
+    with pytest.raises(delta.DeltaRefused, match="are not levels of the runs"):
+        delta.run_total(cfg)
+
+
+def test_the_dry_run_of_a_grouped_total_at_warming_levels_exits_0(tmp_path, capsys):
+    """A total of two runs grouped into countries at warming levels, as
+    energy's ADM0 level tables are, is planned as an ungrouped one is."""
+    one, other = two_runs_at_levels(tmp_path, group_by=["country"])
+    raw = total_raw(one, other, tmp_path / "total", one["stats"]["warming_levels"])
+    path = _toml(raw, tmp_path / "total.toml")
+    assert pipeline_main([str(path), "--dry-run"]) == 0
+    assert "6 members of gcm/rcp" in capsys.readouterr().out
+    assert pipeline_main([str(path)]) == 0
+    written = pd.read_parquet(tmp_path / "total" / "total.parquet")
+    assert "country" in written.columns and "warming_level" in written.columns
 
 
 def test_a_total_mixes_each_level_s_summed_members_alike(tmp_path):

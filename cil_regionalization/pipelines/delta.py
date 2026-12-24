@@ -48,6 +48,7 @@ import dataclasses
 import hashlib
 import itertools
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1610,17 +1611,12 @@ def _levels_of(warming: WarmingLevelsConfig, members) -> WarmingLevels:
         raise DeltaRefused(f"the warming levels by {warming.gmst}: {error}") from None
 
 
-def _plan_warming_levels(cfg: DeltaPipelineConfig, plan: DeltaPlan) -> None:
-    """Add to ``plan`` the level of each member in each period, read from
-    the temperature table before any leaf is read, or the reason the run
-    is refused for."""
-    warming = cfg.stats.warming_levels
-    members = _members(cfg.tree.expect, warming)
-    try:
-        levels = _levels_of(warming, members)
-    except DeltaRefused as refusal:
-        plan.refusals.append(str(refusal))
-        return
+def _level_counts(
+    warming: WarmingLevelsConfig, members, levels: WarmingLevels
+) -> list[str]:
+    """A line a period: how many of ``members`` are at each of its levels,
+    and how many at none."""
+    lines = []
     for period in warming.periods:
         label = _window_label(*period.impact_span)
         at = [
@@ -1632,10 +1628,25 @@ def _plan_warming_levels(cfg: DeltaPipelineConfig, plan: DeltaPlan) -> None:
         counts = ", ".join(
             f"{at.count(level)} at {level:g}" for level in sorted(period.levels)
         )
-        plan.notes.append(
+        lines.append(
             f"warming levels {label}, of {len(members)} members: {counts}, "
             f"{len(members) - len(at)} at none"
         )
+    return lines
+
+
+def _plan_warming_levels(cfg: DeltaPipelineConfig, plan: DeltaPlan) -> None:
+    """Add to ``plan`` the level of each member in each period, read from
+    the temperature table before any leaf is read, or the reason the run
+    is refused for."""
+    warming = cfg.stats.warming_levels
+    members = _members(cfg.tree.expect, warming)
+    try:
+        levels = _levels_of(warming, members)
+    except DeltaRefused as refusal:
+        plan.refusals.append(str(refusal))
+        return
+    plan.notes.extend(_level_counts(warming, members, levels))
 
 
 def _plan_model_weights(cfg: DeltaPipelineConfig, plan: DeltaPlan) -> None:
@@ -3574,29 +3585,64 @@ def _total_runs(cfg: DeltaTotalConfig) -> list[_WrittenRun]:
 
 
 def plan_total(cfg: DeltaTotalConfig) -> list[str]:
-    """What a total would do, as lines, from the two leaves manifests
-    and the model weights, with no leaf read and nothing written. A
-    line that starts "REFUSED: " is a reason the total is refused for."""
+    """What a total would do, as lines, from the two leaves manifests and
+    the model weights, or at warming levels the temperature table, with no
+    leaf read and nothing written. A line that starts "REFUSED: " is a
+    reason the total is refused for."""
     try:
         runs = _total_runs(cfg)
         said = runs[0].said
-        level = cfg.stats.model_weight_level
-        members = said["expect"][level]
-        _model_weights(cfg.stats, members)
+        if cfg.stats.warming_levels is None:
+            level = cfg.stats.model_weight_level
+            members = said["expect"][level]
+            _model_weights(cfg.stats, members)
+            what = [
+                f"2 runs, {_scenarios(said, [level])} scenarios, {len(members)} "
+                f"models of {level}, {len(said['windows'])} windows"
+            ]
+        else:
+            warming = cfg.stats.warming_levels
+            member_cols, members = _total_members(said, warming)
+            levels = _levels_of(warming, members)
+            what = [
+                f"2 runs, {_scenarios(said, member_cols)} scenarios, "
+                f"{len(members)} members of {'/'.join(member_cols)}, "
+                f"{len(warming.periods)} periods at warming levels",
+                *_level_counts(warming, members, levels),
+            ]
     except DeltaRefused as refusal:
         return [f"REFUSED: {refusal}"]
-    scenarios = 1
-    for name in said["levels"]:
-        if name != level:
-            scenarios *= len(said["expect"][name])
     return [
-        f"2 runs, {scenarios} scenarios, {len(members)} models of {level}, "
-        f"{len(said['windows'])} windows",
+        *what,
         *(f"run {run.manifest_path}" for run in runs),
         f"the covariance between the two runs' coefficients is declared "
         f"{cfg.total.cross_covariance} and not read: "
         f"{cfg.total.cross_covariance_source}",
     ]
+
+
+def _scenarios(said: dict, mixed: list[str]) -> int:
+    """How many scenarios a total sums over: the combinations of the values
+    of the runs' levels but the ``mixed`` ones."""
+    return math.prod(
+        len(said["expect"][name]) for name in said["levels"] if name not in mixed
+    )
+
+
+def _total_members(
+    said: dict, warming: WarmingLevelsConfig
+) -> tuple[list[str], list[tuple[str, ...]]]:
+    """The member's levels and the members of two runs a total takes at
+    warming levels. Raises `DeltaRefused` where a member's level is not a
+    level of the runs."""
+    member_cols = list(warming.member)
+    stray = [name for name in member_cols if name not in said["levels"]]
+    if stray:
+        raise DeltaRefused(
+            f"stats.warming_levels.member {stray} are not levels of the runs "
+            f"({said['levels']}). A leaf's member is read off its levels."
+        )
+    return member_cols, _members(said["expect"], warming)
 
 
 def run_total(cfg: DeltaTotalConfig) -> TotalResult:
@@ -3748,14 +3794,7 @@ def _total_levels(
     said = runs[0].said
     levels = said["levels"]
     warming_cfg = cfg.stats.warming_levels
-    member_cols = list(warming_cfg.member)
-    stray = [name for name in member_cols if name not in levels]
-    if stray:
-        raise DeltaRefused(
-            f"stats.warming_levels.member {stray} are not levels of the runs "
-            f"({levels}). A leaf's member is read off its levels."
-        )
-    members = _members(said["expect"], warming_cfg)
+    member_cols, members = _total_members(said, warming_cfg)
     names = ["/".join(member) for member in members]
     warming = _levels_of(warming_cfg, members)
     others = [name for name in levels if name not in member_cols]
