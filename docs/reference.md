@@ -1644,6 +1644,18 @@ that none of these declares is refused, whether or not
 and refuses what it can before any leaf is read. A leaf's
 selection is read with the others of one chunk of ``value_col``.
 
+``units`` declares what the table's value is in, as a delta run's
+``data.units`` does. The files' own units are recorded as they state
+them, under ``units``, and they are the input's, which need not be
+the table's: a share of GDP taken from files of dollars states
+dollars. The leaves manifest and the statistics manifest hold the
+declaration under ``declared_units``, beside them, and a run that
+declares none writes what it wrote. The declaration decides nothing
+a leaf holds, so it is no part of the aggregation's identity, and a
+reduce may declare the units of leaves aggregated without one. A
+reduce that declares other units than its leaves were aggregated
+under is refused.
+
 | key | type | default |
 | --- | --- | --- |
 | `format` | "parquet" or "csv" or "netcdf" or "zarr" | "parquet" |
@@ -1660,6 +1672,7 @@ selection is read with the others of one chunk of ``value_col``.
 | `dropped_labels` | list[str] | not set |
 | `subtract_col` | str | not set |
 | `add_col` | str | not set |
+| `units` | str, not empty | not set |
 
 ### `[stats]`
 
@@ -2343,12 +2356,20 @@ the statistics hold ``n_members`` whatever the config asks, the
 leaves taken are part of what the regroup's ``digest`` is a hash of,
 and a model weight is asked only of the models among them.
 
+``units`` declares what the regroup's table is in, as a run's
+``data.units`` does. The statistics manifest holds it under
+``declared_units``, or, where none is declared, the units the leaves
+were aggregated under. A regroup that declares other units than its
+leaves is refused, and one whose leaves and config declare none
+writes what it wrote.
+
 | key | type | default |
 | --- | --- | --- |
 | `leaves_manifest` | str, not empty | required |
 | `by` | list[str], not empty | required |
 | `expect` | dict[str, list[str]] | not set |
 | `exclude` | list[list[str]] | [] |
+| `units` | str, not empty | not set |
 
 ### `[weights]`
 

@@ -53,6 +53,7 @@ from cil_regionalization.pipelines.montecarlo import (
     check_exclude,
     check_expect,
     declared_leaves,
+    declared_units,
     fewer_leaves_said,
     levels_of_members,
     member_of,
@@ -109,12 +110,20 @@ class RegroupTable(_Strict):
     aggregated. Left out, a regroup takes every leaf. With ``expect``
     the statistics hold ``n_members`` whatever the config asks, the
     leaves taken are part of what the regroup's ``digest`` is a hash of,
-    and a model weight is asked only of the models among them."""
+    and a model weight is asked only of the models among them.
+
+    ``units`` declares what the regroup's table is in, as a run's
+    ``data.units`` does. The statistics manifest holds it under
+    ``declared_units``, or, where none is declared, the units the leaves
+    were aggregated under. A regroup that declares other units than its
+    leaves is refused, and one whose leaves and config declare none
+    writes what it wrote."""
 
     leaves_manifest: str = Field(min_length=1)
     by: list[str] = Field(min_length=1)
     expect: Optional[dict[str, list[str]]] = None
     exclude: list[list[str]] = Field(default_factory=list)
+    units: Optional[str] = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _exclude_takes_cells_out_of_expect(self) -> "RegroupTable":
@@ -749,6 +758,7 @@ def run_regroup(
         )
     planned = _plan(cfg)
     request, document = planned["request"], planned["document"]
+    units_declared = declared_units(cfg.regroup.units, document)
     lines = _said(cfg, planned, backend)
     if dry_run:
         return RegroupPlan(tuple(lines))
@@ -807,6 +817,7 @@ def run_regroup(
         "stage": "regroup",
         "statistics": file_record(stats_path, out),
         "regroup": record,
+        **units_declared,
         "statistics_identity": made,
         "statistics_digest": leaf_format.canonical_digest(made),
         "leaves_verified": verify_leaves,
