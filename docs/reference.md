@@ -2922,16 +2922,100 @@ The statistics of the mixture over the climate models.
 and window are rescaled to sum to one. ``windows`` are whole years,
 both ends included, and every leaf has to hold every year of each.
 
+``[stats.warming_levels]`` takes warming levels in place of calendar
+windows, with the settings and code of the montecarlo pipeline's
+(`WarmingLevelsConfig`): in each period a member, one series of the
+temperature table, is at the level whose band holds its mean, and
+the period's windows are its impact span for every member. The run's
+windows are then the periods' impact spans, and ``stats.windows`` is
+refused. ``sample_dims`` is the member, ``warming_levels.member``,
+each column of it a tree level. At each level and period the
+members there are mixed counting alike, so model weights are
+refused, as in a montecarlo run. ``model_dims`` names the member's
+columns that make a model: the statistics give ``n_members``, the
+members mixed, and ``n_models``, the distinct models among them.
+
 | key | type | default |
 | --- | --- | --- |
 | `sample_dims` | list[str], not empty | required |
 | `time_col` | str, not empty | required |
-| `windows` | list[tuple[int, int]], not empty | required |
+| `windows` | list[tuple[int, int]], not empty | not set |
 | `include_mean` | bool | required |
 | `quantiles` | list[float], not empty | required |
-| `model_weights` | str, not empty | required |
-| `model_weight_level` | str, not empty | required |
+| `model_weights` | str, not empty | not set |
+| `model_weight_level` | str, not empty | not set |
 | `model_weight_names` | dict[str, str] | {} |
+| `model_dims` | list[str], not empty | not set |
+
+### `[stats.warming_levels]`
+
+Can be left out.
+
+Warming levels in place of calendar windows.
+
+``gmst`` is the temperature table and ``member`` its columns that
+name a series, each of them also a tree level. Nothing that decides
+a level has a default. ``reference_period`` and ``offset`` go
+together, since the offset is the warming up to that period.
+``smoothing`` says in words how the series in the table was
+smoothed, and "unknown" is an answer. ``join`` names the members
+that join, "declared" for every member the tree declares, or a table
+of member columns to the values that join. A member of the tree
+that does not join is pooled at no level, and the record lists it.
+
+Each period gives its own ``levels``. A level's band holds a mean
+from ``half_width`` below it, included, to ``half_width`` above it,
+left out, so bands that touch share no mean, and a config whose
+bands overlap in a period is refused when it is read. Bands are
+taken as written in decimal, so 1.1 and 1.3 at half_width 0.1
+touch. For each
+period and level the record counts the members and the distinct
+models among them, a model being the values of ``stats.model_dims``,
+which have to be member columns, and it counts the members in no
+band of the period.
+
+A leaf is pooled under the level its member has in a period, and
+left out of the periods where it has none. The statistics gain a
+``warming_level`` column beside ``window``, and their counts add
+``n_bin_members``, the series of the table behind a statistic. A
+level nobody reaches in a period has no row, and the manifest gives
+it a zero. Statistics come from the leaf files under every stage.
+"per_year" is refused, and so are ``stats.windows`` and
+``stats.model_weights``, since members at a level count equally. A
+member of the tree with no row in the table is refused before any
+leaf is read, and so is a leaf without a year of an impact span, as
+a row or as a value. The manifest holds the whole record under
+``warming_levels``.
+
+| key | type | default |
+| --- | --- | --- |
+| `gmst` | str, not empty | required |
+| `member` | list[str], not empty | required |
+| `time_col` | str | "year" |
+| `value_col` | str | "temp" |
+| `sep` | str | "," |
+| `reference_period` | tuple[int, int] | required |
+| `offset` | float | required |
+| `half_width` | float, above 0 | required |
+| `smoothing` | str, not empty | required |
+| `join` | "declared" or dict[str, list[str]] | required |
+
+### `[[stats.warming_levels.periods]]`
+
+A list of tables, each with these keys.
+
+A calendar period of a warming level product. ``gmst_span`` is
+the years the temperature is averaged over to pick a member's
+level, and ``impact_span`` the years of the impacts. Both include
+their first and last year. ``levels`` are the levels of this period
+alone, since the levels members reach by mid century are not those
+they reach by its end.
+
+| key | type | default |
+| --- | --- | --- |
+| `gmst_span` | tuple[int, int] | required |
+| `impact_span` | tuple[int, int] | required |
+| `levels` | list[float], not empty | required |
 
 ### `[policies]`
 
@@ -3019,15 +3103,88 @@ comes from. Both are recorded.
 Required.
 
 The statistics of a total's mixture over the climate models,
-with the keys a delta run's ``[stats]`` has for its reduce.
+with the keys a delta run's ``[stats]`` has for its reduce, and
+``[stats.warming_levels]`` and ``model_dims`` as a run's, the
+windows of the two runs being the periods' impact spans.
 
 | key | type | default |
 | --- | --- | --- |
 | `include_mean` | bool | required |
 | `quantiles` | list[float], not empty | required |
-| `model_weights` | str, not empty | required |
-| `model_weight_level` | str, not empty | required |
+| `model_weights` | str, not empty | not set |
+| `model_weight_level` | str, not empty | not set |
 | `model_weight_names` | dict[str, str] | {} |
+| `model_dims` | list[str], not empty | not set |
+
+### `[stats.warming_levels]`
+
+Can be left out.
+
+Warming levels in place of calendar windows.
+
+``gmst`` is the temperature table and ``member`` its columns that
+name a series, each of them also a tree level. Nothing that decides
+a level has a default. ``reference_period`` and ``offset`` go
+together, since the offset is the warming up to that period.
+``smoothing`` says in words how the series in the table was
+smoothed, and "unknown" is an answer. ``join`` names the members
+that join, "declared" for every member the tree declares, or a table
+of member columns to the values that join. A member of the tree
+that does not join is pooled at no level, and the record lists it.
+
+Each period gives its own ``levels``. A level's band holds a mean
+from ``half_width`` below it, included, to ``half_width`` above it,
+left out, so bands that touch share no mean, and a config whose
+bands overlap in a period is refused when it is read. Bands are
+taken as written in decimal, so 1.1 and 1.3 at half_width 0.1
+touch. For each
+period and level the record counts the members and the distinct
+models among them, a model being the values of ``stats.model_dims``,
+which have to be member columns, and it counts the members in no
+band of the period.
+
+A leaf is pooled under the level its member has in a period, and
+left out of the periods where it has none. The statistics gain a
+``warming_level`` column beside ``window``, and their counts add
+``n_bin_members``, the series of the table behind a statistic. A
+level nobody reaches in a period has no row, and the manifest gives
+it a zero. Statistics come from the leaf files under every stage.
+"per_year" is refused, and so are ``stats.windows`` and
+``stats.model_weights``, since members at a level count equally. A
+member of the tree with no row in the table is refused before any
+leaf is read, and so is a leaf without a year of an impact span, as
+a row or as a value. The manifest holds the whole record under
+``warming_levels``.
+
+| key | type | default |
+| --- | --- | --- |
+| `gmst` | str, not empty | required |
+| `member` | list[str], not empty | required |
+| `time_col` | str | "year" |
+| `value_col` | str | "temp" |
+| `sep` | str | "," |
+| `reference_period` | tuple[int, int] | required |
+| `offset` | float | required |
+| `half_width` | float, above 0 | required |
+| `smoothing` | str, not empty | required |
+| `join` | "declared" or dict[str, list[str]] | required |
+
+### `[[stats.warming_levels.periods]]`
+
+A list of tables, each with these keys.
+
+A calendar period of a warming level product. ``gmst_span`` is
+the years the temperature is averaged over to pick a member's
+level, and ``impact_span`` the years of the impacts. Both include
+their first and last year. ``levels`` are the levels of this period
+alone, since the levels members reach by mid century are not those
+they reach by its end.
+
+| key | type | default |
+| --- | --- | --- |
+| `gmst_span` | tuple[int, int] | required |
+| `impact_span` | tuple[int, int] | required |
+| `levels` | list[float], not empty | required |
 
 ### `[output]`
 

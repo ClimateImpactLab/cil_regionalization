@@ -100,11 +100,14 @@ from cil_regionalization.roots import (
 from cil_regionalization.pipelines.montecarlo import (
     PipelineWeightsRef,
     RunConfig,
+    WarmingLevelsConfig,
     _accepted,
     _partial_coverage_accepted,
     _read_toml,
     _resolved,
+    levels_of_members,
 )
+from cil_regionalization.warming_levels import WarmingLevels
 from cil_regionalization.resident import peak_resident_bytes
 from cil_regionalization.schema import (
     method_column,
@@ -303,34 +306,129 @@ class TargetsConfig(_Strict):
     no_people_by: Literal["weights", "join"]
 
 
+def _warming_coherent(stats) -> None:
+    """Raise where the statistics of ``stats``, a run's or a total's,
+    weigh their members or name no models under
+    ``[stats.warming_levels]``, or name models or no weights without
+    it."""
+    warming = stats.warming_levels
+    if warming is None:
+        missing = [
+            name
+            for name in ("model_weights", "model_weight_level")
+            if getattr(stats, name) is None
+        ]
+        if missing:
+            raise ValueError(
+                f"stats declares no {' or '.join(missing)}, which statistics "
+                f"over calendar windows have, or [stats.warming_levels] in "
+                f"their place"
+            )
+        if stats.model_dims is not None:
+            raise ValueError(
+                "stats.model_dims names the models counted at a warming "
+                "level, and the statistics are over calendar windows"
+            )
+        return
+    weighted = [
+        name
+        for name in ("model_weights", "model_weight_level", "model_weight_names")
+        if getattr(stats, name)
+    ]
+    if weighted:
+        raise ValueError(
+            f"stats.{', stats.'.join(weighted)} weigh the members, and at a "
+            f"warming level the members count alike, as in a montecarlo run"
+        )
+    if stats.model_dims is None or any(
+        name not in warming.member for name in stats.model_dims
+    ):
+        raise ValueError(
+            f"stats.model_dims {stats.model_dims} names the columns of "
+            f"stats.warming_levels.member {warming.member} that make a "
+            f"model, counted beside the members at a level"
+        )
+    spans = [tuple(period.impact_span) for period in warming.periods]
+    if len(set(spans)) != len(spans):
+        raise ValueError(
+            "two periods of stats.warming_levels have one impact span. A "
+            "period's impact span is a window of the run, and each window "
+            "has its rows once."
+        )
+
+
 class DeltaStatsConfig(_Strict):
     """The statistics of the mixture over the climate models.
     ``sample_dims`` is the one level whose members are mixed, and it is
     ``model_weight_level``. The weights of the members mixed in a target
     and window are rescaled to sum to one. ``windows`` are whole years,
-    both ends included, and every leaf has to hold every year of each."""
+    both ends included, and every leaf has to hold every year of each.
+
+    ``[stats.warming_levels]`` takes warming levels in place of calendar
+    windows, with the settings and code of the montecarlo pipeline's
+    (`WarmingLevelsConfig`): in each period a member, one series of the
+    temperature table, is at the level whose band holds its mean, and
+    the period's windows are its impact span for every member. The run's
+    windows are then the periods' impact spans, and ``stats.windows`` is
+    refused. ``sample_dims`` is the member, ``warming_levels.member``,
+    each column of it a tree level. At each level and period the
+    members there are mixed counting alike, so model weights are
+    refused, as in a montecarlo run. ``model_dims`` names the member's
+    columns that make a model: the statistics give ``n_members``, the
+    members mixed, and ``n_models``, the distinct models among them."""
 
     sample_dims: list[str] = Field(min_length=1)
     time_col: str = Field(min_length=1)
-    windows: list[tuple[int, int]] = Field(min_length=1)
+    windows: Optional[list[tuple[int, int]]] = Field(default=None, min_length=1)
     include_mean: bool
     quantiles: list[float] = Field(min_length=1)
-    model_weights: str = Field(min_length=1)
-    model_weight_level: str = Field(min_length=1)
+    model_weights: Optional[str] = Field(default=None, min_length=1)
+    model_weight_level: Optional[str] = Field(default=None, min_length=1)
     model_weight_names: dict[str, str] = Field(default_factory=dict)
+    model_dims: Optional[list[str]] = Field(default=None, min_length=1)
+    warming_levels: Optional[WarmingLevelsConfig] = None
+
+    @property
+    def run_windows(self) -> list[tuple[int, int]]:
+        """The windows the leaves are of: ``windows``, or under warming
+        levels each period's impact span, in the order of the periods."""
+        if self.warming_levels is None:
+            return [tuple(window) for window in self.windows]
+        return [tuple(period.impact_span) for period in self.warming_levels.periods]
 
     @model_validator(mode="after")
     def _coherent(self) -> "DeltaStatsConfig":
-        if self.sample_dims != [self.model_weight_level]:
-            raise ValueError(
-                f"stats.sample_dims {self.sample_dims} is not "
-                f"[stats.model_weight_level] ({self.model_weight_level!r}). A "
-                f"mixture is over the members the weights are of."
-            )
-        for lo, hi in self.windows:
+        _warming_coherent(self)
+        if self.warming_levels is None:
+            if self.windows is None:
+                raise ValueError(
+                    "stats declares no windows, which statistics over calendar "
+                    "windows have, or [stats.warming_levels] in their place"
+                )
+            if self.sample_dims != [self.model_weight_level]:
+                raise ValueError(
+                    f"stats.sample_dims {self.sample_dims} is not "
+                    f"[stats.model_weight_level] ({self.model_weight_level!r}). A "
+                    f"mixture is over the members the weights are of."
+                )
+        else:
+            if self.windows is not None:
+                raise ValueError(
+                    "stats.windows and [stats.warming_levels] are given together. "
+                    "Under warming levels the windows are the periods' impact "
+                    "spans."
+                )
+            if self.sample_dims != list(self.warming_levels.member):
+                raise ValueError(
+                    f"stats.sample_dims {self.sample_dims} is not "
+                    f"stats.warming_levels.member {self.warming_levels.member}. "
+                    f"The members mixed at a level are the temperature table's "
+                    f"series."
+                )
+        for lo, hi in self.run_windows:
             if lo > hi:
                 raise ValueError(f"stats.windows: {[lo, hi]} starts after it ends")
-        if len(set(self.windows)) != len(self.windows):
+        if len(set(self.run_windows)) != len(self.run_windows):
             raise ValueError("stats.windows lists a window twice")
         bad = [q for q in self.quantiles if not 0 < q < 1]
         if bad:
@@ -471,7 +569,16 @@ class DeltaPipelineConfig(_Strict):
                 if coefficients is not None
                 else {}
             ),
-            "stats.model_weights": self.stats.model_weights,
+            **(
+                {"stats.model_weights": self.stats.model_weights}
+                if self.stats.model_weights is not None
+                else {}
+            ),
+            **(
+                {"stats.warming_levels.gmst": self.stats.warming_levels.gmst}
+                if self.stats.warming_levels is not None
+                else {}
+            ),
             **{f"the path of join {j.name!r}": j.path for j in self.join},
         }
 
@@ -501,12 +608,25 @@ class DeltaPipelineConfig(_Strict):
                 f"from a file of point estimates by the name of the gradient, "
                 f"so the point estimate cannot go under it."
             )
-        level = self.stats.model_weight_level
-        if level not in self.tree.levels:
-            raise ValueError(
-                f"stats.model_weight_level {level!r} is not one of tree.levels "
-                f"({self.tree.levels})"
-            )
+        if self.stats.warming_levels is None:
+            level = self.stats.model_weight_level
+            if level not in self.tree.levels:
+                raise ValueError(
+                    f"stats.model_weight_level {level!r} is not one of tree.levels "
+                    f"({self.tree.levels})"
+                )
+        else:
+            stray = [
+                name
+                for name in self.stats.warming_levels.member
+                if name not in self.tree.levels
+            ]
+            if stray:
+                raise ValueError(
+                    f"stats.warming_levels.member {stray} are not tree.levels "
+                    f"({self.tree.levels}). A leaf's member is read off its "
+                    f"levels."
+                )
         names = [j.name for j in self.join]
         twice = sorted({n for n in names if names.count(n) > 1})
         if twice:
@@ -579,16 +699,21 @@ class TotalRuns(_Strict):
 
 class TotalStatsConfig(_Strict):
     """The statistics of a total's mixture over the climate models,
-    with the keys a delta run's ``[stats]`` has for its reduce."""
+    with the keys a delta run's ``[stats]`` has for its reduce, and
+    ``[stats.warming_levels]`` and ``model_dims`` as a run's, the
+    windows of the two runs being the periods' impact spans."""
 
     include_mean: bool
     quantiles: list[float] = Field(min_length=1)
-    model_weights: str = Field(min_length=1)
-    model_weight_level: str = Field(min_length=1)
+    model_weights: Optional[str] = Field(default=None, min_length=1)
+    model_weight_level: Optional[str] = Field(default=None, min_length=1)
     model_weight_names: dict[str, str] = Field(default_factory=dict)
+    model_dims: Optional[list[str]] = Field(default=None, min_length=1)
+    warming_levels: Optional[WarmingLevelsConfig] = None
 
     @model_validator(mode="after")
     def _coherent(self) -> "TotalStatsConfig":
+        _warming_coherent(self)
         bad = [q for q in self.quantiles if not 0 < q < 1]
         if bad:
             raise ValueError(f"stats.quantiles {bad} are not between 0 and 1")
@@ -623,7 +748,16 @@ class DeltaTotalConfig(_Strict):
         rooted one has to lie under a declared root."""
         return {
             **{f"total.runs[{i}]": run for i, run in enumerate(self.total.runs)},
-            "stats.model_weights": self.stats.model_weights,
+            **(
+                {"stats.model_weights": self.stats.model_weights}
+                if self.stats.model_weights is not None
+                else {}
+            ),
+            **(
+                {"stats.warming_levels.gmst": self.stats.warming_levels.gmst}
+                if self.stats.warming_levels is not None
+                else {}
+            ),
         }
 
 
@@ -654,8 +788,19 @@ def load_total_config(path: str | Path) -> DeltaTotalConfig:
             block[key] = _resolved(
                 block[key], p.parent, None if section == "output" else relative
             )
+    warming = _warming_block(data)
+    if isinstance(warming.get("gmst"), str):
+        warming["gmst"] = _resolved(warming["gmst"], p.parent, relative)
     declare_config_root(data, p.parent, relative)
     return DeltaTotalConfig.model_validate(data)
+
+
+def _warming_block(data: dict) -> dict:
+    """The ``[stats.warming_levels]`` table of a config read, or an empty
+    one."""
+    stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+    warming = stats.get("warming_levels")
+    return warming if isinstance(warming, dict) else {}
 
 
 def is_delta_config(path: str | Path) -> bool:
@@ -685,6 +830,7 @@ def load_delta_config(path: str | Path) -> DeltaPipelineConfig:
         (tree.get("central"), "root"),
         (tree.get("central_from_coefficients"), "csvv"),
         (data.get("stats"), "model_weights"),
+        (_warming_block(data), "gmst"),
     ):
         resolve(block, key)
     resolve(data.get("output"), "dir", read=False)
@@ -765,7 +911,7 @@ def resolve_delta_plan(cfg: DeltaPipelineConfig) -> DeltaPlan:
                 central_subtract=at(central, central and central.subtract_filename),
             )
         )
-    years = sorted({y for lo, hi in cfg.stats.windows for y in range(lo, hi + 1)})
+    years = sorted({y for lo, hi in cfg.stats.run_windows for y in range(lo, hi + 1)})
     return DeltaPlan(leaves=leaves, years=years)
 
 
@@ -1197,7 +1343,10 @@ def plan_delta(cfg: DeltaPipelineConfig) -> DeltaPlan:
     if artifact is not None:
         _plan_sources(cfg, plan, kept, artifact)
         _plan_joins(cfg, plan, kept, artifact)
-    _plan_model_weights(cfg, plan)
+    if cfg.stats.warming_levels is None:
+        _plan_model_weights(cfg, plan)
+    else:
+        _plan_warming_levels(cfg, plan)
     return plan
 
 
@@ -1433,6 +1582,59 @@ def _plan_joins(
             f"join {join.name}: {record['rows']} rows of {join.path}, rows the "
             f"run takes and the table lacks: "
             f"{'not counted' if lacking is None else lacking['count']}"
+        )
+
+
+def _members(expect: dict, warming: WarmingLevelsConfig) -> list[tuple[str, ...]]:
+    """The members of a tree's leaves: every combination of the values of
+    the member's levels, in the order ``warming.member`` names them."""
+    return list(itertools.product(*(expect[name] for name in warming.member)))
+
+
+def _leaf_values(
+    levels: list[str], member_cols: list[str], member, others: list[str], scenario
+) -> list[str]:
+    """The level values of the leaf of ``member`` in ``scenario``, in the
+    order of ``levels``."""
+    of = {**dict(zip(member_cols, member)), **dict(zip(others, scenario))}
+    return [of[name] for name in levels]
+
+
+def _levels_of(warming: WarmingLevelsConfig, members) -> WarmingLevels:
+    """The levels of ``members``, from the temperature table, as a
+    montecarlo run takes them. Raises `DeltaRefused` where a member has no
+    row in it, none is at any level, or the table cannot be read."""
+    try:
+        return levels_of_members(warming, members)
+    except (ValueError, OSError) as error:
+        raise DeltaRefused(f"the warming levels by {warming.gmst}: {error}") from None
+
+
+def _plan_warming_levels(cfg: DeltaPipelineConfig, plan: DeltaPlan) -> None:
+    """Add to ``plan`` the level of each member in each period, read from
+    the temperature table before any leaf is read, or the reason the run
+    is refused for."""
+    warming = cfg.stats.warming_levels
+    members = _members(cfg.tree.expect, warming)
+    try:
+        levels = _levels_of(warming, members)
+    except DeltaRefused as refusal:
+        plan.refusals.append(str(refusal))
+        return
+    for period in warming.periods:
+        label = _window_label(*period.impact_span)
+        at = [
+            window.level
+            for member in members
+            for window in levels.windows_of(member)
+            if window.window == label
+        ]
+        counts = ", ".join(
+            f"{at.count(level)} at {level:g}" for level in sorted(period.levels)
+        )
+        plan.notes.append(
+            f"warming levels {label}, of {len(members)} members: {counts}, "
+            f"{len(members) - len(at)} at none"
         )
 
 
@@ -1744,7 +1946,7 @@ def _window_means(
     in_weights = set(artifact.frame[source_key])
     n_coefficients = cells.shape[1] - 1
     windowed = np.stack(
-        [window_gradient(cells, run.years, window) for window in cfg.stats.windows]
+        [window_gradient(cells, run.years, window) for window in cfg.stats.run_windows]
     )
     data = pd.DataFrame(
         {
@@ -1871,7 +2073,7 @@ def _ratio_windows(
     n_components = cells.shape[1]
     used_names = [kept[i] for i in used]
     found = _RatioWindows({}, {}, {}, [], {}, 0.0, {})
-    for (lo, hi), label in zip(cfg.stats.windows, labels):
+    for (lo, hi), label in zip(cfg.stats.run_windows, labels):
         rows = [i for i, year in enumerate(run.years) if lo <= year <= hi]
         years = [run.years[i] for i in rows]
         data = pd.DataFrame(
@@ -2171,7 +2373,7 @@ def _leaf_outcome(run: _Run, leaf: DeltaLeaf) -> dict:
                 operand = step.constant if step.by is None else factors[step.by][y]
                 cell = cell * operand if step.op == "multiply" else cell / operand
             cells[y] = cell
-    labels = [_window_label(lo, hi) for lo, hi in cfg.stats.windows]
+    labels = [_window_label(lo, hi) for lo, hi in cfg.stats.run_windows]
     weighted = artifact.frame[
         artifact.frame[weight_column(cfg.weights.weight)].notna()
         & (artifact.frame[weight_column(cfg.weights.weight)] != 0)
@@ -2433,7 +2635,7 @@ def _declared(cfg: DeltaPipelineConfig) -> dict:
         "sources": {"left_out": [s.model_dump() for s in cfg.sources.left_out]},
         "targets": cfg.targets.model_dump(),
         "policies": cfg.policies.model_dump(),
-        "windows": [list(window) for window in cfg.stats.windows],
+        "windows": [list(window) for window in cfg.stats.run_windows],
     }
     # as a manifest read back holds it
     return json.loads(json.dumps(declared))
@@ -2980,6 +3182,73 @@ def _mixed(
     )
 
 
+def _at_levels(
+    stats,
+    rows: pd.DataFrame,
+    scenario: dict[str, str],
+    members: list[tuple[str, ...]],
+    mean: np.ndarray,
+    variance: np.ndarray,
+    warming: WarmingLevels,
+) -> list[pd.DataFrame]:
+    """The statistics of a scenario's rows at the warming levels of
+    ``stats``. In each period its window's rows, and at each level the
+    mixture of the normals of the members at it, counting alike. A level
+    no member is at has no rows. The columns are `_mixed`'s, with
+    ``warming_level`` before ``window``, which names the period, and
+    ``n_members``, the members mixed, before ``n_models``, the distinct
+    models among them by ``stats.model_dims``. Periods come in the order
+    of the config and levels ascending, as a montecarlo run gives them."""
+    member_cols = list(stats.warming_levels.member)
+    model_at = [member_cols.index(name) for name in stats.model_dims]
+    level_of = {
+        (i, window.window): window.level
+        for i, member in enumerate(members)
+        for window in warming.windows_of(member)
+    }
+    windows = rows["window"].to_numpy()
+    pieces = []
+    for period in stats.warming_levels.periods:
+        label = _window_label(*period.impact_span)
+        mask = windows == label
+        for level in sorted(period.levels):
+            at = [i for i in range(len(members)) if level_of.get((i, label)) == level]
+            if not at:
+                continue
+            piece = _mixed(
+                stats,
+                rows[mask].reset_index(drop=True),
+                scenario,
+                mean[mask][:, at],
+                variance[mask][:, at],
+                np.ones(len(at)),
+            )
+            piece.insert(
+                list(piece.columns).index("window"),
+                "warming_level",
+                np.full(len(piece), level, dtype="float64"),
+            )
+            piece.insert(
+                list(piece.columns).index("n_models"),
+                "n_members",
+                np.full(len(piece), len(at), dtype="int64"),
+            )
+            models = {tuple(members[i][k] for k in model_at) for i in at}
+            piece["n_models"] = np.full(len(piece), len(models), dtype="int64")
+            pieces.append(piece)
+    return pieces
+
+
+def _warming_record(stats, warming: WarmingLevels, members) -> dict:
+    """What a statistics manifest holds under ``warming_levels``: the
+    record of the levels of ``members``, the tree's, by the table and the
+    settings, and the members that join as the config names them."""
+    return {
+        **warming.record(members, model_cols=stats.model_dims),
+        "join": stats.warming_levels.join,
+    }
+
+
 def _write_statistics(path: Path, pieces: list[pd.DataFrame]) -> None:
     statistics = pd.concat(pieces, ignore_index=True)
     tmp = leaf_format._temporary(path)
@@ -3024,6 +3293,8 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
                 f"under another output.stem, or reduce with the config the "
                 f"leaves were written under."
             )
+    if cfg.stats.warming_levels is not None:
+        return _reduce_levels(cfg, run, aggregated)
     level = cfg.stats.model_weight_level
     members = cfg.tree.expect[level]
     weights, by_member = _model_weights(cfg.stats, members)
@@ -3094,6 +3365,108 @@ def _reduce(cfg: DeltaPipelineConfig, aggregated: Optional[DeltaResult]) -> Delt
         "mixed": {"level": level, "members": list(members)},
         "groups": groups,
         "model_weights": _weights_record(weights, members, len(scenarios)),
+        "include_mean": cfg.stats.include_mean,
+        "quantiles": list(cfg.stats.quantiles),
+        "variance": "g V g' of the gradient at the target",
+        "negative_variance_tolerance": NEGATIVE_VARIANCE_TOLERANCE,
+        "variances_raised_to_zero": _raised_record(raised, len(members)),
+        **_accepted(cfg.weights),
+        "package_versions": collect_package_versions(),
+    }
+    manifest = leaf_format.write_document(
+        out / f"{cfg.output.stem}.manifest.json", manifest, cfg.roots
+    )
+    if aggregated is None:
+        aggregated = DeltaResult(
+            leaves_manifest_path=run.manifest_path,
+            leaf_paths={
+                "/".join(entry["leaf"]): run.folder / entry["file"]
+                for entry in run.said["leaves"]
+            },
+            manifest=run.said,
+        )
+    return dataclasses.replace(
+        aggregated, stats_path=stats_path, stats_manifest=manifest
+    )
+
+
+def _reduce_levels(
+    cfg: DeltaPipelineConfig, run: _WrittenRun, aggregated: Optional[DeltaResult]
+) -> DeltaResult:
+    """The reduce of a run under ``[stats.warming_levels]``, over the
+    leaves of ``run``. In each scenario of the levels that are not the
+    member's, every member's leaf is a normal at each row, and each
+    period's window mixes, at each level, the members there."""
+    out = Path(cfg.output.dir)
+    warming_cfg = cfg.stats.warming_levels
+    member_cols = list(warming_cfg.member)
+    members = _members(cfg.tree.expect, warming_cfg)
+    names = ["/".join(member) for member in members]
+    warming = _levels_of(warming_cfg, members)
+    others = [name for name in cfg.tree.levels if name not in member_cols]
+    pieces: list[pd.DataFrame] = []
+    groups: list[dict] = []
+    raised: list[dict] = []
+    for scenario in itertools.product(*(cfg.tree.expect[name] for name in others)):
+        normals = []
+        for member, name in zip(members, names):
+            values = _leaf_values(
+                cfg.tree.levels, member_cols, member, others, scenario
+            )
+            normals.append(_normals(run, values))
+            if not _one_denominator(normals[-1], normals[0]):
+                raise DeltaRefused(
+                    f"the members of {'/'.join(scenario)} do not share their "
+                    f"denominators: {name} gives another denominator than "
+                    f"{names[0]} in a target and window. A ratio's denominator "
+                    f"is the scenario's and not a member's, and a mixture of "
+                    f"shares of other denominators is no share of one."
+                )
+            if not _same_rows(normals[-1].rows, normals[0].rows):
+                raise DeltaRefused(
+                    f"the members of {'/'.join(scenario)} do not keep the same "
+                    f"targets and windows with the same weight share: {name} "
+                    f"keeps {len(normals[-1].rows)} rows and {names[0]} keeps "
+                    f"{len(normals[0].rows)}, or other ones. A mixture is over "
+                    f"the same members in every target and window."
+                )
+        rows = normals[0].rows
+        raised += _raised_rows(
+            rows,
+            dict(zip(others, scenario)),
+            names,
+            np.stack([n.raised for n in normals], axis=1),
+        )
+        pieces += _at_levels(
+            cfg.stats,
+            rows,
+            dict(zip(others, scenario)),
+            members,
+            np.stack([n.mean for n in normals], axis=1),
+            np.stack([n.variance for n in normals], axis=1),
+            warming,
+        )
+        groups.append(
+            {
+                **dict(zip(others, scenario)),
+                "n_members": len(members),
+                "rows": len(rows),
+            }
+        )
+    stats_path = out / f"{cfg.output.stem}.parquet"
+    _write_statistics(stats_path, pieces)
+    manifest = {
+        "kind": STATISTICS_KIND,
+        "format": STATISTICS_FORMAT,
+        "complete": True,
+        "statistics": file_record(stats_path, out),
+        "leaves_manifest": {
+            **file_record(run.manifest_path, out),
+            "content_sha256": leaf_format.content_sha256(run.said),
+        },
+        "mixed": {"levels": member_cols, "members": names},
+        "groups": groups,
+        "warming_levels": _warming_record(cfg.stats, warming, members),
         "include_mean": cfg.stats.include_mean,
         "quantiles": list(cfg.stats.quantiles),
         "variance": "g V g' of the gradient at the target",
@@ -3190,8 +3563,9 @@ def _total_runs(cfg: DeltaTotalConfig) -> list[_WrittenRun]:
                 f"{other} has {second[key]!r}. A total sums, model by model, "
                 f"leaves of the same scenario, windows and targets.{why}"
             )
+    # under warming levels the total judges the member's levels itself
     level = cfg.stats.model_weight_level
-    if level not in first["levels"]:
+    if cfg.stats.warming_levels is None and level not in first["levels"]:
         raise DeltaRefused(
             f"stats.model_weight_level {level!r} is not one of the runs' "
             f"levels ({first['levels']})."
@@ -3243,6 +3617,8 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
     runs = _total_runs(cfg)
     said = runs[0].said
     levels = said["levels"]
+    if cfg.stats.warming_levels is not None:
+        return _total_levels(cfg, runs, out, manifest_path)
     level = cfg.stats.model_weight_level
     members = said["expect"][level]
     weights, by_member = _model_weights(cfg.stats, members)
@@ -3349,6 +3725,140 @@ def run_total(cfg: DeltaTotalConfig) -> TotalResult:
         "mixed": {"level": level, "members": list(members)},
         "groups": groups,
         "model_weights": _weights_record(weights, members, len(scenarios)),
+        "include_mean": cfg.stats.include_mean,
+        "quantiles": list(cfg.stats.quantiles),
+        "variance": "g V g' of the gradient at the target",
+        "negative_variance_tolerance": NEGATIVE_VARIANCE_TOLERANCE,
+        "variances_raised_to_zero": _raised_in_both(
+            _raised_record(raised, len(members))
+        ),
+        "package_versions": collect_package_versions(),
+    }
+    manifest = leaf_format.write_document(manifest_path, manifest, cfg.roots)
+    return TotalResult(stats_path=stats_path, stats_manifest=manifest)
+
+
+def _total_levels(
+    cfg: DeltaTotalConfig, runs: list[_WrittenRun], out: Path, manifest_path: Path
+) -> TotalResult:
+    """The total of two runs under ``[stats.warming_levels]``: member by
+    member the central values add and the variances add, and each
+    period's window mixes, at each level, the members there, as a run's
+    reduce does."""
+    said = runs[0].said
+    levels = said["levels"]
+    warming_cfg = cfg.stats.warming_levels
+    member_cols = list(warming_cfg.member)
+    stray = [name for name in member_cols if name not in levels]
+    if stray:
+        raise DeltaRefused(
+            f"stats.warming_levels.member {stray} are not levels of the runs "
+            f"({levels}). A leaf's member is read off its levels."
+        )
+    members = _members(said["expect"], warming_cfg)
+    names = ["/".join(member) for member in members]
+    warming = _levels_of(warming_cfg, members)
+    others = [name for name in levels if name not in member_cols]
+    pieces: list[pd.DataFrame] = []
+    groups: list[dict] = []
+    raised: list[dict] = []
+    for scenario in itertools.product(*(said["expect"][name] for name in others)):
+        rows: Optional[pd.DataFrame] = None
+        means, variances = [], []
+        raised_in: tuple[list, list] = ([], [])
+        for member, name in zip(members, names):
+            values = _leaf_values(levels, member_cols, member, others, scenario)
+            one, other = (_normals(run, values) for run in runs)
+            if not _same_rows(one.rows, other.rows):
+                raise DeltaRefused(
+                    f"leaf {'/'.join(values)}: the two runs do not keep the "
+                    f"same targets and windows with the same weight share. "
+                    f"{runs[0].manifest_path} keeps {len(one.rows)} rows of it "
+                    f"and {runs[1].manifest_path} keeps {len(other.rows)}, or "
+                    f"other ones. A sum over the targets one run keeps is not "
+                    f"the total of either."
+                )
+            if not _one_denominator(one, other):
+                raise DeltaRefused(
+                    f"leaf {'/'.join(values)}: the two runs' shares are not of "
+                    f"one denominator, bit for bit, in every target and window. "
+                    f"Two shares add only over one denominator."
+                )
+            if rows is None:
+                rows = one.rows
+            elif not _same_rows(one.rows, rows):
+                raise DeltaRefused(
+                    f"the members of {'/'.join(scenario)} do not keep the same "
+                    f"targets and windows with the same weight share: {name} "
+                    f"keeps {len(one.rows)} rows and {names[0]} keeps "
+                    f"{len(rows)}, or other ones. A mixture is over the same "
+                    f"members in every target and window."
+                )
+            raised_in[0].append(one.raised)
+            raised_in[1].append(other.raised)
+            # the cross term of the two is the covariance declared zero
+            means.append(one.mean + other.mean)
+            variances.append(one.variance + other.variance)
+        pieces += _at_levels(
+            cfg.stats,
+            rows,
+            dict(zip(others, scenario)),
+            members,
+            np.stack(means, axis=1),
+            np.stack(variances, axis=1),
+            warming,
+        )
+        for run, of_run in zip(runs, raised_in):
+            raised += _raised_rows(
+                rows,
+                dict(zip(others, scenario)),
+                names,
+                np.stack(of_run, axis=1),
+                run=str(run.manifest_path),
+            )
+        groups.append(
+            {
+                **dict(zip(others, scenario)),
+                "n_members": len(members),
+                "rows": len(rows),
+            }
+        )
+    stats_path = out / f"{cfg.output.stem}.parquet"
+    out.mkdir(parents=True, exist_ok=True)
+    _write_statistics(stats_path, pieces)
+    manifest = {
+        "kind": TOTAL_KIND,
+        "format": STATISTICS_FORMAT,
+        "complete": True,
+        "statistics": file_record(stats_path, out),
+        "runs": [
+            {
+                "leaves_manifest": str(run.manifest_path),
+                "sha256": leaf_format.file_sha256(run.manifest_path),
+                "content_sha256": leaf_format.content_sha256(run.said),
+                "trees": {
+                    name: {
+                        key: value
+                        for key, value in tree.items()
+                        if key not in ("root", "csvv")
+                    }
+                    for name, tree in run.said["trees"].items()
+                },
+                "units": run.said["units"],
+                "steps": run.said["steps"],
+                "versions_stated": run.said["versions_stated"],
+            }
+            for run in runs
+        ],
+        "sum": "member by member, the central values add and the variances add",
+        "cross_covariance": {
+            "declared": cfg.total.cross_covariance,
+            "source": cfg.total.cross_covariance_source,
+            "read": False,
+        },
+        "mixed": {"levels": member_cols, "members": names},
+        "groups": groups,
+        "warming_levels": _warming_record(cfg.stats, warming, members),
         "include_mean": cfg.stats.include_mean,
         "quantiles": list(cfg.stats.quantiles),
         "variance": "g V g' of the gradient at the target",
