@@ -28,12 +28,13 @@ from cil_regionalization.backends.local import LocalBackend
 from cil_regionalization.config import Config
 from cil_regionalization.io import write_result
 from cil_regionalization.pipelines import delta
+from cil_regionalization.pipelines.montecarlo import main as pipeline_main
 from cil_regionalization.regions import RegionSet
 from cil_regionalization.schema import raw_column, weight_column
 from cil_regionalization.weights import from_config_list
 from tests.integration import test_montecarlo_pipeline as pipeline_tests
 from tests.integration.test_delta_leaf import WINDOWS, differences, factor
-from tests.integration.test_delta_plan import LEAF, UNITS, YEARS, build
+from tests.integration.test_delta_plan import LEAF, UNITS, YEARS, _toml, build
 from tests.integration.test_delta_ratio import gdp_table, write_gdp
 
 netCDF4 = pytest.importorskip("netCDF4")
@@ -345,42 +346,59 @@ def test_a_reduce_is_refused_where_the_config_groups_otherwise(tmp_path):
         delta.run_delta(config(raw), stage="reduce")
 
 
+def total_of(one: dict, other: dict, out: Path) -> dict:
+    """The config of the total of the runs ``one`` and ``other``, whose
+    leaves are written."""
+    return {
+        "roots": one["roots"],
+        "total": {
+            "runs": [
+                str(
+                    Path(raw["output"]["dir"])
+                    / "leaves"
+                    / f"{raw['output']['stem']}.leaves.manifest.json"
+                )
+                for raw in (one, other)
+            ],
+            "cross_covariance": "zero",
+            "cross_covariance_source": "the tests",
+        },
+        "stats": {
+            k: copy.deepcopy(one["stats"][k])
+            for k in (
+                "include_mean",
+                "quantiles",
+                "model_weights",
+                "model_weight_level",
+                "model_weight_names",
+            )
+        },
+        "output": {"dir": str(out), "stem": "total"},
+    }
+
+
 def test_a_total_of_runs_grouped_apart_is_refused(tmp_path):
     one = extensive(tmp_path / "one", ["country"], "one")
     other = extensive(tmp_path / "other", None, "other")
     for raw in (one, other):
         delta.run_delta(config(raw), stage="aggregate")
     total = delta.DeltaTotalConfig.model_validate(
-        {
-            "roots": one["roots"],
-            "total": {
-                "runs": [
-                    str(
-                        Path(one["output"]["dir"])
-                        / "leaves"
-                        / "one.leaves.manifest.json"
-                    ),
-                    str(
-                        Path(other["output"]["dir"])
-                        / "leaves"
-                        / "other.leaves.manifest.json"
-                    ),
-                ],
-                "cross_covariance": "zero",
-                "cross_covariance_source": "the tests",
-            },
-            "stats": {
-                k: copy.deepcopy(one["stats"][k])
-                for k in (
-                    "include_mean",
-                    "quantiles",
-                    "model_weights",
-                    "model_weight_level",
-                    "model_weight_names",
-                )
-            },
-            "output": {"dir": str(tmp_path / "total"), "stem": "total"},
-        }
+        total_of(one, other, tmp_path / "total")
     )
     with pytest.raises(delta.DeltaRefused, match="weights"):
         delta.run_total(total)
+
+
+def test_the_dry_run_of_a_total_of_two_grouped_runs_exits_0(tmp_path, capsys):
+    """A total of two runs grouped alike, as energy's ADM0 tables are, is
+    planned, and then run, as an ungrouped one is."""
+    one = extensive(tmp_path / "one", ["country"], "one")
+    other = extensive(tmp_path / "other", ["country"], "other")
+    for raw in (one, other):
+        delta.run_delta(config(raw), stage="aggregate")
+    path = _toml(total_of(one, other, tmp_path / "total"), tmp_path / "total.toml")
+    assert pipeline_main([str(path), "--dry-run"]) == 0
+    assert "2 runs" in capsys.readouterr().out
+    assert not (tmp_path / "total").exists()
+    assert pipeline_main([str(path)]) == 0
+    assert "country" in pd.read_parquet(tmp_path / "total" / "total.parquet").columns
