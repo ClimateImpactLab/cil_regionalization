@@ -456,6 +456,18 @@ class DataConfig(_Strict):
     ``axis_values`` is set. The dry run reads each store's own metadata
     and refuses what it can before any leaf is read. A leaf's
     selection is read with the others of one chunk of ``value_col``.
+
+    ``units`` declares what the table's value is in, as a delta run's
+    ``data.units`` does. The files' own units are recorded as they state
+    them, under ``units``, and they are the input's, which need not be
+    the table's: a share of GDP taken from files of dollars states
+    dollars. The leaves manifest and the statistics manifest hold the
+    declaration under ``declared_units``, beside them, and a run that
+    declares none writes what it wrote. The declaration decides nothing
+    a leaf holds, so it is no part of the aggregation's identity, and a
+    reduce may declare the units of leaves aggregated without one. A
+    reduce that declares other units than its leaves were aggregated
+    under is refused.
     """
 
     # Inferring the format from the extension invites a mismatch between
@@ -474,6 +486,7 @@ class DataConfig(_Strict):
     dropped_labels: Optional[list[str]] = None
     subtract_col: Optional[str] = None
     add_col: Optional[str] = None
+    units: Optional[str] = Field(default=None, min_length=1)
 
     @model_validator(mode="before")
     @classmethod
@@ -2288,6 +2301,7 @@ def run_pipeline(
         ),
         "subtract_filename": cfg.tree.subtract_filename,
         **({"units": units} if units is not None else {}),
+        **_declared(cfg.data.units),
         **_store_record(cfg, [store.record for store in plan.stores]),
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": aggregate_threads,
@@ -2475,6 +2489,28 @@ def _say_once(outcomes: list[dict]) -> None:
                 len(rest),
                 listed_in,
             )
+
+
+def _declared(units: Optional[str]) -> dict:
+    """``units``, a config's declaration of the table's units, as a
+    manifest holds it, or nothing where there is none."""
+    return {"declared_units": units} if units is not None else {}
+
+
+def declared_units(declared: Optional[str], document: dict) -> dict:
+    """What a statistics manifest holds of the table's units beside those
+    the files state: ``declared``, a reduce's ``data.units`` or a
+    regroup's ``regroup.units``, or else the units the leaves of
+    ``document`` were aggregated under. Raises where both are given and
+    differ, since a table has one unit."""
+    theirs = document.get("declared_units")
+    if declared is not None and theirs is not None and declared != theirs:
+        raise ValueError(
+            f"the config declares the table's units {declared!r}, and the "
+            f"leaves were aggregated under {theirs!r}. A table has one unit: "
+            f"declare the leaves' or none."
+        )
+    return _declared(declared if declared is not None else theirs)
 
 
 def _units_stated(outcomes: list[dict]) -> Optional[dict]:
@@ -3190,6 +3226,7 @@ def _leaves_start(
         },
         "aggregation": identity,
         "aggregation_digest": leaf_format.canonical_digest(identity),
+        **_declared(cfg.data.units),
         "aggregate_threads": threads,
         **({"joins": list(join_records)} if join_records else {}),
         **({"level_coords": cfg.data.level_coords} if cfg.data.level_coords else {}),
@@ -4277,6 +4314,7 @@ def _run_reduce(
             f"rest on part of a target. Aggregate the leaves again."
         )
     notes = _check_identity(cfg, document)
+    units_declared = declared_units(cfg.data.units, document)
     _check_level_names(cfg.tree.levels, document["targets"]["id_fields"])
     if model_weights is _UNREAD:
         model_weights = _model_weights(cfg)
@@ -4444,6 +4482,7 @@ def _run_reduce(
         ),
         "subtract_filename": cfg.tree.subtract_filename,
         **({"units": document["units"]} if "units" in document else {}),
+        **units_declared,
         **_store_record(cfg, document.get("stores")),
         "excluded_leaves": [list(c) for c in cfg.tree.exclude],
         "aggregate_threads": document.get("aggregate_threads"),
