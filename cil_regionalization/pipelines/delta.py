@@ -106,7 +106,12 @@ from cil_regionalization.pipelines.montecarlo import (
     _resolved,
 )
 from cil_regionalization.resident import peak_resident_bytes
-from cil_regionalization.schema import raw_column, require_normalization, weight_column
+from cil_regionalization.schema import (
+    method_column,
+    raw_column,
+    require_normalization,
+    weight_column,
+)
 from cil_regionalization.stats import _quantile_label, _window_label, mixture_quantile
 from cil_regionalization.validate import SourceCoverageReport, check_source_coverage
 from cil_regionalization.steps import StepConfig
@@ -374,6 +379,44 @@ class DeltaOutputConfig(_Strict):
     stem: str = Field(min_length=1)
 
 
+class DeltaWeightsRef(PipelineWeightsRef):
+    """The weights of a delta run, the montecarlo pipeline's.
+
+    A table built against targets that do not hold every source unit
+    whole records the units they hold in part, by the share of each
+    unit's own area that lies in the targets. Such a unit's weights sum
+    to one over that part, so its whole value goes to the targets it
+    meets. A run is refused on a table that records any, unless
+    ``partial_coverage`` declares how many it accepts and how small a
+    share, and the table holds no more and none smaller.
+
+    ``group_by`` names leading id fields of the table that its targets
+    are grouped by. A source's weight in a group is the sum of its weights
+    in the group's targets, and so is its raw weight, and the run
+    aggregates each source straight into the group: an ADM1 table
+    grouped by ``["GID_0"]`` gives countries. That is a montecarlo
+    regroup in another order, which sums a group's targets year by year
+    and a ratio's two sides apart: the targets' weighted sums add to the
+    weighted sum under the summed weights, for a value and for each
+    coefficient of a gradient alike. A delta leaf keeps no year, so a
+    group of a ratio cannot be formed from leaves. Only a per_source
+    table is grouped, whose weights sum to one over a source's targets
+    and still do over its groups, and the partial coverage it records
+    holds unchanged, since a source's share in all its targets together
+    is its share in all its groups."""
+
+    group_by: Optional[list[str]] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _each_field_once(self) -> "DeltaWeightsRef":
+        by = self.group_by or []
+        if any(not name for name in by) or len(set(by)) != len(by):
+            raise ValueError(
+                f"weights.group_by names id fields of the table, each once: {by}"
+            )
+        return self
+
+
 class DeltaPipelineConfig(_Strict):
     """The config of a delta run, read by `cilreg pipeline` when it has
     a ``[delta]`` table. One run takes one pair of trees and one weights
@@ -381,7 +424,8 @@ class DeltaPipelineConfig(_Strict):
 
     ``[weights]`` is the montecarlo pipeline's, with the partial
     coverage it accepts of its table under ``[weights.partial_coverage]``,
-    and is judged by the same code before any leaf is read.
+    and is judged by the same code before any leaf is read. Its
+    ``group_by`` groups the table's targets, as `DeltaWeightsRef` says.
     ``[[join]]`` and ``[[step]]`` are the montecarlo pipeline's, and
     value each cell before the weights. A gradient passes only through a
     step that scales every cell by a number that does not depend on the
@@ -394,7 +438,7 @@ class DeltaPipelineConfig(_Strict):
     delta: DeltaNames
     tree: DeltaTreeConfig
     data: DeltaDataConfig
-    weights: PipelineWeightsRef
+    weights: DeltaWeightsRef
     join: list[JoinConfig] = Field(default_factory=list)
     step: list[StepConfig] = Field(default_factory=list)
     sources: SourcesConfig = Field(default_factory=SourcesConfig)
@@ -1233,6 +1277,49 @@ def _policies(cfg: DeltaPipelineConfig) -> SourceUnitPolicies:
     )
 
 
+def _group_methods(methods: pd.Series) -> str:
+    """The methods a source was weighted by in a group's targets, each
+    once, sorted and joined by "+"."""
+    return "+".join(sorted({str(m) for m in methods.dropna()}))
+
+
+def _grouped(artifact: WeightsArtifact, by: Optional[list[str]]) -> WeightsArtifact:
+    """``artifact`` with its targets grouped by the leading id fields
+    ``by``, or ``artifact`` itself where ``by`` is None. A source has one
+    row in each group it meets, with the sum of its weights there and of
+    its raw weights, a raw weight that no row holds staying missing, and
+    the methods its rows were weighted by. Raises where ``by`` is not a
+    leading run of the table's id fields shorter than them, or the table
+    is not per_source."""
+    if by is None:
+        return artifact
+    ids = list(artifact.schema.id_fields)
+    if len(by) >= len(ids) or list(by) != ids[: len(by)]:
+        raise ValueError(
+            f"weights.group_by {list(by)} has to be a leading run of the "
+            f"table's id fields {ids}, and fewer of them"
+        )
+    if artifact.normalization != "per_source":
+        raise ValueError(
+            f"weights.group_by groups a per_source table, whose weights sum to "
+            f"one over a source's targets and so over its groups, and this "
+            f"table is {artifact.normalization}"
+        )
+    keys = list(by) + list(artifact.schema.source_units.columns)
+    names = list(artifact.schema.weight_names)
+    how = {}
+    for name in names:
+        how[weight_column(name)] = lambda column: column.sum(min_count=1)
+        how[raw_column(name)] = lambda column: column.sum(min_count=1)
+        how[method_column(name)] = _group_methods
+    frame = artifact.frame.groupby(keys, sort=True, dropna=False).agg(how).reset_index()
+    schema = dataclasses.replace(artifact.schema, id_fields=tuple(by))
+    frame = frame[list(schema.columns)].astype(
+        {column: artifact.frame[column].dtype for column in schema.columns}
+    )
+    return dataclasses.replace(artifact, frame=frame, schema=schema)
+
+
 def _plan_weights(
     cfg: DeltaPipelineConfig, plan: DeltaPlan
 ) -> Optional[WeightsArtifact]:
@@ -1260,10 +1347,19 @@ def _plan_weights(
                 f"the table's own {raw}, which it does not have. Declare "
                 f"no_people_by = 'join'."
             )
+        ungrouped = artifact
+        artifact = _grouped(artifact, cfg.weights.group_by)
     except (ValueError, OSError) as error:
         plan.refusals.append(f"the weights at {cfg.weights.dir}: {error}")
         return None
     ids = list(artifact.schema.id_fields)
+    if cfg.weights.group_by is not None:
+        before = list(ungrouped.schema.id_fields)
+        plan.notes.append(
+            f"weights {cfg.weights.dir}: its "
+            f"{len(ungrouped.frame[before].drop_duplicates())} targets grouped "
+            f"by {ids}"
+        )
     plan.notes.append(
         f"weights {cfg.weights.dir}: {artifact.normalization}, "
         f"{len(artifact.frame[ids].drop_duplicates())} targets, source key {keys[0]}"
@@ -1472,6 +1568,7 @@ def _set_up(cfg: DeltaPipelineConfig, years: list[int]) -> None:
     process."""
     global _RUN
     artifact, _ = _load_hashed(WeightsArtifact, cfg.weights.dir, cfg.weights.stem)
+    artifact = _grouped(artifact, cfg.weights.group_by)
     tables = [
         dataclasses.replace(
             load_table(join, numeric=join.name in _computing(cfg)),
@@ -2347,11 +2444,12 @@ def _as_declared(manifest: dict, declared: dict) -> dict:
     what the aggregate read and added to it."""
     said = {key: manifest.get(key) for key in declared}
     if isinstance(said["weights"], dict):
-        # a partial coverage the leaves were written under is declared
-        # whether or not the config declares one
+        # a partial coverage, or a grouping, the leaves were written under
+        # is declared whether or not the config declares one
         keys = [*declared["weights"]]
-        if "partial_coverage" in said["weights"] and "partial_coverage" not in keys:
-            keys.append("partial_coverage")
+        for key in ("partial_coverage", "group_by"):
+            if key in said["weights"] and key not in keys:
+                keys.append(key)
         said["weights"] = {key: said["weights"].get(key) for key in keys}
     if isinstance(said["joins"], list) and declared["joins"]:
         said["joins"] = [
@@ -3038,8 +3136,9 @@ def _shared(said: dict) -> dict:
     """What a run's leaves manifest says of the things two summed runs
     have to share. They are the levels and their values, the windows,
     the kind of value with its sources' version, and the weights table,
-    by its hash and not by its folder, and a ratio's denominator, the
-    join by its name, keys, fixed values, value column and hash."""
+    by its hash and not by its folder, with the id fields its targets
+    are grouped by, and a ratio's denominator, the join by its name,
+    keys, fixed values, value column and hash."""
     weights = said["weights"]
     name = said["data"].get("denominator_col")
     joins = {join["name"]: join for join in said.get("joins", [])}
@@ -3052,6 +3151,8 @@ def _shared(said: dict) -> dict:
             "weight": weights["weight"],
             "normalization": weights["normalization"],
             "table": weights["sha256"]["table"],
+            # only where a run groups its targets, so others compare as before
+            **({"group_by": weights["group_by"]} if "group_by" in weights else {}),
         },
         "denominator": (
             None

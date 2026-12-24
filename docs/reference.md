@@ -2602,7 +2602,8 @@ table.
 
 ``[weights]`` is the montecarlo pipeline's, with the partial
 coverage it accepts of its table under ``[weights.partial_coverage]``,
-and is judged by the same code before any leaf is read.
+and is judged by the same code before any leaf is read. Its
+``group_by`` groups the table's targets, as `DeltaWeightsRef` says.
 ``[[join]]`` and ``[[step]]`` are the montecarlo pipeline's, and
 value each cell before the weights. A gradient passes only through a
 step that scales every cell by a number that does not depend on the
@@ -2740,7 +2741,7 @@ It is recorded, and nothing is converted by it.
 
 Required.
 
-The weights of a pipeline run, which applies them to each leaf.
+The weights of a delta run, the montecarlo pipeline's.
 
 A table built against targets that do not hold every source unit
 whole records the units they hold in part, by the share of each
@@ -2750,11 +2751,27 @@ meets. A run is refused on a table that records any, unless
 ``partial_coverage`` declares how many it accepts and how small a
 share, and the table holds no more and none smaller.
 
+``group_by`` names leading id fields of the table that its targets
+are grouped by. A source's weight in a group is the sum of its weights
+in the group's targets, and so is its raw weight, and the run
+aggregates each source straight into the group: an ADM1 table
+grouped by ``["GID_0"]`` gives countries. That is a montecarlo
+regroup in another order, which sums a group's targets year by year
+and a ratio's two sides apart: the targets' weighted sums add to the
+weighted sum under the summed weights, for a value and for each
+coefficient of a gradient alike. A delta leaf keeps no year, so a
+group of a ratio cannot be formed from leaves. Only a per_source
+table is grouped, whose weights sum to one over a source's targets
+and still do over its groups, and the partial coverage it records
+holds unchanged, since a source's share in all its targets together
+is its share in all its groups.
+
 | key | type | default |
 | --- | --- | --- |
 | `dir` | str, not empty | required |
 | `stem` | str | "weights" |
 | `weight` | str, not empty | required |
+| `group_by` | list[str], not empty | not set |
 
 ### `[weights.partial_coverage]`
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A delta run can group its weights table's targets by leading id fields, by `[weights] group_by`, as `["GID_0"]` groups an ADM1 table's targets into countries. A source's weight in a group is the sum of its weights in the group's targets, and so is its raw weight, and the run aggregates each source straight into the group, year by year, the gradient with the value. That is a montecarlo regroup in another order, which sums a group's targets year by year and a ratio's two sides apart. A delta leaf keeps window means alone, so a group of a ratio cannot be formed from leaves. Only a per_source table is grouped, and `group_by` has to be a leading run of the table's id fields, and fewer of them. The partial coverage the table records holds unchanged. The leaves manifest records `group_by` under `weights` only where the config declares it, so a run without it writes the manifests it wrote. A reduce is refused where its config and its leaves group differently, and a total where its two runs do.
+
 ## v0.8.4
 
 - A delta run declares the partial coverage it accepts of its weights table under `[weights.partial_coverage]`, as a Monte Carlo run does, and the same code judges it: the plan refuses the run before any leaf is read on a table that records source units its targets hold in part where the config declares none, fewer, or a larger smallest share. Before this a delta run on such a table, as on every GADM 4.1 table, was refused at its first leaf, by `apply_weights`, and no config could take it. The leaves manifest holds the declaration under `weights` and the statistics manifest under `partial_coverage_accepted`, only where the config declares one, so a run that declares none writes the manifests it wrote. A reduce is refused where its config and its leaves differ in the declaration.
